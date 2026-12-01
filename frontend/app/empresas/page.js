@@ -26,6 +26,7 @@ import {
 import Sidebar from "../../components/Sidebar";
 import { api, getToken, API_URL } from "../../lib/api";
 import { colorBadgeTipo } from "../../lib/tiposMensaje";
+import AvisoBonoMype, { useCciEmpresas } from "./AvisoBonoMype";
 
 // "Pendientes" y "X hoy" antes siempre se veian igual sin importar que
 // clase de mensaje era -- una Orden de Pago sin leer se confundia con un
@@ -227,6 +228,7 @@ function EmpresasPageContenido() {
   const solicitandoReporte = useMemo(() => progresoPorTipo(trabajos, "reporte"), [trabajos]);
   const progresoReporte = solicitandoReporte;
   const [entrandoDirecto, setEntrandoDirecto] = useState({}); // { [empresaId]: boolean }
+  const cciBono = useCciEmpresas(); // aviso temporal del BonoMYPE (borrar despues del 04/12/2026)
   const [entrandoDeclaraciones, setEntrandoDeclaraciones] = useState({}); // { [empresaId]: boolean }
   const [entrandoRentaAnual, setEntrandoRentaAnual] = useState({}); // { [empresaId]: boolean }
   const [marcandoTodoLeido, setMarcandoTodoLeido] = useState(false);
@@ -729,6 +731,8 @@ function EmpresasPageContenido() {
                     entrandoRentaAnual={!!entrandoRentaAnual[e.id]}
                     onEntrarRentaAnual={() => entrarDirectoARentaAnual(e.id)}
                     onClavePlame={() => setClavePlame({ empresa_id: e.id, ruc: e.ruc, razon_social: e.razon_social })}
+                    cci={cciBono.porEmpresa[e.id]}
+                    onRevisarCci={() => cciBono.revisar(e.id)}
                   />
                 ))}
               </div>
@@ -799,6 +803,8 @@ function TarjetaEmpresa({
   entrandoRentaAnual,
   onEntrarRentaAnual,
   onClavePlame,
+  cci,
+  onRevisarCci,
 }) {
   return (
     <div className="surface-card animate-fade-in-up p-6 transition-all duration-300 ease-out hover:-translate-y-0.5 hover:shadow-soft-lg">
@@ -877,6 +883,15 @@ function TarjetaEmpresa({
           </div>
         )
       ) : null}
+
+      {/* Aviso temporal del BonoMYPE: se apaga solo despues del 04/12/2026. */}
+      <AvisoBonoMype
+        empresa={e}
+        entrandoSunat={entrandoDirecto}
+        onEntrarSunat={onEntrarDirecto}
+        cci={cci}
+        onRevisarCci={onRevisarCci}
+      />
 
       {/* Fila compacta de accesos rapidos -- antes eran 4 bloques grandes en
           grilla 2x2; ahora son pills chicas en una sola fila (se envuelve

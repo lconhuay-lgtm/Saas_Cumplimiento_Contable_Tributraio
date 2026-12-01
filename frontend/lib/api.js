@@ -60,6 +60,11 @@ async function apiFetch(path, options = {}) {
 }
 
 export const api = {
+  // CCI Unico de SUNAT por empresa (ultima lectura) y pedir una nueva.
+  listarCci: () => apiFetch("/cci"),
+  leerCci: (empresaIds) =>
+    apiFetch("/cci/leer", { method: "POST", body: JSON.stringify({ empresa_ids: empresaIds }) }),
+
   login: (email, password) =>
     apiFetch("/auth/login", { method: "POST", body: JSON.stringify({ email, password }) }),
 

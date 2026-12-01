@@ -1344,3 +1344,23 @@ class LiquidacionReglaProveedor(Base):
     creado_en: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now, nullable=False)
     quitada_por_usuario_id: Mapped[str | None] = mapped_column(UUID(as_uuid=False), ForeignKey("usuarios.id"), nullable=True)
     quitada_en: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class EmpresaCci(Base):
+    """
+    Ultima lectura del CCI Unico de SUNAT de una empresa (Menu SOL 77.1.1.1.1,
+    core_scraper/lector_cci.py). Una fila por empresa; cuentas es la lista tal
+    como la muestra SUNAT (banco, cci, fuente, estado, motivo_rechazo,
+    fecha_registro, convenio_cce, devolucion_de_oficio). Sirve para el aviso
+    del BonoMYPE y para cualquier otro uso del CCI (devoluciones, drawback).
+
+    estado: "pendiente" | "leyendo" | "ok" | "error".
+    """
+    __tablename__ = "empresa_cci"
+
+    empresa_id: Mapped[str] = mapped_column(UUID(as_uuid=False), ForeignKey("empresas.id"), primary_key=True)
+    estado: Mapped[str] = mapped_column(String(10), nullable=False, default="pendiente")
+    error: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    cuentas: Mapped[list] = mapped_column(JSON, nullable=False, default=list)
+    solicitado_en: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now, nullable=False)
+    leido_en: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
