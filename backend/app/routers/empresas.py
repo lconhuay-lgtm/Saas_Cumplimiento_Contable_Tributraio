@@ -17,6 +17,7 @@ from app.schemas import (
     EmpresaCreate,
     EmpresaResponse,
     EmpresaUpdate,
+    EmpresaPersonasRequest,
     EmpresaCredencialesUpdate,
     ImportarEmpresasResponse,
     EmpresaImportadaItem,
@@ -35,6 +36,7 @@ from app.queue_conn import cola_consultas
 from app.jobs import ejecutar_consulta_buzon
 from app.deps import get_usuario_actual, get_admin_actual
 from app.acceso import filtrar_empresas_visibles, obtener_empresa_visible, es_admin
+from app.cartera import dar, fijar_personas, personas_por_empresa, poner_responsable
 from app import tareas as tareas_logic
 from app.hora_peru import hoy_peru, inicio_de_hoy_peru
 from app.plame import plame_desde
@@ -123,10 +125,12 @@ def _con_estadisticas(empresas: list[Empresa], db: Session) -> list[EmpresaRespo
             ultimo_mensaje_por_empresa[m.empresa_id] = m
 
     desde_plame = plame_desde(db, ids)
+    llevan = personas_por_empresa(db, empresas)
 
     resultado = []
     for e in empresas:
         r = EmpresaResponse.model_validate(e)
+        r.llevan_usuario_ids = llevan.get(e.id, [])
         r.obligada_plame = desde_plame.get(e.id) is not None
         r.pendientes = pendientes_por_empresa.get(e.id, 0)
         r.total_mensajes = mensajes_por_empresa.get(e.id, 0)
@@ -188,13 +192,14 @@ def crear_empresa(
         tenant_id=usuario.tenant_id,
         ruc=data.ruc,
         razon_social=data.razon_social,
-        # Un miembro (no admin) que crea una empresa se la auto-asigna --
-        # si no, quedaria "sin asignar" y el mismo que la acaba de crear no
-        # podria volver a verla (un miembro solo ve lo que tiene asignado).
-        asignado_a_usuario_id=None if es_admin(usuario) else usuario.id,
     )
     db.add(empresa)
     db.flush()
+    # Un miembro (no admin) que crea una empresa la lleva y queda de
+    # responsable -- si no, el mismo que la acaba de crear no podria volver
+    # a verla (un miembro solo ve las de su cartera).
+    if not es_admin(usuario):
+        dar(db, empresa, usuario.id)
 
     clave_cifrada, dek_cifrada = cifrar_clave_sol(data.clave_sol)
     credencial = CredencialSol(
@@ -472,13 +477,14 @@ async def importar_empresas(
                 tenant_id=usuario.tenant_id,
                 ruc=ruc,
                 razon_social=razon_social,
-                # Mismo motivo que en crear_empresa(): un miembro que importa
-                # se auto-asigna cada fila, si no quedarian invisibles para
-                # el mismo apenas terminada la importacion.
-                asignado_a_usuario_id=None if es_admin(usuario) else usuario.id,
             )
             db.add(empresa)
             db.flush()
+            # Mismo motivo que en crear_empresa(): un miembro que importa
+            # lleva cada fila, si no quedarian invisibles para el mismo
+            # apenas terminada la importacion.
+            if not es_admin(usuario):
+                dar(db, empresa, usuario.id)
 
             clave_cifrada, dek_cifrada = cifrar_clave_sol(clave_sol)
             db.add(CredencialSol(
@@ -551,8 +557,8 @@ def actualizar_empresa(
         empresa.es_canario = data.es_canario
     if data.es_buen_contribuyente is not None:
         empresa.es_buen_contribuyente = data.es_buen_contribuyente
-    # Cartera: a diferencia de los campos de arriba, None es un valor VALIDO
-    # aca ("desasignar"), asi que "no vino en el request" y "vino como null"
+    # Responsable: a diferencia de los campos de arriba, None es un valor VALIDO
+    # aca ("sin responsable"), asi que "no vino en el request" y "vino como null"
     # tienen que distinguirse con model_fields_set en vez del chequeo
     # `is not None` que ya usan es_canario/es_buen_contribuyente. Reasignar
     # es admin-only -- un miembro no debe poder darse a si mismo (u otro)
@@ -573,7 +579,33 @@ def actualizar_empresa(
                     status_code=status.HTTP_400_BAD_REQUEST,
                     detail="El usuario a asignar no existe o no pertenece a este tenant",
                 )
-        empresa.asignado_a_usuario_id = nuevo_asignado_id
+        # Cartera compartida: quien era responsable sigue llevando la empresa.
+        poner_responsable(db, empresa, nuevo_asignado_id)
+    db.commit()
+    db.refresh(empresa)
+    return _con_estadisticas([empresa], db)[0]
+
+
+@router.put("/{empresa_id}/personas", response_model=EmpresaResponse)
+def cambiar_personas_empresa(
+    empresa_id: str,
+    data: EmpresaPersonasRequest,
+    usuario: Usuario = Depends(get_admin_actual),
+    db: Session = Depends(get_db),
+):
+    """
+    Quienes llevan la empresa (cartera compartida, app/cartera.py). Deja
+    exactamente estas personas; si el responsable sale de la lista, pasa a
+    otra de la lista (o queda sin responsable).
+    """
+    from app.membresias import es_miembro_activo
+
+    empresa = obtener_empresa_visible(empresa_id, usuario, db)
+    pedidas = list(dict.fromkeys(data.usuario_ids))
+    for uid in pedidas:
+        if not es_miembro_activo(db, uid, usuario.tenant_id):
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Una de esas personas no esta en tu equipo")
+    fijar_personas(db, empresa, pedidas)
     db.commit()
     db.refresh(empresa)
     return _con_estadisticas([empresa], db)[0]

@@ -169,13 +169,10 @@ class Empresa(Base):
     # defecto False (la gran mayoria de contribuyentes usa el cronograma
     # general).
     es_buen_contribuyente: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
-    # Cartera: que usuario del tenant sigue esta empresa (un dueno por
-    # empresa, no una lista -- si un estudio necesita compartir una empresa
-    # entre varios asistentes, se maneja subiendo esto a una tabla aparte
-    # mas adelante, no hace falta ahora). None = sin asignar, cualquier
-    # usuario del tenant la sigue viendo igual (esto NO restringe acceso,
-    # solo es informativo/filtrable -- la autorizacion real sigue siendo
-    # por tenant_id como siempre).
+    # Responsable: la persona que responde por la empresa (una sola; None =
+    # sin responsable). Es la unica que guarda las credenciales de la API
+    # del SIRE. Quienes ademas la llevan en su cartera (varias personas)
+    # estan en EmpresaAcceso; ver app/cartera.py.
     asignado_a_usuario_id: Mapped[str | None] = mapped_column(
         UUID(as_uuid=False), ForeignKey("usuarios.id"), nullable=True, index=True
     )
@@ -198,6 +195,7 @@ class Empresa(Base):
     recibos_honorarios: Mapped[list["ReciboHonorario"]] = relationship(cascade="all, delete-orphan")
     embargos: Mapped[list["EmbargoNotificado"]] = relationship(back_populates="empresa", cascade="all, delete-orphan")
     recs: Mapped[list["RecCoactiva"]] = relationship(back_populates="empresa", cascade="all, delete-orphan")
+    accesos: Mapped[list["EmpresaAcceso"]] = relationship(cascade="all, delete-orphan")
     declaraciones: Mapped[list["DeclaracionSunat"]] = relationship(back_populates="empresa", cascade="all, delete-orphan")
     consulta_detracciones_jobs: Mapped[list["ConsultaDetraccionesJob"]] = relationship(back_populates="empresa", cascade="all, delete-orphan")
     detracciones: Mapped[list["DetraccionPago"]] = relationship(back_populates="empresa", cascade="all, delete-orphan")
@@ -1389,3 +1387,22 @@ class Membresia(Base):
     activo: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
     creado_en: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now, nullable=False)
     desactivado_en: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class EmpresaAcceso(Base):
+    """
+    Cartera compartida: una fila por persona que lleva la empresa. Varias
+    personas pueden llevar la misma; el responsable (uno solo) esta en
+    Empresa.asignado_a_usuario_id y tiene tambien su fila aca. Un usuario con
+    rol "miembro" ve las empresas de su cartera; un admin ve todas. Las
+    reglas viven en app/cartera.py.
+    """
+    __tablename__ = "empresa_accesos"
+    __table_args__ = (UniqueConstraint("empresa_id", "usuario_id", name="uq_empresa_acceso"),)
+
+    id: Mapped[str] = mapped_column(UUID(as_uuid=False), primary_key=True, default=_uuid)
+    empresa_id: Mapped[str] = mapped_column(
+        UUID(as_uuid=False), ForeignKey("empresas.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    usuario_id: Mapped[str] = mapped_column(UUID(as_uuid=False), ForeignKey("usuarios.id"), nullable=False, index=True)
+    creado_en: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now, nullable=False)

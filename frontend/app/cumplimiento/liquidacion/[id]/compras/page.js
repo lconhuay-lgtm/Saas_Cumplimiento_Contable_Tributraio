@@ -494,7 +494,7 @@ function Revisar({ fila: f, periodo, motivos, puedeDecidir, onCerrar, onGuardar 
           {previa
             ? `Última decisión: ${previa.usuario_nombre || "sin nombre"}, ${dia(previa.fecha)}. `
             : ""}
-          Solo el responsable asignado (o un administrador) puede cambiarlo. Queda registrado quién, cuándo y el motivo. No
+          Lo cambia quien lleva la empresa (o un administrador). Queda registrado quién, cuándo y el motivo. No
           modifica el registro en SUNAT.
         </p>
       </div>

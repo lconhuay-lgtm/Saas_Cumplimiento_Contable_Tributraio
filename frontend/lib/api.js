@@ -146,6 +146,10 @@ export const api = {
 
   crearEmpresa: (data) => apiFetch("/empresas", { method: "POST", body: JSON.stringify(data) }),
 
+  // Cartera compartida: quienes llevan la empresa (solo admin). Reemplaza la lista entera.
+  cambiarPersonasEmpresa: (id, usuarioIds) =>
+    apiFetch(`/empresas/${id}/personas`, { method: "PUT", body: JSON.stringify({ usuario_ids: usuarioIds }) }),
+
   actualizarEmpresa: (id, data) =>
     apiFetch(`/empresas/${id}`, { method: "PATCH", body: JSON.stringify(data) }),
 

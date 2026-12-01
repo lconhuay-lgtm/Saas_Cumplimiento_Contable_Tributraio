@@ -24,6 +24,7 @@ import {
   MessageSquare,
   Settings,
   ShieldAlert,
+  Star,
   ChevronLeft,
   ChevronRight,
   LogIn,
@@ -141,6 +142,15 @@ export default function DetalleEmpresaPage() {
   async function cambiarAsignado(usuarioId) {
     try {
       await api.actualizarEmpresa(id, { activo: empresa.activo, asignado_a_usuario_id: usuarioId || null });
+      cargar();
+    } catch (err) {
+      alert(err.message);
+    }
+  }
+
+  async function cambiarPersonas(usuarioIds) {
+    try {
+      await api.cambiarPersonasEmpresa(id, usuarioIds);
       cargar();
     } catch (err) {
       alert(err.message);
@@ -436,6 +446,7 @@ export default function DetalleEmpresaPage() {
             usuarios={usuarios}
             usuarioActual={usuarioActual}
             onCambiarAsignado={cambiarAsignado}
+            onCambiarPersonas={cambiarPersonas}
             onToggleCanario={toggleCanario}
             onToggleBuenContribuyente={toggleBuenContribuyente}
             onEditarCredenciales={() => setMostrarEditarCredenciales(true)}
@@ -766,40 +777,93 @@ function SeccionConfiguracion({
   usuarios,
   usuarioActual,
   onCambiarAsignado,
+  onCambiarPersonas,
   onToggleCanario,
   onToggleBuenContribuyente,
   onEditarCredenciales,
   onEliminar,
 }) {
   const esAdmin = usuarioActual?.rol === "admin";
-  const emailAsignado = usuarios.find((u) => u.id === empresa.asignado_a_usuario_id)?.email;
+  const porId = Object.fromEntries(usuarios.map((u) => [u.id, u]));
+  const nombre = (uid) => {
+    const u = porId[uid];
+    return u ? u.nombre || u.email.split("@")[0] : "Alguien que ya no está";
+  };
+  const llevan = empresa.llevan_usuario_ids || [];
+  const responsable = empresa.asignado_a_usuario_id;
+  const libres = usuarios.filter((u) => !llevan.includes(u.id));
 
   return (
     <div className="mt-6 max-w-2xl space-y-4">
       <div className="surface-card divide-y divide-slate-100 p-1">
-        <div className="flex flex-wrap items-center justify-between gap-3 p-4">
+        <div className="p-4">
           <div className="flex items-center gap-2.5">
             <UserCog size={16} strokeWidth={1.5} className="shrink-0 text-slate-400" />
             <div>
-              <p className="text-sm font-semibold text-ink">Cartera</p>
-              <p className="text-xs text-slate-500">Que usuario del estudio tiene asignada esta empresa.</p>
+              <p className="text-sm font-semibold text-ink">Quién la lleva</p>
+              <p className="text-xs text-slate-500">
+                Varias personas pueden llevarla y todas la ven. El responsable es quien responde por ella y guarda la
+                API del SIRE.
+              </p>
             </div>
           </div>
-          {esAdmin ? (
-            <select
-              value={empresa.asignado_a_usuario_id || ""}
-              onChange={(e) => onCambiarAsignado(e.target.value)}
-              className="campo-input w-52"
-            >
-              <option value="">Sin asignar</option>
-              {usuarios.map((u) => (
-                <option key={u.id} value={u.id}>
-                  {u.email}
-                </option>
-              ))}
-            </select>
-          ) : (
-            <span className="text-sm text-slate-500">{emailAsignado || "Sin asignar"}</span>
+          <div className="mt-3 flex flex-wrap items-center gap-1.5 sm:pl-[26px]">
+            {llevan.length === 0 && <span className="text-sm text-slate-400">Nadie la lleva todavía.</span>}
+            {llevan.map((uid) => {
+              const esResp = uid === responsable;
+              return (
+                <span
+                  key={uid}
+                  title={porId[uid]?.email}
+                  className={`group inline-flex items-center gap-1.5 rounded-full py-1 pl-2.5 text-xs font-medium ring-1 ${
+                    esAdmin ? "pr-1" : "pr-2.5"
+                  } ${esResp ? "bg-accent-light/70 text-accent ring-accent/20" : "bg-white text-slate-600 ring-slate-200"}`}
+                >
+                  {esResp && <Star size={11} strokeWidth={2.25} className="fill-current" />}
+                  {nombre(uid)}
+                  {esResp && <span className="text-[10px] font-semibold opacity-75">· responsable</span>}
+                  {esAdmin && !esResp && (
+                    <button
+                      type="button"
+                      onClick={() => onCambiarAsignado(uid)}
+                      title={`Hacer responsable a ${nombre(uid)}`}
+                      className="rounded-full p-0.5 text-slate-300 hover:bg-amber-50 hover:text-amber-500"
+                    >
+                      <Star size={11} strokeWidth={2.25} />
+                    </button>
+                  )}
+                  {esAdmin && (
+                    <button
+                      type="button"
+                      onClick={() => onCambiarPersonas(llevan.filter((x) => x !== uid))}
+                      title={`Quitársela a ${nombre(uid)}`}
+                      className={`rounded-full p-0.5 ${esResp ? "text-accent/50 hover:bg-white hover:text-red-500" : "text-slate-300 hover:bg-red-50 hover:text-red-500"}`}
+                    >
+                      <X size={11} strokeWidth={2.5} />
+                    </button>
+                  )}
+                </span>
+              );
+            })}
+            {esAdmin && libres.length > 0 && (
+              <select
+                value=""
+                onChange={(e) => e.target.value && onCambiarPersonas([...llevan, e.target.value])}
+                className="rounded-full border border-dashed border-slate-300 bg-transparent px-2.5 py-1 text-xs font-medium text-slate-500 outline-none hover:border-accent hover:text-accent"
+              >
+                <option value="">+ Agregar persona</option>
+                {libres.map((u) => (
+                  <option key={u.id} value={u.id}>
+                    {u.nombre || u.email}
+                  </option>
+                ))}
+              </select>
+            )}
+          </div>
+          {llevan.length > 0 && !responsable && (
+            <p className="mt-2 text-[11px] text-amber-700 sm:pl-[26px]">
+              Sin responsable: marca la estrella de quien responde por ella.
+            </p>
           )}
         </div>
 

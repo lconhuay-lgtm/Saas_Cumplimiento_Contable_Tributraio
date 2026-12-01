@@ -73,7 +73,7 @@ def test_invitar_cuenta_existente_y_trabajar_en_dos_estudios(client, db_session)
     # Los correos de una empresa de A le llegan aunque su ultimo estudio sea B.
     empresa_a1 = db_session.get(Empresa, emp_a1)
     db_session.expire_all()
-    assert "contador@estudio-b.pe" in {u.email for u in destinatarios_de_empresa(db_session, empresa_a1.tenant_id, emp_a1 and empresa_a1.asignado_a_usuario_id)}
+    assert "contador@estudio-b.pe" in {u.email for u in destinatarios_de_empresa(db_session, empresa_a1)}
 
     # A no puede invitarlo otra vez: ya esta en su equipo.
     assert client.post("/invitaciones", json={"email": "contador@estudio-b.pe"}, headers=a).status_code == 409
@@ -98,8 +98,10 @@ def test_cartera_roles_y_quitar_del_equipo(client, db_session):
     assert r.status_code == 200, r.text
     assert sorted(r.json()["empresa_ids"]) == sorted([e2, e3])
     assert {e["id"] for e in client.get("/empresas", headers=ana_h).json()} == {e2, e3}
-    # e2 era de Beto: un solo responsable por empresa, pasa a Ana.
-    assert {e["id"] for e in client.get("/empresas", headers=beto_h).json()} == set()
+    # e2 era de Beto: con la cartera compartida la siguen llevando los dos (Beto sigue de responsable).
+    assert {e["id"] for e in client.get("/empresas", headers=beto_h).json()} == {e2}
+    e2_datos = next(e for e in client.get("/empresas", headers=a).json() if e["id"] == e2)
+    assert e2_datos["asignado_a_usuario_id"] == beto_id and e2_datos["llevan_usuario_ids"] == [beto_id, ana_id]
     assert client.put(f"/equipo/miembros/{ana_id}/empresas", json={"empresa_ids": ["no-existe"]}, headers=a).status_code == 400
     # Un miembro no administra el equipo.
     assert client.put(f"/equipo/miembros/{beto_id}/empresas", json={"empresa_ids": [e1]}, headers=ana_h).status_code == 403

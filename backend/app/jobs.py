@@ -130,8 +130,8 @@ def _notificar_mensajes_nuevos(db, empresa: Empresa, mensajes_info: list[dict]) 
     que los encontro NO es la de alta inicial de la empresa (ver
     ConsultaJob.es_alta_inicial). Mismo criterio de visibilidad que
     acceso.filtrar_empresas_visibles pero invertido (dada una empresa,
-    quien puede verla): todos los admin del tenant, mas el unico miembro
-    (si hay) que tiene esta empresa asignada. No se importa acceso.py aca
+    quien puede verla): todos los admin del tenant, mas todas las personas
+    que la llevan en su cartera. No se importa acceso.py aca
     porque esa funcion trabaja sobre una Query ya armada con Empresa en el
     FROM -- este es un proceso de worker, no un endpoint.
 
@@ -1099,10 +1099,10 @@ def aplicar_lectura_recs(db, empresa_id: str, recs: list[dict], ahora: datetime)
 
 
 def _destinatarios_empresa(db, empresa: Empresa) -> list[Usuario]:
-    """Admins del estudio + quien tiene asignada la empresa, por membresia (ver app/membresias.py)."""
+    """Admins del estudio + todas las personas que llevan la empresa, por membresia (ver app/membresias.py)."""
     from app.membresias import destinatarios_de_empresa
 
-    return destinatarios_de_empresa(db, empresa.tenant_id, empresa.asignado_a_usuario_id)
+    return destinatarios_de_empresa(db, empresa)
 
 
 def _vencimiento_tarea_valor(valor: ValorDeuda, hoy: date) -> datetime:

@@ -3,15 +3,18 @@ Mi equipo: las personas del estudio, su rol y su cartera de empresas.
 
 - Una persona puede estar en varios estudios (models.Membresia): aqui solo se
   ve y se cambia lo de ESTE estudio.
-- Cartera = empresas con Empresa.asignado_a_usuario_id = esa persona (un solo
-  responsable por empresa: asignarla a alguien la quita de quien la tenia).
+- Cartera compartida (app/cartera.py): varias personas pueden llevar la misma
+  empresa; darle una empresa a alguien no se la quita a nadie. Cada empresa
+  tiene ademas un responsable (uno solo).
 - Quitar a alguien del equipo desactiva su membresia (se conserva el
-  historial) y sus empresas pasan a otra persona o quedan sin asignar.
+  historial); sus empresas pasan a otra persona o siguen con quienes ya las
+  compartian.
 - Siempre queda al menos un administrador.
 """
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.orm import Session
 
+from app.cartera import cartera_de, fijar_cartera, pasar_cartera
 from app.database import get_db
 from app.deps import get_admin_actual
 from app.membresias import admins_activos, desactivar, es_miembro_activo, membresia, miembros_activos
@@ -24,12 +27,7 @@ ROLES = ("admin", "miembro")
 
 
 def _miembro(db: Session, usuario: Usuario, u: Usuario, m: Membresia) -> MiembroEquipoResponse:
-    empresa_ids = [
-        fila[0]
-        for fila in db.query(Empresa.id)
-        .filter(Empresa.tenant_id == usuario.tenant_id, Empresa.asignado_a_usuario_id == u.id)
-        .all()
-    ]
+    suyas = cartera_de(db, usuario.tenant_id, u.id)
     otros = (
         db.query(Membresia)
         .filter(Membresia.usuario_id == u.id, Membresia.activo.is_(True), Membresia.tenant_id != usuario.tenant_id)
@@ -37,7 +35,9 @@ def _miembro(db: Session, usuario: Usuario, u: Usuario, m: Membresia) -> Miembro
     )
     return MiembroEquipoResponse(
         usuario_id=u.id, email=u.email, nombre=u.nombre, apellidos=u.apellidos, rol=m.rol, es_yo=u.id == usuario.id,
-        ultimo_login=u.ultimo_login, miembro_desde=m.creado_en, empresa_ids=empresa_ids, otros_estudios=otros,
+        ultimo_login=u.ultimo_login, miembro_desde=m.creado_en, otros_estudios=otros,
+        empresa_ids=[e.id for e in suyas],
+        responsable_ids=[e.id for e in suyas if e.asignado_a_usuario_id == u.id],
     )
 
 
@@ -83,7 +83,11 @@ def cambiar_cartera(
     usuario: Usuario = Depends(get_admin_actual),
     db: Session = Depends(get_db),
 ):
-    """Deja la cartera de la persona exactamente con estas empresas (las demas suyas quedan sin asignar)."""
+    """
+    Deja a la persona llevando exactamente estas empresas. No le quita
+    ninguna a nadie mas (cartera compartida); en las que no tenian
+    responsable queda como responsable.
+    """
     u, m = _membresia_activa(db, usuario, usuario_id)
     pedidas = set(data.empresa_ids)
     validas = {
@@ -92,14 +96,7 @@ def cambiar_cartera(
     } if pedidas else set()
     if validas != pedidas:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Una o mas empresas no son de este estudio")
-    sueltas = db.query(Empresa).filter(Empresa.tenant_id == usuario.tenant_id, Empresa.asignado_a_usuario_id == u.id)
-    if pedidas:
-        sueltas = sueltas.filter(Empresa.id.notin_(pedidas))
-    sueltas.update({Empresa.asignado_a_usuario_id: None}, synchronize_session=False)
-    if pedidas:
-        db.query(Empresa).filter(Empresa.tenant_id == usuario.tenant_id, Empresa.id.in_(pedidas)).update(
-            {Empresa.asignado_a_usuario_id: u.id}, synchronize_session=False
-        )
+    fijar_cartera(db, usuario.tenant_id, u.id, pedidas)
     db.commit()
     return _miembro(db, usuario, u, m)
 
@@ -119,8 +116,6 @@ def quitar_del_equipo(
     destino = data.pasar_a_usuario_id
     if destino is not None and (destino == u.id or not es_miembro_activo(db, destino, usuario.tenant_id)):
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="La persona que recibe las empresas no esta en tu equipo")
-    db.query(Empresa).filter(Empresa.tenant_id == usuario.tenant_id, Empresa.asignado_a_usuario_id == u.id).update(
-        {Empresa.asignado_a_usuario_id: destino}, synchronize_session=False
-    )
+    pasar_cartera(db, usuario.tenant_id, u.id, destino)
     desactivar(m)
     db.commit()

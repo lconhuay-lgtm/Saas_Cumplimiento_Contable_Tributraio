@@ -8,7 +8,8 @@ from sqlalchemy import event, or_
 from sqlalchemy.orm import Session
 from sqlalchemy.orm.attributes import set_committed_value
 
-from app.models import Membresia, Tenant, Usuario
+from app.cartera import personas_por_empresa
+from app.models import Empresa, Membresia, Tenant, Usuario
 
 
 def _ahora() -> datetime:
@@ -114,19 +115,24 @@ def es_miembro_activo(db: Session, usuario_id: str, tenant_id: str) -> bool:
     return bool(m and m.activo)
 
 
-def destinatarios_de_empresa(db: Session, tenant_id: str, asignado_id: str | None) -> list[Usuario]:
+def destinatarios_de_empresa(db: Session, empresa: Empresa) -> list[Usuario]:
     """
     Quienes reciben correos de una empresa: los administradores de su estudio
-    y la persona que la tiene asignada, que tengan el aviso por correo. Por
-    membresia: una persona que esta en dos estudios recibe los de ambos.
+    y todas las personas que la llevan (cartera compartida, app/cartera.py),
+    que tengan el aviso por correo. Por membresia: una persona que esta en
+    dos estudios recibe los de ambos.
     """
-    _curar_sin_membresia(db, tenant_id)
+    _curar_sin_membresia(db, empresa.tenant_id)
+    la_llevan = personas_por_empresa(db, [empresa]).get(empresa.id, [])
+    condicion = Membresia.rol == "admin"
+    if la_llevan:
+        condicion = or_(condicion, Usuario.id.in_(la_llevan))
     return (
         db.query(Usuario)
         .join(Membresia, Membresia.usuario_id == Usuario.id)
-        .filter(Membresia.tenant_id == tenant_id, Membresia.activo.is_(True))
+        .filter(Membresia.tenant_id == empresa.tenant_id, Membresia.activo.is_(True))
         .filter(Usuario.forma_notificacion == "correo")
-        .filter(or_(Membresia.rol == "admin", Usuario.id == asignado_id))
+        .filter(condicion)
         .all()
     )
 

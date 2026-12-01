@@ -28,6 +28,7 @@ from bs4 import BeautifulSoup
 from sqlalchemy import or_
 from sqlalchemy.orm import Session
 
+from app.cartera import condicion_en_cartera
 from app.models import CronogramaVencimiento, Empresa
 from app.hora_peru import etiqueta_de_hoy, hoy_peru
 
@@ -323,7 +324,7 @@ def _empresas_para_cronograma(db: Session, tenant_id: str, usuario=None) -> list
     seguir apareciendo.
 
     `usuario` opcional (a pedido, control de acceso por rol): si se pasa y
-    no es admin, se acota ademas a lo que tiene asignado -- igual criterio
+    no es admin, se acota ademas a su cartera -- igual criterio
     que filtrar_empresas_visibles en app/acceso.py, repetido aca en vez de
     importarlo porque este modulo no depende de FastAPI/HTTPException para
     nada mas. Se deja None para app/tareas.py (generar_tareas_mes), que
@@ -332,7 +333,7 @@ def _empresas_para_cronograma(db: Session, tenant_id: str, usuario=None) -> list
     """
     query = db.query(Empresa).filter(Empresa.tenant_id == tenant_id, *condiciones_empresa_con_obligaciones())
     if usuario is not None and usuario.rol != "admin":
-        query = query.filter(Empresa.asignado_a_usuario_id == usuario.id)
+        query = query.filter(condicion_en_cartera(usuario.id))
     return query.all()
 
 

@@ -1,13 +1,13 @@
 "use client";
 import { useMemo, useState } from "react";
-import { Check, Search, X } from "lucide-react";
+import { Check, Copy, Search, X } from "lucide-react";
 import FiltroDigitoRuc, { coincideDigitoRuc } from "../cumplimiento/FiltroDigitoRuc";
 
 // Elegir empresas para la cartera de una persona: busqueda por razon social o
 // RUC (sin importar tildes ni mayusculas), ultimo digito del RUC, "sin
-// asignar" y "seleccionadas", y marcar de una vez todo lo que se ve. Cada
-// empresa muestra quien la tiene hoy: una empresa tiene un solo responsable,
-// asi que elegirla aca la pasa a esta persona.
+// asignar" y "seleccionadas", marcar de una vez todo lo que se ve y copiar la
+// cartera de otra persona. Cartera compartida: cada empresa muestra quien mas
+// la lleva y elegirla aca no se la quita a nadie.
 function normalizar(texto) {
   return String(texto || "")
     .normalize("NFD")
@@ -26,6 +26,7 @@ export default function SelectorEmpresas({ empresas, nombres, seleccion, onCambi
   const [digitos, setDigitos] = useState([]);
   const [vista, setVista] = useState("todas");
   const elegidas = useMemo(() => new Set(seleccion), [seleccion]);
+  const llevan = (e) => e.llevan_usuario_ids || [];
 
   const visibles = useMemo(() => {
     const q = normalizar(busqueda.trim());
@@ -33,10 +34,28 @@ export default function SelectorEmpresas({ empresas, nombres, seleccion, onCambi
       .filter((e) => !q || normalizar(e.razon_social).includes(q) || String(e.ruc).includes(q))
       .filter((e) => coincideDigitoRuc(e.ruc, digitos))
       .filter((e) =>
-        vista === "libres" ? !e.asignado_a_usuario_id : vista === "elegidas" ? elegidas.has(e.id) : true,
+        vista === "libres" ? llevan(e).length === 0 : vista === "elegidas" ? elegidas.has(e.id) : true,
       )
       .sort((a, b) => (a.razon_social || "").localeCompare(b.razon_social || ""));
   }, [empresas, busqueda, digitos, vista, elegidas]);
+
+  // "Copiar la cartera de...": las personas que llevan al menos una empresa (menos la que se edita).
+  const carteras = useMemo(() => {
+    const por = {};
+    for (const e of empresas) {
+      for (const uid of llevan(e)) {
+        if (uid !== duenoId && nombres[uid]) (por[uid] = por[uid] || []).push(e.id);
+      }
+    }
+    return Object.entries(por)
+      .map(([uid, ids]) => ({ uid, ids, nombre: nombres[uid] }))
+      .sort((a, b) => a.nombre.localeCompare(b.nombre));
+  }, [empresas, nombres, duenoId]);
+
+  function copiarDe(uid) {
+    const otra = carteras.find((c) => c.uid === uid);
+    if (otra) onCambio([...new Set([...seleccion, ...otra.ids])]);
+  }
 
   function alternar(id) {
     onCambio(elegidas.has(id) ? seleccion.filter((x) => x !== id) : [...seleccion, id]);
@@ -95,11 +114,30 @@ export default function SelectorEmpresas({ empresas, nombres, seleccion, onCambi
           {visibles.length} de {empresas.length} · <b className="text-ink">{seleccion.length}</b> seleccionada
           {seleccion.length === 1 ? "" : "s"}
         </span>
-        {visibles.length > 0 && (
-          <button type="button" onClick={alternarVisibles} className="font-semibold text-accent hover:underline">
-            {todasVisiblesElegidas ? "Desmarcar las que se ven" : `Marcar las ${visibles.length} que se ven`}
-          </button>
-        )}
+        <span className="flex items-center gap-3">
+          {carteras.length > 0 && (
+            <label className="flex items-center gap-1 text-slate-500" title="Suma a la selección las empresas que lleva esa persona">
+              <Copy size={12} strokeWidth={2} />
+              <select
+                value=""
+                onChange={(ev) => copiarDe(ev.target.value)}
+                className="cursor-pointer bg-transparent font-semibold text-accent outline-none hover:underline"
+              >
+                <option value="">Copiar la cartera de…</option>
+                {carteras.map((c) => (
+                  <option key={c.uid} value={c.uid}>
+                    {c.nombre} ({c.ids.length})
+                  </option>
+                ))}
+              </select>
+            </label>
+          )}
+          {visibles.length > 0 && (
+            <button type="button" onClick={alternarVisibles} className="font-semibold text-accent hover:underline">
+              {todasVisiblesElegidas ? "Desmarcar las que se ven" : `Marcar las ${visibles.length} que se ven`}
+            </button>
+          )}
+        </span>
       </div>
 
       <ul className={`${alto} overflow-y-auto border-t border-slate-100`}>
@@ -108,7 +146,7 @@ export default function SelectorEmpresas({ empresas, nombres, seleccion, onCambi
         )}
         {visibles.map((e) => {
           const ok = elegidas.has(e.id);
-          const otro = e.asignado_a_usuario_id && e.asignado_a_usuario_id !== duenoId ? nombres[e.asignado_a_usuario_id] : null;
+          const otros = llevan(e).filter((uid) => uid !== duenoId).map((uid) => nombres[uid] || "otra persona");
           return (
             <li key={e.id}>
               <button
@@ -129,17 +167,19 @@ export default function SelectorEmpresas({ empresas, nombres, seleccion, onCambi
                   <span className="block truncate text-sm font-medium text-ink">{e.razon_social || e.ruc}</span>
                   <span className="block text-[11px] tabular-nums text-slate-400">{e.ruc}</span>
                 </span>
-                {otro ? (
+                {otros.length > 0 ? (
                   <span
-                    className={`shrink-0 rounded-full px-2 py-0.5 text-[10px] font-semibold ${
-                      ok ? "bg-amber-100 text-amber-800" : "bg-slate-100 text-slate-500"
+                    className={`max-w-[45%] shrink-0 truncate rounded-full px-2 py-0.5 text-[10px] font-semibold ${
+                      ok ? "bg-sky-100 text-sky-800" : "bg-slate-100 text-slate-500"
                     }`}
-                    title={ok ? `Al guardar deja de estar con ${otro}` : `Hoy la tiene ${otro}`}
+                    title={`También la lleva${otros.length > 1 ? "n" : ""}: ${otros.join(", ")}`}
                   >
-                    {ok ? `pasa de ${otro}` : `con ${otro}`}
+                    {ok ? "también con " : "con "}
+                    {otros[0]}
+                    {otros.length > 1 ? ` +${otros.length - 1}` : ""}
                   </span>
                 ) : (
-                  !e.asignado_a_usuario_id && (
+                  llevan(e).length === 0 && (
                     <span className="shrink-0 rounded-full bg-emerald-50 px-2 py-0.5 text-[10px] font-semibold text-emerald-700">
                       libre
                     </span>

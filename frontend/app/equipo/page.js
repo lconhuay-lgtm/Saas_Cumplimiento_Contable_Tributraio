@@ -190,7 +190,7 @@ export default function EquipoPage() {
 
   const nombres = useMemo(() => Object.fromEntries(miembros.map((m) => [m.usuario_id, nombreDe(m)])), [miembros]);
   const porId = useMemo(() => Object.fromEntries(empresas.map((e) => [e.id, e])), [empresas]);
-  const sinAsignar = empresas.filter((e) => !e.asignado_a_usuario_id).length;
+  const sinAsignar = empresas.filter((e) => !(e.llevan_usuario_ids || []).length).length;
   const pendientes = invitaciones.filter((i) => ["pendiente", "vencida"].includes(estadoInvitacion(i).clave));
   const historial = invitaciones.filter((i) => !["pendiente", "vencida"].includes(estadoInvitacion(i).clave));
   const admins = miembros.filter((m) => m.rol === "admin").length;
@@ -249,8 +249,8 @@ export default function EquipoPage() {
           <div>
             <h1 className="text-2xl font-extrabold tracking-tight text-ink">Mi equipo</h1>
             <p className="mt-1 max-w-2xl text-sm text-slate-600">
-              Las personas que trabajan en este estudio y la cartera de empresas de cada una. Un usuario ve solo sus
-              empresas; un administrador ve todas y maneja el equipo.
+              Las personas que trabajan en este estudio y la cartera de empresas de cada una. Varias personas pueden
+              llevar la misma empresa. Un usuario ve solo las suyas; un administrador ve todas y maneja el equipo.
             </p>
           </div>
         </div>
@@ -336,7 +336,8 @@ export default function EquipoPage() {
           )}
           <p className="mt-4 text-xs text-slate-400">
             Si la persona ya tiene cuenta en Anzen Sol (por ejemplo, en otro estudio), entra con su contraseña de siempre
-            y luego pasa de un estudio a otro desde el menú. Puedes cambiar su cartera cuando quieras.
+            y luego pasa de un estudio a otro desde el menú. Darle empresas no se las quita a nadie: si alguien más ya
+            las lleva, las comparten.
           </p>
         </form>
 
@@ -379,9 +380,14 @@ export default function EquipoPage() {
                           <Briefcase size={13} strokeWidth={2} />
                           {m.rol === "admin"
                             ? suyas.length
-                              ? `Ve todas · responsable de ${suyas.length}`
+                              ? `Ve todas · lleva ${suyas.length}`
                               : "Ve todas las empresas"
                             : `${suyas.length} empresa${suyas.length === 1 ? "" : "s"} en su cartera`}
+                          {suyas.length > 0 && (m.responsable_ids || []).length > 0 && (
+                            <span className="font-normal text-slate-400">
+                              · responsable de {m.responsable_ids.length}
+                            </span>
+                          )}
                         </span>
                         <button
                           type="button"
@@ -548,6 +554,12 @@ export default function EquipoPage() {
         <ModalQuitar
           miembro={quitando}
           otros={miembros.filter((m) => m.usuario_id !== quitando.usuario_id)}
+          soloSuyas={
+            empresas.filter((e) => {
+              const llevan = e.llevan_usuario_ids || [];
+              return llevan.length === 1 && llevan[0] === quitando.usuario_id;
+            }).length
+          }
           onCerrar={() => setQuitando(null)}
           onConfirmar={async (pasarA) => {
             const ok = await accion(
@@ -594,8 +606,8 @@ function ModalCartera({ miembro, empresas, nombres, onCerrar, onGuardar }) {
             <h3 className="font-heading text-lg font-bold text-ink">Cartera de {nombreDe(miembro)}</h3>
             <p className="text-xs text-slate-500">
               {miembro.rol === "admin"
-                ? "Como administrador ya ve todas; aquí eliges de cuáles es responsable."
-                : "Solo verá las empresas que marques."}
+                ? "Como administrador ya ve todas; aquí eliges las que lleva. No se las quita a nadie."
+                : "Solo verá las empresas que marques. Marcarlas no se las quita a quien ya las lleva."}
             </p>
           </div>
           <button onClick={onCerrar} className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-100" aria-label="Cerrar">
@@ -619,7 +631,7 @@ function ModalCartera({ miembro, empresas, nombres, onCerrar, onGuardar }) {
                 {nuevas > 0 && <b className="text-emerald-700">+{nuevas} nueva{nuevas === 1 ? "" : "s"}</b>}
                 {nuevas > 0 && quitadas > 0 && " · "}
                 {quitadas > 0 && <b className="text-red-600">−{quitadas} quitada{quitadas === 1 ? "" : "s"}</b>}
-                {quitadas > 0 && " (quedan sin asignar)"}
+                {quitadas > 0 && " (siguen con quien más las lleve)"}
               </>
             ) : (
               "Sin cambios"
@@ -648,10 +660,11 @@ function ModalCartera({ miembro, empresas, nombres, onCerrar, onGuardar }) {
   );
 }
 
-function ModalQuitar({ miembro, otros, onCerrar, onConfirmar }) {
+function ModalQuitar({ miembro, otros, soloSuyas, onCerrar, onConfirmar }) {
   const [pasarA, setPasarA] = useState("");
   const [quitando, setQuitando] = useState(false);
   const n = miembro.empresa_ids.length;
+  const compartidas = n - soloSuyas;
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-ink/60 p-6" onClick={onCerrar}>
@@ -670,17 +683,25 @@ function ModalQuitar({ miembro, otros, onCerrar, onConfirmar }) {
               Sus {n} empresa{n === 1 ? "" : "s"} pasan a
             </label>
             <select value={pasarA} onChange={(e) => setPasarA(e.target.value)} className="campo-input">
-              <option value="">Quedan sin asignar</option>
+              <option value="">Nadie más (siguen con quienes ya las comparten)</option>
               {otros.map((o) => (
                 <option key={o.usuario_id} value={o.usuario_id}>
                   {nombreDe(o)} ({o.rol === "admin" ? "administrador" : "usuario"})
                 </option>
               ))}
             </select>
-            {!pasarA && (
+            {!pasarA && compartidas > 0 && (
+              <p className="mt-1.5 text-[11px] text-slate-500">
+                {compartidas === 1
+                  ? "1 la comparte con alguien más del equipo: se queda con esa persona."
+                  : `${compartidas} las comparte con alguien más del equipo: se quedan con esas personas.`}
+              </p>
+            )}
+            {!pasarA && soloSuyas > 0 && (
               <p className="mt-1.5 text-[11px] text-amber-700">
-                Sin responsable, en Liquidación en vivo nadie podrá cambiar sus credenciales de la API hasta que la
-                asignes.
+                {soloSuyas === 1
+                  ? "1 empresa la lleva solo esta persona: quedará sin nadie (y sin responsable para la API del SIRE)."
+                  : `${soloSuyas} empresas las lleva solo esta persona: quedarán sin nadie (y sin responsable para la API del SIRE).`}
               </p>
             )}
           </div>

@@ -490,7 +490,7 @@ function TareasPageContenido() {
           <select
             value={filtroAsignado}
             onChange={(e) => setFiltroAsignado(e.target.value)}
-            title="Cartera: filtrar por quien tiene asignada la empresa de cada tarea"
+            title="Cartera: las tareas de las empresas que lleva cada persona (varias pueden llevar la misma)"
             className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-sm text-slate-600 focus:border-accent focus:outline-none"
           >
             <option value="">Todas las carteras</option>

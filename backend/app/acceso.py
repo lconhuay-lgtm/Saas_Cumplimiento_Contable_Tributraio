@@ -4,8 +4,9 @@ Usuario.rol existia en el modelo pero no restringia nada, cualquier
 usuario del tenant veia todas sus empresas por igual).
 
 Regla: "admin" ve todas las empresas del tenant (comportamiento de
-siempre); "miembro" ve SOLO las que tiene asignadas
-(Empresa.asignado_a_usuario_id == su propio id) -- y por extension, solo
+siempre); "miembro" ve SOLO las que lleva
+(las de su cartera: varias personas pueden llevar la misma empresa, ver
+app/cartera.py) -- y por extension, solo
 los mensajes/tareas/jobs que cuelgan de esas empresas, porque todos esos
 listados se filtran uniendo con Empresa y aplicando la misma condicion.
 
@@ -16,6 +17,7 @@ empresas.py, consultas.py, ficha_ruc.py y tareas.py.
 from fastapi import HTTPException, status
 from sqlalchemy.orm import Query, Session
 
+from app.cartera import condicion_en_cartera
 from app.models import Empresa, Usuario
 
 
@@ -27,11 +29,11 @@ def filtrar_empresas_visibles(query: Query, usuario: Usuario) -> Query:
     """
     Aplica a cualquier query que ya tenga Empresa en el FROM/JOIN --
     siempre acota por tenant primero (aislamiento de siempre, sin cambios),
-    y ademas por asignacion si quien pregunta no es admin.
+    y ademas por su cartera si quien pregunta no es admin.
     """
     query = query.filter(Empresa.tenant_id == usuario.tenant_id)
     if not es_admin(usuario):
-        query = query.filter(Empresa.asignado_a_usuario_id == usuario.id)
+        query = query.filter(condicion_en_cartera(usuario.id))
     return query
 
 

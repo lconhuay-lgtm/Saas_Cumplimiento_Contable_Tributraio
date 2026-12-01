@@ -28,6 +28,7 @@ from app.schemas import (
 from app import tareas as tareas_logic
 from app.cronograma_sunat import condiciones_empresa_con_obligaciones
 from app.acceso import filtrar_empresas_visibles, obtener_empresa_visible
+from app.cartera import condicion_en_cartera
 from app.hora_peru import etiqueta_de_hoy, hoy_peru
 
 logger = logging.getLogger("app.routers.tareas")
@@ -199,9 +200,9 @@ def listar_tareas_endpoint(
     estado: str | None = None,
     empresa_id: str | None = None,
     periodo: str | None = None,
-    # Cartera: filtrar por el usuario asignado a la EMPRESA de la tarea (no
+    # Cartera: las tareas de las empresas que lleva esa persona (no
     # hay un campo de asignacion en la tarea misma -- se hereda de la
-    # empresa, ver TareaObligacionResponse.empresa_asignado_a_usuario_id).
+    # empresa; varias personas pueden llevar la misma, ver app/cartera.py).
     asignado_a_usuario_id: str | None = None,
     # Rango de fechas, para que el calendario de /cronograma pueda pedir
     # "las tareas con vencimiento en este mes" ademas del cronograma
@@ -250,7 +251,7 @@ def listar_tareas_endpoint(
     if periodo:
         query = query.filter(TareaObligacion.periodo == periodo)
     if asignado_a_usuario_id:
-        query = query.filter(Empresa.asignado_a_usuario_id == asignado_a_usuario_id)
+        query = query.filter(condicion_en_cartera(asignado_a_usuario_id))
     if fecha_desde:
         query = query.filter(TareaObligacion.fecha_vencimiento >= fecha_desde)
     if fecha_hasta:

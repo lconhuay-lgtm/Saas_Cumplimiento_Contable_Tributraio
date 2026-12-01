@@ -60,6 +60,7 @@ class MiembroEquipoResponse(BaseModel):
     miembro_desde: datetime
     empresa_ids: list[str] = []
     otros_estudios: int = 0  # en cuantos estudios mas trabaja esta persona
+    responsable_ids: list[str] = []  # de su cartera, las que tiene como responsable
 
 
 class CambiarRolMiembroRequest(BaseModel):
@@ -168,15 +169,20 @@ class EmpresaResponse(BaseModel):
     # Contribuyentes y UESP" en vez del cronograma general por ultimo
     # digito de RUC (ver app.cronograma_sunat.grupo_para_empresa).
     es_buen_contribuyente: bool = False
-    # Cartera: usuario del tenant que sigue esta empresa (None = sin
-    # asignar). Ver Usuario.asignado_a_usuario_id en models.py -- es
-    # informativo/filtrable, no restringe quien puede ver la empresa.
+    # Responsable de la empresa (None = sin responsable) y todas las personas
+    # que la llevan en su cartera, responsable primero (ver app/cartera.py).
     asignado_a_usuario_id: str | None = None
+    llevan_usuario_ids: list[str] = []
     # Debe presentar la PLAME (ver app/plame.py): muestra el boton para copiar su clave SOL.
     obligada_plame: bool = False
 
     class Config:
         from_attributes = True
+
+
+class EmpresaPersonasRequest(BaseModel):
+    """Quienes llevan la empresa (cartera compartida); reemplaza la lista entera."""
+    usuario_ids: list[str] = Field(default_factory=list, max_length=200)
 
 
 class EmpresaUpdate(BaseModel):
@@ -185,9 +191,10 @@ class EmpresaUpdate(BaseModel):
     # "activo" siga funcionando exactamente igual que antes).
     es_canario: bool | None = None
     es_buen_contribuyente: bool | None = None
-    # None es un valor VALIDO aca (significa "desasignar") -- el handler en
-    # routers/empresas.py distingue "no vino en el request" de "vino como
-    # null" via model_fields_set, no con este default.
+    # Responsable. None es un valor VALIDO aca ("sin responsable") -- el
+    # handler en routers/empresas.py distingue "no vino en el request" de
+    # "vino como null" via model_fields_set, no con este default. Quien era
+    # responsable sigue llevando la empresa.
     asignado_a_usuario_id: str | None = None
 
 
@@ -1104,6 +1111,7 @@ class LiquidacionEventoItem(BaseModel):
 class LiquidacionDetalleResponse(LiquidacionEmpresaItem):
     api_client_id: str | None  # enmascarado: solo los ultimos 4 caracteres
     puede_editar_api: bool
+    puede_trabajar: bool = False  # admin o quien lleva la empresa (cartera compartida)
     es_admin: bool
     eventos: list[LiquidacionEventoItem]
 

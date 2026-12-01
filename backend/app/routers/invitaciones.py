@@ -19,6 +19,7 @@ from datetime import datetime, timedelta, timezone
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.orm import Session
 
+from app.cartera import dar
 from app.database import get_db
 from app.membresias import asegurar_membresia_propia, es_miembro_activo, membresia, recordar_estudio
 from app.models import Usuario, Tenant, InvitacionUsuario, InvitacionUsuarioEmpresa, Empresa, Membresia
@@ -308,9 +309,13 @@ def aceptar_invitacion(token: str, data: InvitacionAceptarRequest, db: Session =
             .all()
         ]
         if empresa_ids:
-            db.query(Empresa).filter(Empresa.id.in_(empresa_ids)).update(
-                {Empresa.asignado_a_usuario_id: nuevo_usuario.id}, synchronize_session=False
-            )
+            # Cartera compartida: las suma a su cartera sin quitarselas a nadie.
+            for empresa in (
+                db.query(Empresa)
+                .filter(Empresa.tenant_id == invitacion.tenant_id, Empresa.id.in_(empresa_ids))
+                .all()
+            ):
+                dar(db, empresa, nuevo_usuario.id)
 
     invitacion.usado_en = datetime.now(timezone.utc)
     db.commit()

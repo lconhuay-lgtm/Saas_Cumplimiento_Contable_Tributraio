@@ -5,10 +5,13 @@ Liquidacion en vivo -- Etapa 1 (configuracion y acceso).
   el plan, Tenant.liquidacion_incluidas; pasarse no se bloquea, se cobra aparte).
 - El responsable asignado (Empresa.asignado_a_usuario_id) es el unico que
   guarda o borra las credenciales de la API del SIRE.
+- Quienes llevan la empresa en su cartera (app/cartera.py, pueden ser varias
+  personas) o un admin hacen el trabajo del dia: probar la conexion, el
+  regimen, leer de SUNAT, Revisado, ventas proyectadas y compras.
 - "Probar conexion" pide el token a SUNAT y lista los periodos del SIRE.
-- El regimen se sugiere por el codigo de tributo de sus pagos de Renta y el
-  responsable (o un admin) lo confirma o lo cambia.
-- Bloque 1 del piloto: el responsable (o un admin) pide leer de SUNAT los
+- El regimen se sugiere por el codigo de tributo de sus pagos de Renta y
+  quien lleva la empresa (o un admin) lo confirma o lo cambia.
+- Bloque 1 del piloto: quien lleva la empresa (o un admin) pide leer de SUNAT los
   datos de un periodo (ver jobs_liquidacion.py) y ve el avance y lo guardado.
 - Bloque 2: el estimado del IGV y la Renta del periodo (calculo_liquidacion.py)
   en el tablero de la empresa y en el panel de las empresas activadas.
@@ -24,6 +27,7 @@ from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from app.acceso import es_admin, filtrar_empresas_visibles, obtener_empresa_visible
+from app.cartera import puede_trabajar
 from app.calculo_liquidacion import ACCION_VENTAS_ESCRITAS, calcular_periodo, serie_diaria
 from app.credito_compras import MESES_ATRAS, MOTIVOS as MOTIVOS_COMPRA, RevisionCompras
 from app.cumplimiento import filtrar_activas_en_sunat
@@ -250,6 +254,7 @@ def detalle_liquidacion(empresa_id: str, db: Session = Depends(get_db), usuario:
         **_item(db, empresa, config),
         "api_client_id": f"••••{client_id[-4:]}" if client_id else None,
         "puede_editar_api": empresa.asignado_a_usuario_id == usuario.id,
+        "puede_trabajar": puede_trabajar(db, empresa, usuario),
         "es_admin": es_admin(usuario),
         "eventos": [
             LiquidacionEventoItem(accion=ev.accion, detalle=ev.detalle, usuario_nombre=_nombre(u), creado_en=ev.creado_en)
@@ -295,8 +300,8 @@ def borrar_api_sire(empresa_id: str, db: Session = Depends(get_db), usuario: Usu
 @router.post("/empresas/{empresa_id}/liquidacion/probar", response_model=LiquidacionEmpresaItem)
 def probar_api_sire(empresa_id: str, db: Session = Depends(get_db), usuario: Usuario = Depends(get_usuario_actual)):
     empresa = obtener_empresa_visible(empresa_id, usuario, db)
-    if not (es_admin(usuario) or empresa.asignado_a_usuario_id == usuario.id):
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Solo el responsable asignado o un administrador puede probar la conexión.")
+    if not puede_trabajar(db, empresa, usuario):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Solo quien lleva esta empresa o un administrador puede probar la conexión.")
     config = db.get(LiquidacionEmpresa, empresa.id)
     if config is None or not config.api_client_id or not config.api_secret_cifrado:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Primero guarda las credenciales de la API del SIRE.")
@@ -333,8 +338,8 @@ def cambiar_regimen(
     usuario: Usuario = Depends(get_usuario_actual),
 ):
     empresa = obtener_empresa_visible(empresa_id, usuario, db)
-    if not (es_admin(usuario) or empresa.asignado_a_usuario_id == usuario.id):
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Solo el responsable asignado o un administrador puede cambiar el régimen.")
+    if not puede_trabajar(db, empresa, usuario):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Solo quien lleva esta empresa o un administrador puede cambiar el régimen.")
     if datos.regimen not in REGIMENES_LIQUIDACION:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Régimen no válido.")
     config = _config(db, empresa.id)
@@ -346,8 +351,8 @@ def cambiar_regimen(
 
 # --- Bloque 1: lecturas de SUNAT ---
 
-def _puede_leer(empresa: Empresa, usuario: Usuario) -> bool:
-    return es_admin(usuario) or empresa.asignado_a_usuario_id == usuario.id
+def _puede_leer(db: Session, empresa: Empresa, usuario: Usuario) -> bool:
+    return puede_trabajar(db, empresa, usuario)
 
 
 def _resumen_periodo(db: Session, empresa_id: str, periodo: str, hasta_cuenta: str) -> dict:
@@ -400,7 +405,7 @@ def _estado_lecturas(db: Session, empresa: Empresa, usuario: Usuario, periodo: s
     return {
         "periodo": periodo,
         "en_curso": bool(lecturas_en_curso(db, empresa.id, datetime.now(timezone.utc))),
-        "puede_leer": _puede_leer(empresa, usuario),
+        "puede_leer": _puede_leer(db, empresa, usuario),
         "lecturas": ultimas,
         "resumen": _resumen_periodo(db, empresa.id, periodo, rango_fuente("cuenta_control", periodo, hoy)[1]),
     }
@@ -425,8 +430,8 @@ def pedir_lecturas(
     usuario: Usuario = Depends(get_usuario_actual),
 ):
     empresa = obtener_empresa_visible(empresa_id, usuario, db)
-    if not _puede_leer(empresa, usuario):
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Solo el responsable asignado o un administrador puede leer los datos de SUNAT.")
+    if not _puede_leer(db, empresa, usuario):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Solo quien lleva esta empresa o un administrador puede leer los datos de SUNAT.")
     config = db.get(LiquidacionEmpresa, empresa.id)
     if config is None or not config.activa:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Primero un administrador debe activar la Liquidación en vivo para esta empresa.")
@@ -500,7 +505,7 @@ def ver_calculo(
         **calculo,
         "atencion": ([motivo] if motivo else []) + calculo["atencion"],
         "revisado": _revisiones(db, [empresa.id], periodo).get(empresa.id),
-        "puede_revisar": _puede_leer(empresa, usuario),
+        "puede_revisar": _puede_leer(db, empresa, usuario),
     }
 
 
@@ -513,8 +518,8 @@ def marcar_revisado(
 ):
     """Marca "Revisado" (4.9): el responsable o un admin; se puede marcar varias veces y vale la ultima."""
     empresa = obtener_empresa_visible(empresa_id, usuario, db)
-    if not _puede_leer(empresa, usuario):
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Solo el responsable asignado o un administrador puede marcarla como revisada.")
+    if not _puede_leer(db, empresa, usuario):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Solo quien lleva esta empresa o un administrador puede marcarla como revisada.")
     _evento(db, empresa.id, usuario, "revisado", datos.periodo)
     db.commit()
     return _revisiones(db, [empresa.id], datos.periodo)[empresa.id]
@@ -533,8 +538,8 @@ def escribir_ventas_proyectadas(
     Sin monto vuelve a las calculadas. Devuelve el calculo ya rehecho.
     """
     empresa = obtener_empresa_visible(empresa_id, usuario, db)
-    if not _puede_leer(empresa, usuario):
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Solo el responsable asignado o un administrador puede escribir las ventas proyectadas.")
+    if not _puede_leer(db, empresa, usuario):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Solo quien lleva esta empresa o un administrador puede escribir las ventas proyectadas.")
     if datos.periodo != hoy_peru().strftime("%Y-%m"):
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Las ventas proyectadas son solo del mes en curso.")
     monto = "" if datos.monto is None else str(datos.monto)
@@ -676,7 +681,7 @@ def _compras(db: Session, empresa: Empresa, usuario: Usuario, periodo: str) -> d
             for r, u in reglas
         ],
         "motivos": list(MOTIVOS_COMPRA),
-        "puede_decidir": _puede_leer(empresa, usuario),
+        "puede_decidir": _puede_leer(db, empresa, usuario),
     }
 
 
@@ -706,8 +711,8 @@ def decidir_compra(
     cambia el registro en SUNAT.
     """
     empresa = obtener_empresa_visible(empresa_id, usuario, db)
-    if not _puede_leer(empresa, usuario):
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Solo el responsable asignado o un administrador puede decidir sobre las compras.")
+    if not _puede_leer(db, empresa, usuario):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Solo quien lleva esta empresa o un administrador puede decidir sobre las compras.")
     compra = db.query(LiquidacionComprobante).filter(
         LiquidacionComprobante.empresa_id == empresa.id, LiquidacionComprobante.libro == "RCE",
         LiquidacionComprobante.car_sunat == car,
@@ -753,8 +758,8 @@ def quitar_regla_proveedor(
 ):
     """Deshace una regla del proveedor (5.10): queda inactiva, con quien y cuando."""
     empresa = obtener_empresa_visible(empresa_id, usuario, db)
-    if not _puede_leer(empresa, usuario):
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Solo el responsable asignado o un administrador puede quitar reglas.")
+    if not _puede_leer(db, empresa, usuario):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Solo quien lleva esta empresa o un administrador puede quitar reglas.")
     regla = db.get(LiquidacionReglaProveedor, regla_id)
     if regla is None or regla.empresa_id != empresa.id or not regla.activa:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="No se encontró esa regla.")
@@ -778,8 +783,8 @@ def leer_historial_compras(
     suspendidas.
     """
     empresa = obtener_empresa_visible(empresa_id, usuario, db)
-    if not _puede_leer(empresa, usuario):
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Solo el responsable asignado o un administrador puede pedir lecturas.")
+    if not _puede_leer(db, empresa, usuario):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Solo quien lleva esta empresa o un administrador puede pedir lecturas.")
     config = db.get(LiquidacionEmpresa, empresa.id)
     if config is None or not config.api_client_id or not config.api_secret_cifrado:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Falta configurar la API del SIRE de esta empresa.")

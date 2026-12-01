@@ -69,7 +69,8 @@ export default function SeccionLiquidacion({ empresaId }) {
   }
 
   const estado = ESTADOS_LIQUIDACION[datos.estado] || ESTADOS_LIQUIDACION.no_activada;
-  const puedeProbar = datos.puede_editar_api || datos.es_admin;
+  // Quien lleva la empresa (cartera compartida) o un admin; las credenciales, solo el responsable.
+  const puedeProbar = datos.puede_trabajar || datos.puede_editar_api || datos.es_admin;
   const tieneApi = datos.api_estado !== "sin_configurar";
   const mostrarFormulario = datos.puede_editar_api && datos.activa && (!tieneApi || editandoApi);
   const caja = "rounded-xl border border-slate-200 bg-white p-5";
@@ -242,7 +243,7 @@ export default function SeccionLiquidacion({ empresaId }) {
           <div className="mt-3 flex flex-wrap items-center gap-2">
             <select
               value={datos.regimen || ""}
-              disabled={!!ocupado || !(datos.es_admin || datos.puede_editar_api)}
+              disabled={!!ocupado || !puedeProbar}
               onChange={(e) => e.target.value && ejecutar("regimen", () => api.cambiarRegimenLiquidacion(empresaId, e.target.value))}
               className="rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm focus:border-accent focus:outline-none disabled:bg-slate-50"
             >
