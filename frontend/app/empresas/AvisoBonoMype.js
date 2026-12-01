@@ -5,7 +5,7 @@
 // Consultas > "CCI Unico") del 30/11 al 04/12/2026; el pago empieza el 23/12.
 // El aviso se apaga solo despues del 04/12. Para quitarlo del todo: borrar
 // este archivo y sus usos en empresas/page.js (useCciEmpresas y el aviso en
-// TarjetaEmpresa). La lectura del CCI (api /cci, lector_cci.py) NO es del bono
+// TarjetaEmpresa) y backend/app/routers/bono_mype.py con su lista. La lectura del CCI (api /cci, lector_cci.py) NO es del bono
 // y se queda: sirve para devoluciones, drawback, etc.
 // Lo que marca cada usuario (registrado / no figura / ocultar) se guarda solo
 // en su navegador: es un aviso de una semana, no un dato del sistema.
@@ -80,7 +80,19 @@ function horaCorta(iso) {
 // vuelve a preguntar cada 6 segundos.
 export function useCciEmpresas() {
   const [porEmpresa, setPorEmpresa] = useState({});
+  // Lista oficial de beneficiarias (anexo de la R.M. 000381-2026-TR) cruzada
+  // con las empresas visibles. null = no se pudo cargar: el aviso vuelve al
+  // flujo manual (consultar en la web del MTPE).
+  const [bono, setBono] = useState(null);
   const vigente = diasRestantes(hoyLima()) >= 0;
+
+  useEffect(() => {
+    if (!vigente) return;
+    api
+      .bonoMype()
+      .then((r) => setBono(Object.fromEntries(r.empresas.map((b) => [b.empresa_id, b]))))
+      .catch(() => setBono(null));
+  }, [vigente]);
 
   const cargar = useCallback(async () => {
     try {
@@ -114,7 +126,7 @@ export function useCciEmpresas() {
     }
   }, []);
 
-  return { porEmpresa, revisar };
+  return { porEmpresa, bono, revisar };
 }
 
 // Lo que dice SUNAT del CCI de la empresa, en una linea.
@@ -198,7 +210,7 @@ function Linea({ tono, icono, accion, children }) {
   );
 }
 
-export default function AvisoBonoMype({ empresa, entrandoSunat, onEntrarSunat, cci, onRevisarCci }) {
+export default function AvisoBonoMype({ empresa, entrandoSunat, onEntrarSunat, cci, onRevisarCci, oficial }) {
   const [listo, setListo] = useState(false);
   const [dias, setDias] = useState(-1);
   const [estado, setEstadoInterno] = useState(null);
@@ -219,7 +231,9 @@ export default function AvisoBonoMype({ empresa, entrandoSunat, onEntrarSunat, c
 
   if (!listo || dias < 0) return null;
   if (/BAJA/i.test(empresa.estado_contribuyente || "")) return null;
-  if (estado === "no_figura" || estado === "oculto") return null;
+  if (estado === "oculto") return null;
+  // Con la lista oficial cargada manda la lista; sin ella, lo que marco el usuario.
+  if (oficial ? !oficial.beneficiaria : estado === "no_figura") return null;
 
   const cciValido = !!cci && !cci.en_curso && (cci.cuentas || []).some(esValida);
 
@@ -247,7 +261,8 @@ export default function AvisoBonoMype({ empresa, entrandoSunat, onEntrarSunat, c
     );
   }
 
-  const esBeneficiaria = estado === "beneficiaria";
+  const esBeneficiaria = !!oficial?.beneficiaria || estado === "beneficiaria";
+  const trabajadores = oficial?.trabajadores || 0;
   const urgente = dias <= 1;
   const textoPlazo = dias === 0 ? "Vence hoy" : dias === 1 ? "Vence mañana" : `Quedan ${dias} días`;
 
@@ -290,7 +305,7 @@ export default function AvisoBonoMype({ empresa, entrandoSunat, onEntrarSunat, c
           <span className="flex flex-wrap items-center gap-x-2 gap-y-1">
             <span className="font-heading text-[15px] font-bold tracking-tight text-emerald-900">BonoMYPE</span>
             <span className="rounded-full bg-emerald-600 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wide text-white">
-              S/ 100 por trabajador
+              {oficial ? `Le tocan S/ ${oficial.monto}` : "S/ 100 por trabajador"}
             </span>
             <span
               className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-bold ${
@@ -302,7 +317,12 @@ export default function AvisoBonoMype({ empresa, entrandoSunat, onEntrarSunat, c
             </span>
           </span>
           <span className="mt-1 block text-xs leading-relaxed text-slate-600">
-            {esBeneficiaria ? (
+            {oficial ? (
+              <>
+                <b>Figura en la lista oficial</b> ({trabajadores} trabajador{trabajadores === 1 ? "" : "es"}). Su{" "}
+                <b>CCI</b> debe estar en SUNAT hasta el <b>viernes 04/12</b>.
+              </>
+            ) : esBeneficiaria ? (
               <>Esta empresa es beneficiaria: registra su <b>CCI</b> en SUNAT hasta el <b>viernes 04/12</b>.</>
             ) : (
               <>Si esta empresa es beneficiaria, registra su <b>CCI</b> en SUNAT hasta el <b>viernes 04/12</b>.</>
@@ -324,17 +344,27 @@ export default function AvisoBonoMype({ empresa, entrandoSunat, onEntrarSunat, c
       {abierto && (
         <div className="relative space-y-3 px-4 pb-4 animate-fade-in-up">
           {/* Paso 1 */}
-          <Paso numero={1} hecho={esBeneficiaria} titulo="¿Es beneficiaria?">
-            <p className="text-xs text-slate-600">
-              Consulta con el RUC en la web del Ministerio de Trabajo. Ahí también ves cuánto le corresponde.
-            </p>
+          <Paso numero={1} hecho={esBeneficiaria} titulo={oficial ? "Es beneficiaria" : "¿Es beneficiaria?"}>
+            {oficial ? (
+              <p className="text-xs text-slate-600">
+                Figura en la lista oficial del Ministerio de Trabajo (R.M. 000381-2026-TR) con{" "}
+                <b>
+                  {trabajadores} trabajador{trabajadores === 1 ? "" : "es"}
+                </b>
+                : recibe <b>S/ {oficial.monto}</b> en un solo depósito.
+              </p>
+            ) : (
+              <p className="text-xs text-slate-600">
+                Consulta con el RUC en la web del Ministerio de Trabajo. Ahí también ves cuánto le corresponde.
+              </p>
+            )}
             <div className="mt-2 flex flex-wrap items-center gap-1.5">
               <button
                 onClick={consultar}
                 className="inline-flex items-center gap-1.5 rounded-lg bg-white px-2.5 py-1.5 text-xs font-bold text-emerald-700 shadow-sm ring-1 ring-emerald-200 transition-all duration-300 hover:-translate-y-0.5 hover:ring-emerald-400"
               >
                 {copiado ? <Check size={13} strokeWidth={2.5} /> : <Copy size={13} strokeWidth={2} />}
-                {copiado ? "RUC copiado" : "Copiar RUC y consultar"}
+                {copiado ? "RUC copiado" : oficial ? "Ver en la web del MTPE" : "Copiar RUC y consultar"}
                 <ExternalLink size={11} strokeWidth={2} className="opacity-60" />
               </button>
               {!esBeneficiaria && (

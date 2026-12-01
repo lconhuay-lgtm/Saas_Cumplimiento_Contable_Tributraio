@@ -733,6 +733,7 @@ function EmpresasPageContenido() {
                     onClavePlame={() => setClavePlame({ empresa_id: e.id, ruc: e.ruc, razon_social: e.razon_social })}
                     cci={cciBono.porEmpresa[e.id]}
                     onRevisarCci={() => cciBono.revisar(e.id)}
+                    bonoOficial={cciBono.bono ? cciBono.bono[e.id] : undefined}
                   />
                 ))}
               </div>
@@ -805,6 +806,7 @@ function TarjetaEmpresa({
   onClavePlame,
   cci,
   onRevisarCci,
+  bonoOficial,
 }) {
   return (
     <div className="surface-card animate-fade-in-up p-6 transition-all duration-300 ease-out hover:-translate-y-0.5 hover:shadow-soft-lg">
@@ -891,6 +893,7 @@ function TarjetaEmpresa({
         onEntrarSunat={onEntrarDirecto}
         cci={cci}
         onRevisarCci={onRevisarCci}
+        oficial={bonoOficial}
       />
 
       {/* Fila compacta de accesos rapidos -- antes eran 4 bloques grandes en

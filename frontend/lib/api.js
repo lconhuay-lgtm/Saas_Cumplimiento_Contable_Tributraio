@@ -65,6 +65,9 @@ export const api = {
   leerCci: (empresaIds) =>
     apiFetch("/cci/leer", { method: "POST", body: JSON.stringify({ empresa_ids: empresaIds }) }),
 
+  // TEMPORAL: BonoMYPE 2026, empresas visibles que figuran en la lista oficial.
+  bonoMype: () => apiFetch("/bono-mype"),
+
   login: (email, password) =>
     apiFetch("/auth/login", { method: "POST", body: JSON.stringify({ email, password }) }),
 
