@@ -20,9 +20,10 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.orm import Session
 
 from app.database import get_db
-from app.models import Usuario, Tenant, InvitacionUsuario, InvitacionUsuarioEmpresa, Empresa
+from app.membresias import asegurar_membresia_propia, es_miembro_activo, membresia, recordar_estudio
+from app.models import Usuario, Tenant, InvitacionUsuario, InvitacionUsuarioEmpresa, Empresa, Membresia
 from app.deps import get_admin_actual
-from app.security import hash_password, crear_token
+from app.security import hash_password, crear_token, verify_password
 from app.email_utils import enviar_invitacion_equipo
 from app.schemas import (
     InvitacionCreate,
@@ -108,9 +109,12 @@ def crear_invitacion(
                 detail="Una o mas empresas no existen o no pertenecen a este tenant",
             )
 
-    ya_es_usuario = db.query(Usuario).filter(Usuario.email == email_normalizado).first()
-    if ya_es_usuario:
-        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Ese email ya tiene una cuenta")
+    # Una persona con cuenta (en otro estudio, o que quitaron de este) SI se
+    # puede invitar: acepta con su contrasena y queda en los dos estudios
+    # (ver models.Membresia). Solo no tiene sentido si ya esta en este equipo.
+    cuenta = db.query(Usuario).filter(Usuario.email == email_normalizado).first()
+    if cuenta and es_miembro_activo(db, cuenta.id, usuario.tenant_id):
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Esa persona ya esta en tu equipo")
 
     ahora = datetime.now(timezone.utc)
     pendiente = (
@@ -127,7 +131,7 @@ def crear_invitacion(
     if pendiente:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
-            detail="Ya hay una invitacion pendiente para ese email -- cancelala primero si queres mandar una nueva",
+            detail="Ya hay una invitacion pendiente para ese email: usa \"Reenviar\" en la lista de invitaciones",
         )
 
     tenant = db.query(Tenant).filter(Tenant.id == usuario.tenant_id).first()
@@ -151,11 +155,42 @@ def crear_invitacion(
     # -- el link sigue siendo valido y viaja en la respuesta (ver
     # InvitacionResponse.link), asi el admin lo puede copiar a mano si el
     # correo no llega (o esta en modo prueba, ver email_utils.py).
-    try:
-        enviar_invitacion_equipo(email_normalizado, tenant.nombre, usuario.email, _link(invitacion.token))
-    except Exception as e:
-        logger.warning(f"No se pudo enviar el correo de invitacion a {email_normalizado}: {e}")
+    _enviar_correo(invitacion, tenant, usuario, cuenta_existente=cuenta is not None)
+    return _a_respuesta(invitacion, db)
 
+
+def _enviar_correo(invitacion: InvitacionUsuario, tenant: Tenant, invitador: Usuario, cuenta_existente: bool) -> None:
+    try:
+        enviar_invitacion_equipo(
+            invitacion.email, tenant.nombre, invitador.email, _link(invitacion.token), cuenta_existente=cuenta_existente,
+        )
+    except Exception as e:
+        logger.warning(f"No se pudo enviar el correo de invitacion a {invitacion.email}: {e}")
+
+
+@router.post("/{invitacion_id}/reenviar", response_model=InvitacionResponse)
+def reenviar_invitacion(
+    invitacion_id: str,
+    usuario: Usuario = Depends(get_admin_actual),
+    db: Session = Depends(get_db),
+):
+    """Vuelve a mandar el correo y renueva el plazo (7 dias). Sirve tambien para una invitacion vencida."""
+    invitacion = (
+        db.query(InvitacionUsuario)
+        .filter(InvitacionUsuario.id == invitacion_id, InvitacionUsuario.tenant_id == usuario.tenant_id)
+        .first()
+    )
+    if not invitacion:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Invitacion no encontrada")
+    if invitacion.usado_en is not None or invitacion.cancelado_en is not None:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Esta invitacion ya fue usada o cancelada")
+    cuenta = db.query(Usuario).filter(Usuario.email == invitacion.email).first()
+    if cuenta and es_miembro_activo(db, cuenta.id, usuario.tenant_id):
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Esa persona ya esta en tu equipo")
+    invitacion.expira_en = datetime.now(timezone.utc) + timedelta(days=DIAS_VALIDEZ_INVITACION)
+    db.commit()
+    tenant = db.query(Tenant).filter(Tenant.id == usuario.tenant_id).first()
+    _enviar_correo(invitacion, tenant, usuario, cuenta_existente=cuenta is not None)
     return _a_respuesta(invitacion, db)
 
 
@@ -210,7 +245,11 @@ def info_invitacion(token: str, db: Session = Depends(get_db)):
     if invitacion is None:
         return InvitacionInfoPublica(valido=False, motivo_invalido=motivo_invalido)
     tenant = db.query(Tenant).filter(Tenant.id == invitacion.tenant_id).first()
-    return InvitacionInfoPublica(valido=True, tenant_nombre=tenant.nombre if tenant else "?", email=invitacion.email)
+    cuenta_existente = db.query(Usuario.id).filter(Usuario.email == invitacion.email).first() is not None
+    return InvitacionInfoPublica(
+        valido=True, tenant_nombre=tenant.nombre if tenant else "?", email=invitacion.email,
+        cuenta_existente=cuenta_existente,
+    )
 
 
 @router.post("/{token}/aceptar", response_model=TokenResponse)
@@ -219,27 +258,46 @@ def aceptar_invitacion(token: str, data: InvitacionAceptarRequest, db: Session =
     if invitacion is None:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=motivo_invalido)
 
-    ya_es_usuario = db.query(Usuario).filter(Usuario.email == invitacion.email).first()
-    if ya_es_usuario:
-        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Ese email ya tiene una cuenta")
-
-    # El rol lo elige el admin al crear la invitacion (ver crear_invitacion
-    # arriba) -- "miembro" ve solo las empresas asignadas (mas abajo) y no
-    # puede reasignar carteras ni entrar a Salud del sistema / Mi equipo
-    # (ver app/acceso.py y app/deps.py:get_admin_actual).
-    nuevo_usuario = Usuario(
-        tenant_id=invitacion.tenant_id,
-        email=invitacion.email,
-        password_hash=hash_password(data.password),
-        rol=invitacion.rol,
-        # Aceptar la invitacion ya prueba que controla esa casilla (recibio
-        # el link unico por correo y lo abrio) -- pedirle una verificacion
-        # aparte seria redundante para alguien invitado por un admin de
-        # confianza (a diferencia de /auth/registro, donde nadie mas
-        # respondio por ese email).
-        email_verificado=True,
-    )
-    db.add(nuevo_usuario)
+    cuenta = db.query(Usuario).filter(Usuario.email == invitacion.email).first()
+    if cuenta is not None:
+        # Ya tiene cuenta (en otro estudio, o la quitaron de este): entra con
+        # su contrasena de siempre y suma este estudio a los suyos.
+        if not verify_password(data.password, cuenta.password_hash):
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="La contrasena no es correcta. Usa la contrasena con la que ya entras a Anzen Sol.",
+            )
+        asegurar_membresia_propia(db, cuenta)
+        nuevo_usuario = cuenta
+        m = membresia(db, cuenta.id, invitacion.tenant_id)
+        if m is None:
+            m = Membresia(usuario_id=cuenta.id, tenant_id=invitacion.tenant_id, rol=invitacion.rol, activo=True)
+            db.add(m)
+        else:
+            m.rol, m.activo, m.desactivado_en = invitacion.rol, True, None
+    else:
+        # El rol lo elige el admin al crear la invitacion (ver crear_invitacion
+        # arriba) -- "miembro" ve solo las empresas asignadas (mas abajo) y no
+        # puede reasignar carteras ni entrar a Salud del sistema / Mi equipo
+        # (ver app/acceso.py y app/deps.py:get_admin_actual).
+        if len(data.password) < 8:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="La contrasena debe tener al menos 8 caracteres")
+        nuevo_usuario = Usuario(
+            tenant_id=invitacion.tenant_id,
+            email=invitacion.email,
+            password_hash=hash_password(data.password),
+            rol=invitacion.rol,
+            # Aceptar la invitacion ya prueba que controla esa casilla (recibio
+            # el link unico por correo y lo abrio) -- pedirle una verificacion
+            # aparte seria redundante para alguien invitado por un admin de
+            # confianza (a diferencia de /auth/registro, donde nadie mas
+            # respondio por ese email).
+            email_verificado=True,
+        )
+        db.add(nuevo_usuario)
+        db.flush()
+        m = Membresia(usuario_id=nuevo_usuario.id, tenant_id=invitacion.tenant_id, rol=invitacion.rol, activo=True)
+        db.add(m)
     db.flush()
 
     if invitacion.rol == "miembro":
@@ -256,7 +314,8 @@ def aceptar_invitacion(token: str, data: InvitacionAceptarRequest, db: Session =
 
     invitacion.usado_en = datetime.now(timezone.utc)
     db.commit()
-    db.refresh(nuevo_usuario)
+    # Entra directo al estudio que lo invito (y queda como su ultimo estudio).
+    recordar_estudio(db, nuevo_usuario, m)
 
-    token_acceso = crear_token(usuario_id=nuevo_usuario.id, tenant_id=nuevo_usuario.tenant_id)
+    token_acceso = crear_token(usuario_id=nuevo_usuario.id, tenant_id=invitacion.tenant_id)
     return TokenResponse(access_token=token_acceso)

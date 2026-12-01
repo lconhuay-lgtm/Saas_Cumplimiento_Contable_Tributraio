@@ -85,6 +85,26 @@ export const api = {
 
   cancelarInvitacion: (id) => apiFetch(`/invitaciones/${id}`, { method: "DELETE" }),
 
+  /** Vuelve a mandar el correo y renueva el plazo (sirve para una invitacion vencida). */
+  reenviarInvitacion: (id) => apiFetch(`/invitaciones/${id}/reenviar`, { method: "POST" }),
+
+  // Mi equipo: personas del estudio, su rol y su cartera de empresas (solo admin).
+  verEquipo: () => apiFetch("/equipo"),
+  cambiarRolMiembro: (usuarioId, rol) =>
+    apiFetch(`/equipo/miembros/${usuarioId}`, { method: "PATCH", body: JSON.stringify({ rol }) }),
+  cambiarCarteraMiembro: (usuarioId, empresaIds) =>
+    apiFetch(`/equipo/miembros/${usuarioId}/empresas`, { method: "PUT", body: JSON.stringify({ empresa_ids: empresaIds }) }),
+  quitarMiembro: (usuarioId, pasarAUsuarioId) =>
+    apiFetch(`/equipo/miembros/${usuarioId}/quitar`, {
+      method: "POST",
+      body: JSON.stringify({ pasar_a_usuario_id: pasarAUsuarioId || null }),
+    }),
+
+  // Una persona puede estar en varios estudios: lista y cambio de estudio (devuelve una sesion nueva).
+  misEstudios: () => apiFetch("/auth/estudios"),
+  cambiarEstudio: (tenantId) =>
+    apiFetch("/auth/cambiar-estudio", { method: "POST", body: JSON.stringify({ tenant_id: tenantId }) }),
+
   // Publicos (sin token) -- para quien recibe el link de invitacion.
   infoInvitacion: (token) => apiFetch(`/invitaciones/${token}/info`),
 

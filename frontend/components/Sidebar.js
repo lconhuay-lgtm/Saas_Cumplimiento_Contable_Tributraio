@@ -18,6 +18,7 @@ import {
   LogOut,
 } from "lucide-react";
 import { api, clearToken } from "../lib/api";
+import SelectorEstudio from "./SelectorEstudio";
 import { useTrabajos } from "../contexts/TrabajosContext";
 import { infoEtapa, TITULO_TIPO_TRABAJO } from "../lib/etapasTrabajos";
 import UserMenu from "./UserMenu";
@@ -189,6 +190,7 @@ export default function Sidebar() {
         </div>
         <span className="font-heading text-base font-bold tracking-tight text-white">Anzen Sol</span>
       </div>
+      <SelectorEstudio />
 
       <nav className="flex-1 space-y-1 px-3">
         {ENLACES.filter(

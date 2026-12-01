@@ -142,7 +142,9 @@ def enviar_alerta_canario(destinatario: str, detalle_fallos: list[str], recupera
         logger.error(f"No se pudo enviar el correo de alerta del canario a {destinatario}: {e}")
 
 
-def enviar_invitacion_equipo(destinatario: str, nombre_tenant: str, invitado_por_email: str, link: str) -> None:
+def enviar_invitacion_equipo(
+    destinatario: str, nombre_tenant: str, invitado_por_email: str, link: str, cuenta_existente: bool = False,
+) -> None:
     """
     Correo con el link para sumarse como usuario adicional al MISMO tenant
     (ver routers/invitaciones.py) -- mismo doble modo (prueba a archivo /
@@ -155,7 +157,13 @@ def enviar_invitacion_equipo(destinatario: str, nombre_tenant: str, invitado_por
     cuerpo = (
         f"{invitado_por_email} te invito a sumarte como usuario de {nombre_tenant} "
         "en el tablero de Anzen Sol.\n\n"
-        f"Para aceptar la invitacion y crear tu contrasena, entra a:\n{link}\n\n"
+        + (
+            f"Ya tienes una cuenta: para aceptar, entra a este link con tu contrasena de siempre:\n{link}\n\n"
+            "Despues podras pasar de un estudio a otro desde el menu.\n\n"
+            if cuenta_existente
+            else f"Para aceptar la invitacion y crear tu contrasena, entra a:\n{link}\n\n"
+        )
+        +
         "Este link vence en 7 dias. Si no esperabas esta invitacion, "
         "podes ignorar este correo."
     )

@@ -37,6 +37,44 @@ class UsuarioResponse(BaseModel):
         from_attributes = True
 
 
+class EstudioResponse(BaseModel):
+    """Un estudio (equipo) al que pertenece la cuenta, para el selector del menu."""
+    tenant_id: str
+    nombre: str
+    rol: str
+    actual: bool
+
+
+class CambiarEstudioRequest(BaseModel):
+    tenant_id: str
+
+
+class MiembroEquipoResponse(BaseModel):
+    usuario_id: str
+    email: str
+    nombre: str | None = None
+    apellidos: str | None = None
+    rol: str
+    es_yo: bool
+    ultimo_login: datetime | None = None
+    miembro_desde: datetime
+    empresa_ids: list[str] = []
+    otros_estudios: int = 0  # en cuantos estudios mas trabaja esta persona
+
+
+class CambiarRolMiembroRequest(BaseModel):
+    rol: str
+
+
+class CarteraMiembroRequest(BaseModel):
+    empresa_ids: list[str] = Field(default_factory=list, max_length=2000)
+
+
+class QuitarMiembroRequest(BaseModel):
+    # A quien pasan las empresas que tenia asignadas; None = quedan sin asignar.
+    pasar_a_usuario_id: str | None = None
+
+
 class ActualizarPerfilRequest(BaseModel):
     """
     Punto 2 (menu de cuenta): cada usuario edita su PROPIO perfil, nunca el
@@ -970,7 +1008,9 @@ class InvitacionResponse(BaseModel):
 
 
 class InvitacionAceptarRequest(BaseModel):
-    password: str = Field(..., min_length=8)
+    # Cuenta nueva: la contrasena que crea (minimo 8, se valida en el router).
+    # Cuenta existente: su contrasena de siempre.
+    password: str = Field(..., min_length=1, max_length=200)
 
 
 class InvitacionInfoPublica(BaseModel):
@@ -980,6 +1020,8 @@ class InvitacionInfoPublica(BaseModel):
     motivo_invalido: str | None = None
     tenant_nombre: str | None = None
     email: str | None = None
+    # La persona ya tiene cuenta (en otro estudio): acepta con su contrasena de siempre.
+    cuenta_existente: bool = False
 
 
 # ---- Fase 5: verificacion de email + panel maestro ----

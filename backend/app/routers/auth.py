@@ -8,7 +8,8 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.orm import Session
 
 from app.database import get_db
-from app.models import Tenant, Usuario
+from app.membresias import elegir_estudio_al_entrar, estudios_activos, membresia, recordar_estudio
+from app.models import Membresia, Tenant, Usuario
 from app.schemas import (
     RegistroRequest,
     LoginRequest,
@@ -19,6 +20,8 @@ from app.schemas import (
     ActualizarPerfilRequest,
     CambiarPasswordRequest,
     CambiarPasswordResponse,
+    CambiarEstudioRequest,
+    EstudioResponse,
 )
 from app.security import hash_password, verify_password, crear_token
 from app.deps import get_usuario_actual
@@ -71,6 +74,8 @@ def registro(data: RegistroRequest, db: Session = Depends(get_db)):
         rol="admin",
     )
     db.add(usuario)
+    db.flush()
+    db.add(Membresia(usuario_id=usuario.id, tenant_id=tenant.id, rol="admin", activo=True))
     db.commit()
     db.refresh(usuario)
 
@@ -86,8 +91,39 @@ def login(data: LoginRequest, db: Session = Depends(get_db)):
     if not usuario or not verify_password(data.password, usuario.password_hash):
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Email o contrasena incorrectos")
 
-    token = crear_token(usuario_id=usuario.id, tenant_id=usuario.tenant_id)
+    # Una persona puede estar en varios estudios: entra al ultimo que uso.
+    m = elegir_estudio_al_entrar(db, usuario)
+    if m is None:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Tu cuenta ya no pertenece a ningun equipo. Pide a un administrador que te vuelva a invitar.",
+        )
+    recordar_estudio(db, usuario, m)
+    token = crear_token(usuario_id=usuario.id, tenant_id=m.tenant_id)
     return TokenResponse(access_token=token)
+
+
+@router.get("/estudios", response_model=list[EstudioResponse])
+def mis_estudios(usuario: Usuario = Depends(get_usuario_actual), db: Session = Depends(get_db)):
+    """Los estudios (equipos) a los que pertenece la cuenta, para el selector del menu."""
+    return [
+        EstudioResponse(tenant_id=t.id, nombre=t.nombre, rol=m.rol, actual=t.id == usuario.tenant_id)
+        for m, t in estudios_activos(db, usuario.id)
+    ]
+
+
+@router.post("/cambiar-estudio", response_model=TokenResponse)
+def cambiar_estudio(
+    data: CambiarEstudioRequest,
+    usuario: Usuario = Depends(get_usuario_actual),
+    db: Session = Depends(get_db),
+):
+    """Pasa a trabajar en otro estudio del que la cuenta es miembro activo; devuelve la sesion nueva."""
+    m = membresia(db, usuario.id, data.tenant_id)
+    if m is None or not m.activo:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="No perteneces a ese estudio")
+    recordar_estudio(db, usuario, m)
+    return TokenResponse(access_token=crear_token(usuario_id=usuario.id, tenant_id=m.tenant_id))
 
 
 @router.get("/me", response_model=UsuarioResponse)

@@ -24,7 +24,7 @@ export default function AceptarInvitacionPage() {
   async function onSubmit(e) {
     e.preventDefault();
     setError("");
-    if (password !== confirmacion) {
+    if (!info.cuenta_existente && password !== confirmacion) {
       setError("Las contrasenas no coinciden.");
       return;
     }
@@ -65,10 +65,17 @@ export default function AceptarInvitacionPage() {
           </>
         ) : (
           <>
-            <h1 className="text-2xl font-extrabold tracking-tight text-ink">Unite a {info.tenant_nombre}</h1>
-            <p className="mt-1 text-sm text-slate-600">
-              Crea tu contrasena para <span className="font-medium text-ink">{info.email}</span>
-            </p>
+            <h1 className="text-2xl font-extrabold tracking-tight text-ink">Únete a {info.tenant_nombre}</h1>
+            {info.cuenta_existente ? (
+              <p className="mt-1 text-sm text-slate-600">
+                <span className="font-medium text-ink">{info.email}</span> ya tiene cuenta en Anzen Sol. Entra con tu
+                contraseña de siempre: seguirás en tus otros estudios y podrás pasar de uno a otro desde el menú.
+              </p>
+            ) : (
+              <p className="mt-1 text-sm text-slate-600">
+                Crea tu contraseña para <span className="font-medium text-ink">{info.email}</span>
+              </p>
+            )}
 
             {error && (
               <div className="mt-6 rounded-lg border border-red-100 bg-red-50 px-3 py-2.5 text-sm text-red-600">
@@ -79,12 +86,13 @@ export default function AceptarInvitacionPage() {
             <form onSubmit={onSubmit}>
               <div className="mt-6">
                 <label htmlFor="password" className="mb-1.5 block text-xs font-medium uppercase tracking-wide text-slate-500">
-                  Contrasena (minimo 8 caracteres)
+                  {info.cuenta_existente ? "Tu contraseña de Anzen Sol" : "Contraseña (mínimo 8 caracteres)"}
                 </label>
                 <input
                   id="password"
                   type="password"
-                  minLength={8}
+                  autoComplete={info.cuenta_existente ? "current-password" : "new-password"}
+                  minLength={info.cuenta_existente ? 1 : 8}
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
                   required
@@ -92,6 +100,7 @@ export default function AceptarInvitacionPage() {
                 />
               </div>
 
+              {!info.cuenta_existente && (
               <div className="mt-4">
                 <label htmlFor="confirmacion" className="mb-1.5 block text-xs font-medium uppercase tracking-wide text-slate-500">
                   Repetir contrasena
@@ -106,6 +115,7 @@ export default function AceptarInvitacionPage() {
                   className="w-full rounded-lg border border-slate-200 px-3 py-2.5 text-sm text-ink outline-none transition-all duration-300 ease-out focus:border-accent focus:ring-4 focus:ring-accent-light"
                 />
               </div>
+              )}
 
               <button
                 type="submit"
@@ -113,7 +123,11 @@ export default function AceptarInvitacionPage() {
                 className="mt-7 flex w-full items-center justify-center gap-2 rounded-lg bg-accent py-2.5 text-sm font-semibold text-white shadow-soft transition-all duration-300 ease-out hover:-translate-y-0.5 hover:bg-accent-dark disabled:cursor-not-allowed disabled:opacity-60 disabled:hover:translate-y-0"
               >
                 {cargando && <Loader2 size={15} strokeWidth={2} className="animate-spin" />}
-                {cargando ? "Creando cuenta..." : "Aceptar y crear mi cuenta"}
+                {cargando
+                  ? "Entrando..."
+                  : info.cuenta_existente
+                    ? "Unirme al equipo"
+                    : "Aceptar y crear mi cuenta"}
               </button>
             </form>
           </>

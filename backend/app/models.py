@@ -1364,3 +1364,28 @@ class EmpresaCci(Base):
     cuentas: Mapped[list] = mapped_column(JSON, nullable=False, default=list)
     solicitado_en: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now, nullable=False)
     leido_en: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class Membresia(Base):
+    """
+    Pertenencia de una persona (Usuario) a un estudio (Tenant), con su rol en
+    ESE estudio. Una misma cuenta puede estar en varios estudios y elige en
+    cual trabaja (POST /auth/cambiar-estudio); cada sesion (token) lleva su
+    estudio. Usuario.tenant_id y Usuario.rol guardan el ultimo estudio usado
+    (al iniciar sesion se entra ahi) y, durante cada pedido, get_usuario_actual
+    los pone con el estudio del token sin guardarlos, asi el resto del codigo
+    sigue leyendo usuario.tenant_id y usuario.rol como siempre.
+
+    rol: "admin" | "miembro". activo=False: lo quitaron del equipo (se
+    conserva la fila por el historial: decisiones, tareas, eventos).
+    """
+    __tablename__ = "membresias"
+    __table_args__ = (UniqueConstraint("usuario_id", "tenant_id", name="uq_membresia_usuario_tenant"),)
+
+    id: Mapped[str] = mapped_column(UUID(as_uuid=False), primary_key=True, default=_uuid)
+    usuario_id: Mapped[str] = mapped_column(UUID(as_uuid=False), ForeignKey("usuarios.id"), nullable=False, index=True)
+    tenant_id: Mapped[str] = mapped_column(UUID(as_uuid=False), ForeignKey("tenants.id"), nullable=False, index=True)
+    rol: Mapped[str] = mapped_column(String(20), nullable=False, default="miembro")
+    activo: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    creado_en: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now, nullable=False)
+    desactivado_en: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)

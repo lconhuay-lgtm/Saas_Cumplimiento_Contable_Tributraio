@@ -4,6 +4,7 @@ from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from sqlalchemy.orm import Session
 
 from app.database import get_db
+from app.membresias import asegurar_membresia_propia, membresia, poner_contexto
 from app.models import Usuario
 from app.security import decodificar_token
 
@@ -21,6 +22,24 @@ def get_usuario_actual(
     usuario = db.query(Usuario).filter(Usuario.id == payload.get("sub")).first()
     if usuario is None:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Usuario no encontrado")
+    return aplicar_estudio_de_la_sesion(db, usuario, payload.get("tenant_id"))
+
+
+def aplicar_estudio_de_la_sesion(db: Session, usuario: Usuario, tenant_id: str | None) -> Usuario:
+    """
+    Cada sesion trabaja en el estudio con el que se emitio su token (una
+    persona puede estar en varios, ver models.Membresia). Se exige que siga
+    siendo miembro activo de ese estudio: si lo quitaron del equipo, la sesion
+    deja de servir aunque el token no haya vencido.
+    """
+    asegurar_membresia_propia(db, usuario)
+    m = membresia(db, usuario.id, tenant_id or usuario.tenant_id)
+    if m is None or not m.activo:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Ya no tienes acceso a este estudio. Vuelve a iniciar sesion.",
+        )
+    poner_contexto(usuario, m)
     return usuario
 
 

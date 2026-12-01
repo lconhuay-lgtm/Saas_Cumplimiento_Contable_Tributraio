@@ -34,6 +34,7 @@ from app.cumplimiento import empresas_de_tenants_activos, encolar_lecturas, filt
 from app.cronograma_sunat import grupo_para_empresa
 from app.email_utils import enviar_resumen_diario, enviar_alerta_canario, enviar_recordatorio_tareas
 from app.rate_limit import adquirir_slot_global, liberar_slot_global, espaciado_consultas_seg
+from app.membresias import usuarios_del_estudio
 from app.security import descifrar_clave_sol
 from app.hora_peru import ZONA_PERU, etiqueta_de_hoy, hoy_peru
 
@@ -403,7 +404,7 @@ def enviar_resumenes_diarios(horas_atras: int = 24) -> dict:
             tenant = db.query(Tenant).filter(Tenant.id == tenant_id).first()
             if not tenant:
                 continue
-            usuarios_tenant = db.query(Usuario).filter(Usuario.tenant_id == tenant_id).all()
+            usuarios_tenant = usuarios_del_estudio(db, tenant_id)
             resumen = [
                 {
                     "ruc": empresa.ruc,
@@ -475,7 +476,7 @@ def enviar_recordatorios_vencimiento(dias_antes: int = DIAS_RECORDATORIO_TAREAS)
             tenant = db.query(Tenant).filter(Tenant.id == tenant_id).first()
             if not tenant:
                 continue
-            usuarios_tenant = db.query(Usuario).filter(Usuario.tenant_id == tenant_id).all()
+            usuarios_tenant = usuarios_del_estudio(db, tenant_id)
             tareas_resumen = [
                 {
                     "titulo": tarea.titulo,

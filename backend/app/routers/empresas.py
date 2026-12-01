@@ -565,12 +565,10 @@ def actualizar_empresa(
             )
         nuevo_asignado_id = data.asignado_a_usuario_id
         if nuevo_asignado_id is not None:
-            asignado = (
-                db.query(Usuario)
-                .filter(Usuario.id == nuevo_asignado_id, Usuario.tenant_id == usuario.tenant_id)
-                .first()
-            )
-            if not asignado:
+            from app.membresias import es_miembro_activo
+
+            # Por membresia: puede ser alguien de este equipo que trabaja ademas en otro estudio.
+            if not es_miembro_activo(db, nuevo_asignado_id, usuario.tenant_id):
                 raise HTTPException(
                     status_code=status.HTTP_400_BAD_REQUEST,
                     detail="El usuario a asignar no existe o no pertenece a este tenant",

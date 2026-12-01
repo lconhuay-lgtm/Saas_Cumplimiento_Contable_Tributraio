@@ -30,7 +30,10 @@ def test_crear_invitacion_y_aceptarla_crea_usuario_en_el_mismo_tenant(client, db
 
     info = client.get(f"/invitaciones/{token}/info")
     assert info.status_code == 200
-    assert info.json() == {"valido": True, "motivo_invalido": None, "tenant_nombre": "Estudio Uno", "email": "asistente@example.com"}
+    assert info.json() == {
+        "valido": True, "motivo_invalido": None, "tenant_nombre": "Estudio Uno", "email": "asistente@example.com",
+        "cuenta_existente": False,
+    }
 
     aceptar = client.post(f"/invitaciones/{token}/aceptar", json={"password": "OtraClaveSegura123!"})
     assert aceptar.status_code == 200, aceptar.text

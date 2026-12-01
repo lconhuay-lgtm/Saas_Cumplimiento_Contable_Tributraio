@@ -9,7 +9,6 @@ import re
 import time
 from datetime import date, datetime, timedelta, timezone
 
-from sqlalchemy import or_
 
 from app.database import SessionLocal
 from app.models import (
@@ -151,13 +150,7 @@ def _notificar_mensajes_nuevos(db, empresa: Empresa, mensajes_info: list[dict]) 
     criterio que el resto de los envios de correo del sistema).
     """
     try:
-        usuarios = (
-            db.query(Usuario)
-            .filter(Usuario.tenant_id == empresa.tenant_id)
-            .filter(Usuario.forma_notificacion == "correo")
-            .filter(or_(Usuario.rol == "admin", Usuario.id == empresa.asignado_a_usuario_id))
-            .all()
-        )
+        usuarios = _destinatarios_empresa(db, empresa)
         if not usuarios:
             return
         link_empresa = f"{FRONTEND_URL}/empresas/{empresa.id}"
@@ -1106,14 +1099,10 @@ def aplicar_lectura_recs(db, empresa_id: str, recs: list[dict], ahora: datetime)
 
 
 def _destinatarios_empresa(db, empresa: Empresa) -> list[Usuario]:
-    """Mismo criterio que _notificar_mensajes_nuevos: admins del tenant + el miembro que tiene asignada la empresa."""
-    return (
-        db.query(Usuario)
-        .filter(Usuario.tenant_id == empresa.tenant_id)
-        .filter(Usuario.forma_notificacion == "correo")
-        .filter(or_(Usuario.rol == "admin", Usuario.id == empresa.asignado_a_usuario_id))
-        .all()
-    )
+    """Admins del estudio + quien tiene asignada la empresa, por membresia (ver app/membresias.py)."""
+    from app.membresias import destinatarios_de_empresa
+
+    return destinatarios_de_empresa(db, empresa.tenant_id, empresa.asignado_a_usuario_id)
 
 
 def _vencimiento_tarea_valor(valor: ValorDeuda, hoy: date) -> datetime:
