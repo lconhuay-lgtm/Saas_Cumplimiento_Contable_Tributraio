@@ -275,10 +275,16 @@ def test_serie_dia_a_dia(client, db_session):
               for p in serie_diaria(db_session, db_session.get(Empresa, emp), "2026-10", date(2026, 10, 15))}
     assert len(puntos) == 15  # hasta hoy
     assert (puntos[1], puntos[5], puntos[10], puntos[15]) == ((0, 18, 0), (0, 108, 0), (180, 108, 72), (180, 108, 72))
+    # Ventas y compras netas (sin IGV) acumuladas, para la vista "Ventas y compras".
+    netos = {p["fecha"].day: (p["ventas_netas"], p["compras_netas"])
+             for p in serie_diaria(db_session, db_session.get(Empresa, emp), "2026-10", date(2026, 10, 15))}
+    assert (netos[1], netos[5], netos[10]) == ((0, 100), (0, 600), (1000, 600))
 
     # El mes cerrado sale completo y el ultimo dia es el estimado del mes.
     r = client.get(f"/empresas/{emp}/liquidacion/serie?periodo=2026-10", headers=ctx["headers_miembro"]).json()
-    assert len(r["puntos"]) == 31 and r["puntos"][-1] == {"fecha": "2026-10-31", "ventas": 540, "credito": 108, "por_pagar": 432}
+    assert len(r["puntos"]) == 31 and r["puntos"][-1] == {
+        "fecha": "2026-10-31", "ventas": 540, "credito": 108, "por_pagar": 432, "ventas_netas": 3000, "compras_netas": 600,
+    }
     # Sin SIRE leido no hay serie.
     assert client.get(f"/empresas/{emp}/liquidacion/serie?periodo=2026-09", headers=ctx["headers_miembro"]).json()["puntos"] == []
 

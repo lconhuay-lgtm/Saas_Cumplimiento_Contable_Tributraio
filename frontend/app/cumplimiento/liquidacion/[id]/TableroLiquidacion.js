@@ -6,7 +6,7 @@ import { api } from "../../../../lib/api";
 import { fechaHoraPeru, fechaPeru, hoyPeru, hoyPeruIso } from "../../../../lib/fechas";
 import { ESTADOS_MES, textoPeriodo, textoRegimen, textoSoles } from "../../../../lib/liquidacion";
 import DatosSunatLiquidacion from "./DatosSunatLiquidacion";
-import GraficoDiario, { COLOR_REFERENCIA, SERIES } from "./GraficoDiario";
+import GraficoDiario from "./GraficoDiario";
 
 // Tablero de la Liquidacion en vivo de una empresa con el orden del boceto
 // (Liquidación en vivo.html): fuente, hora de los datos y vencimiento; IGV,
@@ -582,44 +582,23 @@ export default function TableroLiquidacion({ empresaId, periodo, periodos, onPer
       )}
 
       <div className={CAJA}>
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <h3 className="font-heading text-lg font-bold text-ink">Cómo va el mes, día a día</h3>
-          <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-slate-600">
-            {SERIES.map((s) => (
-              <span key={s.clave} className="flex items-center gap-1.5">
-                <span className="h-0.5 w-4 rounded" style={{ backgroundColor: s.color }} />
-                {s.texto}
-              </span>
-            ))}
-            {mismoMes.igv !== null && (
-              <span className="flex items-center gap-1.5">
-                <span className="w-4 border-t-2 border-dashed" style={{ borderColor: COLOR_REFERENCIA }} />
-                Declarado {textoMismoMes}
-              </span>
-            )}
-            {proy && (
-              <span className="flex items-center gap-1.5">
-                <span className="w-4 border-t-2 border-dashed border-slate-400" />
-                Proyección
-              </span>
-            )}
-          </div>
-        </div>
+        <h3 className="font-heading text-lg font-bold text-ink">Cómo va el mes, día a día</h3>
         {serie === null ? (
           <p className="mt-6 text-sm text-slate-500">Armando el gráfico...</p>
         ) : (
           <GraficoDiario
             puntos={serie}
             diasDelMes={diasDelMes}
-            referencia={mismoMes.igv ? { texto: `Declarado ${textoMismoMes}`, monto: mismoMes.igv } : null}
+            referenciaIgv={mismoMes.igv ? { texto: `Declarado ${textoMismoMes}`, monto: mismoMes.igv } : null}
+            referenciaVentas={
+              calculo.proyeccion?.ventas_mismo_mes
+                ? { texto: `Ventas ${textoMismoMes}`, monto: calculo.proyeccion.ventas_mismo_mes }
+                : null
+            }
             hoy={enCurso ? hoy.dia : null}
             proyeccion={proy}
           />
         )}
-        <p className="mt-2 text-xs text-slate-500">
-          Cada día se rehace con la fecha de emisión de los comprobantes de la propuesta del SIRE.
-          {proy ? " En punteado, la proyección al cierre." : ""}
-        </p>
       </div>
 
       <div className="grid gap-5 lg:grid-cols-[1.4fr_1fr]">

@@ -1340,6 +1340,8 @@ class LiquidacionPuntoItem(BaseModel):
     ventas: int  # 131
     credito: int  # 178
     por_pagar: int  # 681
+    ventas_netas: int = 0  # ventas sin IGV, notas de credito restadas
+    compras_netas: int = 0  # compras sin IGV (gravadas y no gravadas), notas de credito restadas
 
 
 class LiquidacionSerieResponse(BaseModel):

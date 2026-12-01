@@ -514,6 +514,9 @@ def _calcular(datos: _Datos, periodo: str, regimen: str | None, nivel: int = 0) 
         "ventas_netas": max(soles(sire["301"]), 0),
         "proporcion_renta": proporcion_renta,  # parte de las ventas netas que es base de la Renta (301)
         "compras": len(compras),
+        # Compras netas del mes, sin IGV: base gravada (con y sin derecho a credito) y no gravada,
+        # notas de credito en negativo. Para el grafico de ventas y compras.
+        "compras_netas": max(soles(sum(c.base_gravada + c.base_dgng + c.no_gravado for c in compras)), 0),
         "credito_regla": credito_regla,
         "credito_nota": credito_nota,
         "base_regla": base_regla,
@@ -777,9 +780,10 @@ def proyectar(
 def serie_diaria(db: Session, empresa: Empresa, periodo: str, hoy: date) -> list[dict]:
     """
     Cada dia del periodo, hasta hoy, rehecho con lo emitido hasta ese dia: IGV
-    de ventas (131), credito fiscal (178) e IGV a pagar (681), para "Como va
-    el mes, dia a dia". Usa la fecha de emision de la ultima propuesta del
-    SIRE; las fotos diarias (3.12) muestran ademas lo que SUNAT tenia cada dia.
+    de ventas (131), credito fiscal (178) e IGV a pagar (681), y las ventas y
+    compras netas sin IGV, para "Como va el mes, dia a dia". Usa la fecha de
+    emision de la ultima propuesta del SIRE; las fotos diarias (3.12) muestran
+    ademas lo que SUNAT tenia cada dia.
     """
     config = db.get(LiquidacionEmpresa, empresa.id)
     regimen = config.regimen if config else None
@@ -791,8 +795,12 @@ def serie_diaria(db: Session, empresa: Empresa, periodo: str, hoy: date) -> list
     puntos = []
     dia = inicio
     while dia <= fin:
-        c = _calcular(_DatosAl(datos, periodo, dia), periodo, regimen)["casillas"]
-        puntos.append({"fecha": dia, "ventas": c["131"], "credito": c["178"], "por_pagar": c["681"]})
+        r = _calcular(_DatosAl(datos, periodo, dia), periodo, regimen)
+        c = r["casillas"]
+        puntos.append({
+            "fecha": dia, "ventas": c["131"], "credito": c["178"], "por_pagar": c["681"],
+            "ventas_netas": r["ventas_netas"], "compras_netas": r["compras_netas"],
+        })
         dia += timedelta(days=1)
     return puntos
 
