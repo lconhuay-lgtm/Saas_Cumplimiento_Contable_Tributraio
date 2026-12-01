@@ -245,11 +245,6 @@ function EmpresasPageContenido() {
       return;
     }
     cargar();
-    // Pre-calienta el ingreso directo apenas se abre esta pantalla (ver
-    // lib/api.js::prewarmIngresoDirecto y backend/app/ingreso_directo_cache.py)
-    // -- fire-and-forget: no importa si tarda o si falla, el boton "Ir a
-    // SUNAT" de cada tarjeta funciona igual sin esto, solo que mas lento.
-    api.prewarmIngresoDirecto().catch(() => {});
     api.estadoPin().then((r) => setTienePin(r.tiene_pin)).catch(() => {});
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);

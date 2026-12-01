@@ -40,6 +40,7 @@ from app.cartera import dar, fijar_personas, personas_por_empresa, poner_respons
 from app import tareas as tareas_logic
 from app.hora_peru import hoy_peru, inicio_de_hoy_peru
 from app.plame import plame_desde
+from app.ingreso_sunat import descubrir_login
 
 logger = logging.getLogger("app.routers.empresas")
 
@@ -657,29 +658,12 @@ def eliminar_empresa(
 @router.post("/ingreso-directo/prewarm", status_code=status.HTTP_202_ACCEPTED)
 def prewarm_ingreso_directo(usuario: Usuario = Depends(get_usuario_actual)):
     """
-    Dispara EN SEGUNDO PLANO un descubrimiento de ingreso directo para
-    dejarlo listo en el cache (ver app/ingreso_directo_cache.py) -- el
-    frontend llama esto apenas se abre la lista de empresas, asi que para
-    cuando el usuario haga clic en "Ir a SUNAT" (segundos o minutos
-    despues) haya buenas chances de que ya exista un ticket fresco
-    esperando y el clic sea casi instantaneo, en vez de tener que esperar
-    los 10-20 segundos que tarda abrir Chrome y llegar a la pantalla de
-    login. No requiere que el llamador espere nada (fire and forget) -- si
-    el prewarm falla o no llega a tiempo, GET /{empresa_id}/ingreso-directo
-    simplemente hace el descubrimiento en vivo, como si este endpoint no
-    existiera.
-
-    Fix (analisis 16/10): calienta TAMBIEN el ticket de "Declaraciones y
-    Pagos" (antes solo el clasico) -- son dos descubrimientos
-    independientes (ver app/ingreso_directo_cache.py), asi que se encolan
-    los dos jobs por separado.
+    Ya no hace nada (01/12/2026). Antes encolaba 3 trabajos con Chrome al
+    abrir la lista de empresas para tener listo el ingreso a SUNAT; ahora el
+    ingreso se prepara al momento sin Chrome (app/ingreso_sunat.py). Se deja
+    para pestanas abiertas con la version anterior de la pantalla.
     """
-    from app.ingreso_directo_cache import prewarm_ingreso_directo_job
-
-    cola_consultas.enqueue(prewarm_ingreso_directo_job, "clasico", job_timeout="2m")
-    cola_consultas.enqueue(prewarm_ingreso_directo_job, "declaraciones", job_timeout="2m")
-    cola_consultas.enqueue(prewarm_ingreso_directo_job, "renta_anual", job_timeout="2m")
-    return {"encolado": True}
+    return {"encolado": False}
 
 
 @router.post("/{empresa_id}/ingreso-directo/token")
@@ -750,32 +734,71 @@ def crear_token_para_ingreso_directo_renta_anual(
     return {"token": token}
 
 
-@router.get("/{empresa_id}/ingreso-directo", response_class=HTMLResponse)
-def ingreso_directo(empresa_id: str, token: str, db: Session = Depends(get_db)):
-    """
-    Paso 2 (y el que hace el trabajo real): se abre navegando derecho a
-    esta URL (con el token del paso 1 como query param) en una pestaña
-    nueva.
+# Los tres botones de ingreso directo ("Ir a SUNAT", "Ir a Declaraciones y
+# Pagos" y "DJ Anual") funcionan igual y solo cambia a donde llegan. Como
+# funciona: se lee la pantalla de login de SUNAT de ese destino SIN
+# identificarse (app/ingreso_sunat.py, una peticion web simple de 2-3 s; ya
+# no abre Chrome ni ocupa uno de los cupos de SUNAT que usan los robots) y se
+# devuelve una pagina con un formulario oculto, lleno con el RUC/usuario/clave
+# de la empresa, que se autoenvia al cargar (_pagina_autoenvio_sunat). Es el
+# NAVEGADOR DEL USUARIO el que manda ese POST a SUNAT, no este servidor: la
+# sesion que se abre es propia del usuario, y la clave SOL viaja del backend al
+# navegador una sola vez, nunca hacia SUNAT desde aca.
+#
+# Respaldo: si SUNAT cambia sus paginas y la lectura simple falla, se cae al
+# camino de antes (Chrome con cupo, adapter.preparar_ingreso_directo*).
+_INGRESOS = {
+    "clasico": {
+        "scope": "ingreso_directo",
+        "destino": "SUNAT",
+        "funcion_chrome": "preparar_ingreso_directo",
+        "manual": "Entra a SUNAT de la forma normal (boton 'Ir -- Op. en Linea') mientras tanto.",
+    },
+    "declaraciones": {
+        "scope": "ingreso_directo_declaraciones",
+        "destino": "Declaraciones y Pagos",
+        "funcion_chrome": "preparar_ingreso_directo_declaraciones",
+        "manual": "Entra a SUNAT de la forma normal mientras tanto.",
+    },
+    "renta_anual": {
+        "scope": "ingreso_directo_renta_anual",
+        "destino": "DJ Anual",
+        "funcion_chrome": "preparar_ingreso_directo_renta_anual",
+        "manual": "Entra a SUNAT de la forma normal mientras tanto.",
+    },
+}
 
-    Como funciona: corre un login de prueba con Selenium SOLO para llegar
-    hasta la pantalla de login de SUNAT SIN identificarse (ver
-    adapter.preparar_ingreso_directo / web_navigation.obtener_url_login)
-    -- de ahi se sacan la URL real de destino del login (j_security_check)
-    y el parametro `state` que SUNAT genera de nuevo en cada sesion.
 
-    Con esos datos se devuelve una pagina HTML con un formulario oculto,
-    ya lleno con el RUC/usuario/clave de esta empresa (los mismos nombres
-    de campo del login real: tipo/custom_ruc/j_username/j_password/state/
-    originalUrl/lang, confirmados leyendo el codigo fuente de la pantalla
-    real de SUNAT), que se autoenvia apenas carga. Clave: es el NAVEGADOR
-    DEL USUARIO el que manda ese POST a SUNAT -- no este servidor -- asi
-    que la sesion que se abre es una sesion real y propia del usuario en
-    el dominio de SUNAT, con sus propias cookies. La clave SOL viaja del
-    backend al navegador una sola vez, dentro de esta respuesta, nunca
-    hacia SUNAT desde aca.
-    """
+def _login_con_chrome(tipo: str, ruc: str) -> dict | HTMLResponse:
+    """El camino de antes, solo como respaldo: abre Chrome en el servidor y ocupa un cupo de SUNAT."""
+    datos = _INGRESOS[tipo]
+    # El backend no arranca pantalla virtual propia (el worker si): Chrome la necesita.
+    display = None
+    if not os.environ.get("DISPLAY"):
+        from pyvirtualdisplay import Display
+        display = Display(visible=False, size=(1600, 1000))
+        display.start()
+    try:
+        # Espera corta: hay alguien mirando una pestana en blanco.
+        token_slot = adquirir_slot_global(espera_maxima_seg=45)
+    except LimiteExcedido as e:
+        if display is not None:
+            display.stop()
+        return HTMLResponse(_pagina_error_ingreso_directo(f"{e} {datos['manual']}"), status_code=503)
+    try:
+        import adapter
+
+        return getattr(adapter, datos["funcion_chrome"])(ruc=ruc)
+    finally:
+        liberar_slot_global(token_slot)
+        if display is not None:
+            display.stop()
+
+
+def _ingreso_directo(tipo: str, empresa_id: str, token: str, db: Session) -> HTMLResponse:
+    datos = _INGRESOS[tipo]
     payload = decodificar_token(token)
-    if not payload or payload.get("scope") != "ingreso_directo" or payload.get("empresa_id") != empresa_id:
+    if not payload or payload.get("scope") != datos["scope"] or payload.get("empresa_id") != empresa_id:
         return HTMLResponse(
             _pagina_error_ingreso_directo(
                 "Este enlace no es valido o ya vencio (dura solo 2 minutos). "
@@ -799,280 +822,54 @@ def ingreso_directo(empresa_id: str, token: str, db: Session = Depends(get_db)):
             status_code=400,
         )
 
-    clave_en_claro = descifrar_clave_sol(credencial.clave_cifrada, credencial.dek_cifrada)
-
-    # Primero se revisa si ya hay un ticket "pre-calentado" fresco en cache
-    # (ver app/ingreso_directo_cache.py) -- el descubrimiento no depende de
-    # que empresa lo use, asi que si el frontend ya disparo un prewarm hace
-    # poco (al abrir la lista de empresas), esto evita abrir Chrome de
-    # nuevo y responde casi al instante. Si no hay nada fresco cacheado, se
-    # cae exactamente al mismo camino de siempre (descubrimiento en vivo).
-    from app.ingreso_directo_cache import obtener_ticket_fresco
-    resultado = obtener_ticket_fresco()
-
-    if resultado is not None:
-        logger.info(f"Ingreso directo para {empresa.ruc}: usando ticket pre-calentado (sin abrir Selenium).")
-        # Fix (analisis de "Ir a SUNAT" lento): el ticket es de un solo uso
-        # y compartido entre CUALQUIER empresa -- sin esto, el primer clic
-        # de la sesion es rapido pero el SIGUIENTE siempre cae al camino
-        # lento de abajo, porque nadie vuelve a pedir un prewarm hasta que
-        # se recarga la lista de empresas entera. Se encola en segundo
-        # plano (no se espera) para que la respuesta de ESTE clic no se
-        # demore por esto.
-        from app.ingreso_directo_cache import prewarm_ingreso_directo_job
-        cola_consultas.enqueue(prewarm_ingreso_directo_job, job_timeout="2m")
-    else:
-        # Mismo motivo que en el chequeo canario (Fase 3, bug real encontrado
-        # el 18/09): esta funcion abre una sesion real de Selenium con
-        # headless=False -- necesita una pantalla virtual (Xvfb), y a
-        # diferencia del worker, el backend no arranca una por su cuenta.
-        display = None
-        if not os.environ.get("DISPLAY"):
-            from pyvirtualdisplay import Display
-            display = Display(visible=False, size=(1600, 1000))
-            display.start()
-
-        try:
-            # Fix (analisis de "Ir a SUNAT" lento): timeout de espera de
-            # cupo mas corto que el default (240s) -- este endpoint
-            # responde a un usuario mirando una pestana en blanco en ese
-            # momento, no a un job de fondo. Mejor fallar rapido con un
-            # mensaje claro (y sugerir el boton manual) que dejarlo
-            # colgado hasta 4 minutos.
-            token_slot = adquirir_slot_global(espera_maxima_seg=45)
-        except LimiteExcedido as e:
-            if display is not None:
-                display.stop()
-            return HTMLResponse(
-                _pagina_error_ingreso_directo(
-                    f"{e} Entra a SUNAT de la forma normal (boton 'Ir -- Op. en Linea') mientras tanto."
-                ),
-                status_code=503,
-            )
-        try:
-            from adapter import preparar_ingreso_directo
-            resultado = preparar_ingreso_directo(ruc=empresa.ruc)
-        finally:
-            liberar_slot_global(token_slot)
-            if display is not None:
-                display.stop()
-
+    resultado = descubrir_login(tipo)
+    if not resultado["ok"]:
+        logger.warning(
+            f"Ingreso a {datos['destino']} sin Chrome fallo para {empresa.ruc} ({resultado['error']}); se intenta con Chrome."
+        )
+        resultado = _login_con_chrome(tipo, empresa.ruc)
+        if isinstance(resultado, HTMLResponse):
+            return resultado
         if not resultado["ok"]:
-            logger.error(f"Ingreso directo fallo para {empresa.ruc}: {resultado['error']}")
+            logger.error(f"Ingreso a {datos['destino']} fallo para {empresa.ruc}: {resultado['error']}")
             return HTMLResponse(
                 _pagina_error_ingreso_directo(
-                    f"No se pudo preparar el ingreso directo: {resultado['error']}. "
-                    "Intenta de nuevo, o entra a SUNAT de la forma normal (boton 'Ir -- Op. en Linea')."
+                    f"No se pudo preparar el ingreso a {datos['destino']}: {resultado['error']}. "
+                    f"Intenta de nuevo. {datos['manual']}"
                 ),
                 status_code=502,
             )
 
-    html_respuesta = _pagina_autoenvio_sunat(
-        accion_url=resultado["accion_url"],
-        ruc=empresa.ruc,
-        usuario_sol=credencial.usuario_sol,
-        clave_sol=clave_en_claro,
-        state=resultado.get("state"),
-        original_url=resultado.get("original_url"),
-        lang=resultado.get("lang") or "es-PE",
+    clave_en_claro = descifrar_clave_sol(credencial.clave_cifrada, credencial.dek_cifrada)
+    return HTMLResponse(
+        _pagina_autoenvio_sunat(
+            accion_url=resultado["accion_url"],
+            ruc=empresa.ruc,
+            usuario_sol=credencial.usuario_sol,
+            clave_sol=clave_en_claro,
+            state=resultado.get("state"),
+            original_url=resultado.get("original_url"),
+            lang=resultado.get("lang") or "es-PE",
+        )
     )
-    return HTMLResponse(html_respuesta)
+
+
+@router.get("/{empresa_id}/ingreso-directo", response_class=HTMLResponse)
+def ingreso_directo(empresa_id: str, token: str, db: Session = Depends(get_db)):
+    """Paso 2 de "Ir a SUNAT" (Menu SOL): se abre en una pestana nueva con el token del paso 1."""
+    return _ingreso_directo("clasico", empresa_id, token, db)
 
 
 @router.get("/{empresa_id}/ingreso-directo-declaraciones", response_class=HTMLResponse)
 def ingreso_directo_declaraciones(empresa_id: str, token: str, db: Session = Depends(get_db)):
-    """
-    Igual mecanismo que GET /{empresa_id}/ingreso-directo (ver el
-    docstring de esa funcion para el detalle completo de por que es
-    seguro -- la clave SOL nunca pasa por este servidor hacia SUNAT, solo
-    viaja una vez hacia el navegador del usuario), pero aterriza en "Mis
-    Declaraciones y Pagos" en vez del Menu SOL clasico -- usa
-    preparar_ingreso_directo_declaraciones() en vez de
-    preparar_ingreso_directo().
-
-    Fix (analisis 16/10, reportado como "Declaraciones y Pagos tarda mucho
-    mas que Ir a SUNAT"): antes este endpoint NO usaba el cache
-    "pre-calentado" a proposito ("es un boton bastante menos usado"), asi
-    que pagaba el costo completo de abrir Chrome (15-30s) en el 100% de
-    los clics, mientras que el clasico podia ser casi instantaneo. Ahora
-    usa el mismo mecanismo (app/ingreso_directo_cache.py, con su propia
-    clave de cache -- son tickets distintos, no intercambiables).
-    """
-    payload = decodificar_token(token)
-    if not payload or payload.get("scope") != "ingreso_directo_declaraciones" or payload.get("empresa_id") != empresa_id:
-        return HTMLResponse(
-            _pagina_error_ingreso_directo(
-                "Este enlace no es valido o ya vencio (dura solo 2 minutos). "
-                "Volve al tablero e intenta de nuevo."
-            ),
-            status_code=400,
-        )
-
-    empresa = (
-        db.query(Empresa)
-        .filter(Empresa.id == empresa_id, Empresa.tenant_id == payload.get("tenant_id"))
-        .first()
-    )
-    if not empresa:
-        return HTMLResponse(_pagina_error_ingreso_directo("Empresa no encontrada."), status_code=404)
-
-    credencial = db.query(CredencialSol).filter(CredencialSol.empresa_id == empresa.id).first()
-    if not credencial:
-        return HTMLResponse(
-            _pagina_error_ingreso_directo("Esta empresa no tiene credenciales SOL guardadas."),
-            status_code=400,
-        )
-
-    clave_en_claro = descifrar_clave_sol(credencial.clave_cifrada, credencial.dek_cifrada)
-
-    from app.ingreso_directo_cache import obtener_ticket_fresco
-    resultado = obtener_ticket_fresco(tipo="declaraciones")
-
-    if resultado is not None:
-        logger.info(f"Ingreso a Declaraciones y Pagos para {empresa.ruc}: usando ticket pre-calentado (sin abrir Selenium).")
-        from app.ingreso_directo_cache import prewarm_ingreso_directo_job
-        cola_consultas.enqueue(prewarm_ingreso_directo_job, "declaraciones", job_timeout="2m")
-    else:
-        display = None
-        if not os.environ.get("DISPLAY"):
-            from pyvirtualdisplay import Display
-            display = Display(visible=False, size=(1600, 1000))
-            display.start()
-
-        try:
-            token_slot = adquirir_slot_global(espera_maxima_seg=45)
-        except LimiteExcedido as e:
-            if display is not None:
-                display.stop()
-            return HTMLResponse(
-                _pagina_error_ingreso_directo(
-                    f"{e} Entra a SUNAT de la forma normal mientras tanto."
-                ),
-                status_code=503,
-            )
-        try:
-            from adapter import preparar_ingreso_directo_declaraciones
-            resultado = preparar_ingreso_directo_declaraciones(ruc=empresa.ruc)
-        finally:
-            liberar_slot_global(token_slot)
-            if display is not None:
-                display.stop()
-
-        if not resultado["ok"]:
-            logger.error(f"Ingreso directo a Declaraciones y Pagos fallo para {empresa.ruc}: {resultado['error']}")
-            return HTMLResponse(
-                _pagina_error_ingreso_directo(
-                    f"No se pudo preparar el ingreso a Declaraciones y Pagos: {resultado['error']}. "
-                    "Intenta de nuevo, o entra a SUNAT de la forma normal."
-                ),
-                status_code=502,
-            )
-
-    html_respuesta = _pagina_autoenvio_sunat(
-        accion_url=resultado["accion_url"],
-        ruc=empresa.ruc,
-        usuario_sol=credencial.usuario_sol,
-        clave_sol=clave_en_claro,
-        state=resultado.get("state"),
-        original_url=resultado.get("original_url"),
-        lang=resultado.get("lang") or "es-PE",
-    )
-    return HTMLResponse(html_respuesta)
+    """Paso 2 de "Ir a Declaraciones y Pagos" (Mis Declaraciones y Pagos)."""
+    return _ingreso_directo("declaraciones", empresa_id, token, db)
 
 
 @router.get("/{empresa_id}/ingreso-directo-renta-anual", response_class=HTMLResponse)
 def ingreso_directo_renta_anual(empresa_id: str, token: str, db: Session = Depends(get_db)):
-    """
-    Igual mecanismo que GET /{empresa_id}/ingreso-directo (ver docstring
-    de esa funcion), pero aterriza en "DJ Anual" -- Declaracion Jurada
-    Anual de Renta (e-renta.sunat.gob.pe, Formulario 710/709) en vez del
-    Menu SOL clasico -- usa preparar_ingreso_directo_renta_anual().
-
-    Confirmado con un diagnostico real (17/10/2026) que es el mismo
-    mecanismo de login (oauth2/j_security_check) que "Ir a SUNAT" y
-    "Declaraciones y Pagos", solo que apunta a un dominio y originalUrl
-    distintos.
-    """
-    payload = decodificar_token(token)
-    if not payload or payload.get("scope") != "ingreso_directo_renta_anual" or payload.get("empresa_id") != empresa_id:
-        return HTMLResponse(
-            _pagina_error_ingreso_directo(
-                "Este enlace no es valido o ya vencio (dura solo 2 minutos). "
-                "Volve al tablero e intenta de nuevo."
-            ),
-            status_code=400,
-        )
-
-    empresa = (
-        db.query(Empresa)
-        .filter(Empresa.id == empresa_id, Empresa.tenant_id == payload.get("tenant_id"))
-        .first()
-    )
-    if not empresa:
-        return HTMLResponse(_pagina_error_ingreso_directo("Empresa no encontrada."), status_code=404)
-
-    credencial = db.query(CredencialSol).filter(CredencialSol.empresa_id == empresa.id).first()
-    if not credencial:
-        return HTMLResponse(
-            _pagina_error_ingreso_directo("Esta empresa no tiene credenciales SOL guardadas."),
-            status_code=400,
-        )
-
-    clave_en_claro = descifrar_clave_sol(credencial.clave_cifrada, credencial.dek_cifrada)
-
-    from app.ingreso_directo_cache import obtener_ticket_fresco
-    resultado = obtener_ticket_fresco(tipo="renta_anual")
-
-    if resultado is not None:
-        logger.info(f"Ingreso a DJ Anual para {empresa.ruc}: usando ticket pre-calentado (sin abrir Selenium).")
-        from app.ingreso_directo_cache import prewarm_ingreso_directo_job
-        cola_consultas.enqueue(prewarm_ingreso_directo_job, "renta_anual", job_timeout="2m")
-    else:
-        display = None
-        if not os.environ.get("DISPLAY"):
-            from pyvirtualdisplay import Display
-            display = Display(visible=False, size=(1600, 1000))
-            display.start()
-
-        try:
-            token_slot = adquirir_slot_global(espera_maxima_seg=45)
-        except LimiteExcedido as e:
-            if display is not None:
-                display.stop()
-            return HTMLResponse(
-                _pagina_error_ingreso_directo(
-                    f"{e} Entra a SUNAT de la forma normal mientras tanto."
-                ),
-                status_code=503,
-            )
-        try:
-            from adapter import preparar_ingreso_directo_renta_anual
-            resultado = preparar_ingreso_directo_renta_anual(ruc=empresa.ruc)
-        finally:
-            liberar_slot_global(token_slot)
-            if display is not None:
-                display.stop()
-
-        if not resultado["ok"]:
-            logger.error(f"Ingreso directo a DJ Anual fallo para {empresa.ruc}: {resultado['error']}")
-            return HTMLResponse(
-                _pagina_error_ingreso_directo(
-                    f"No se pudo preparar el ingreso a DJ Anual: {resultado['error']}. "
-                    "Intenta de nuevo, o entra a SUNAT de la forma normal."
-                ),
-                status_code=502,
-            )
-
-    html_respuesta = _pagina_autoenvio_sunat(
-        accion_url=resultado["accion_url"],
-        ruc=empresa.ruc,
-        usuario_sol=credencial.usuario_sol,
-        clave_sol=clave_en_claro,
-        state=resultado.get("state"),
-        original_url=resultado.get("original_url"),
-        lang=resultado.get("lang") or "es-PE",
-    )
-    return HTMLResponse(html_respuesta)
+    """Paso 2 de "DJ Anual" (Declaracion Jurada Anual de Renta, e-renta, Formulario 710/709)."""
+    return _ingreso_directo("renta_anual", empresa_id, token, db)
 
 
 # REMYPE (Registro Nacional de la Micro y Pequena Empresa, MTPE). Entra con la

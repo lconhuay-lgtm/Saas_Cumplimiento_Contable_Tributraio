@@ -241,16 +241,6 @@ export const api = {
   obtenerTokenIngresoDirectoRemype: (empresaId) =>
     apiFetch(`/empresas/${empresaId}/ingreso-directo-remype/token`, { method: "POST" }),
 
-  /**
-   * Dispara en segundo plano un "pre-calentado" del ingreso directo (ver
-   * backend/app/ingreso_directo_cache.py) -- se llama una vez al abrir la
-   * lista de empresas para que, si el usuario hace clic en "Ir a SUNAT"
-   * unos segundos/minutos despues, el ticket ya este listo y el clic sea
-   * casi instantaneo. Fire-and-forget: a quien llama no le interesa la
-   * respuesta ni le importa si falla (el flujo normal sigue funcionando
-   * igual sin esto).
-   */
-  prewarmIngresoDirecto: () => apiFetch("/empresas/ingreso-directo/prewarm", { method: "POST" }),
 
   generarFichaRuc: (empresaId, conQr = false) =>
     apiFetch(`/empresas/${empresaId}/ficha-ruc?con_qr=${conQr}`, { method: "POST" }),
