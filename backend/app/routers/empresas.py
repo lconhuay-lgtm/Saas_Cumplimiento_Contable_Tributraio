@@ -1045,7 +1045,87 @@ def ingreso_directo_renta_anual(empresa_id: str, token: str, db: Session = Depen
     return HTMLResponse(html_respuesta)
 
 
-def _pagina_autoenvio_sunat(accion_url: str, ruc: str, usuario_sol: str, clave_sol: str, state, original_url, lang: str) -> str:
+# REMYPE (Registro Nacional de la Micro y Pequena Empresa, MTPE). Entra con la
+# Clave SOL por el login OAuth de SUNAT con el client id del MTPE; client id,
+# originalUrl y state son fijos (los del enlace "Ingresar con Clave SOL" del
+# REMYPE), asi que no hace falta abrir Chrome para descubrirlos. Verificado el
+# 01/12/2026: mismo formulario j_security_check y mismos campos. El autoenvio
+# corre en el navegador del usuario: el MTPE no responde a conexiones desde el
+# servidor (fuera del Peru), pero si al navegador del usuario.
+ACCION_LOGIN_REMYPE = (
+    "https://api-seguridad.sunat.gob.pe/v1/clientessol/7a486091-6d67-4b47-a215-40f9a9490139/oauth2/j_security_check"
+)
+ORIGINAL_URL_REMYPE = "https://apps.trabajo.gob.pe/si.remype/index.jsp"
+STATE_REMYPE = "m1ntr4"
+
+
+@router.post("/{empresa_id}/ingreso-directo-remype/token")
+def crear_token_para_ingreso_directo_remype(
+    empresa_id: str,
+    usuario: Usuario = Depends(get_usuario_actual),
+    db: Session = Depends(get_db),
+):
+    """Igual que crear_token_para_ingreso_directo, para el boton "REMYPE" (scope ingreso_directo_remype)."""
+    empresa = obtener_empresa_visible(empresa_id, usuario, db)
+
+    tiene_credencial = db.query(CredencialSol.id).filter(CredencialSol.empresa_id == empresa.id).first()
+    if not tiene_credencial:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Esta empresa no tiene credenciales SOL guardadas")
+
+    token = crear_token_ingreso_directo(usuario.id, usuario.tenant_id, empresa.id, scope="ingreso_directo_remype")
+    return {"token": token}
+
+
+@router.get("/{empresa_id}/ingreso-directo-remype", response_class=HTMLResponse)
+def ingreso_directo_remype(empresa_id: str, token: str, db: Session = Depends(get_db)):
+    """
+    Abre el REMYPE ya logueado con la Clave SOL de la empresa (ahi esta
+    "Imprimir Acreditacion"). Mismo autoenvio que los demas ingresos directos,
+    pero sin Selenium: los datos del login del REMYPE son fijos.
+    """
+    payload = decodificar_token(token)
+    if not payload or payload.get("scope") != "ingreso_directo_remype" or payload.get("empresa_id") != empresa_id:
+        return HTMLResponse(
+            _pagina_error_ingreso_directo(
+                "Este enlace no es valido o ya vencio (dura solo 2 minutos). "
+                "Volve al tablero e intenta de nuevo."
+            ),
+            status_code=400,
+        )
+
+    empresa = (
+        db.query(Empresa)
+        .filter(Empresa.id == empresa_id, Empresa.tenant_id == payload.get("tenant_id"))
+        .first()
+    )
+    if not empresa:
+        return HTMLResponse(_pagina_error_ingreso_directo("Empresa no encontrada."), status_code=404)
+
+    credencial = db.query(CredencialSol).filter(CredencialSol.empresa_id == empresa.id).first()
+    if not credencial:
+        return HTMLResponse(
+            _pagina_error_ingreso_directo("Esta empresa no tiene credenciales SOL guardadas."),
+            status_code=400,
+        )
+
+    return HTMLResponse(
+        _pagina_autoenvio_sunat(
+            accion_url=ACCION_LOGIN_REMYPE,
+            ruc=empresa.ruc,
+            usuario_sol=credencial.usuario_sol,
+            clave_sol=descifrar_clave_sol(credencial.clave_cifrada, credencial.dek_cifrada),
+            state=STATE_REMYPE,
+            original_url=ORIGINAL_URL_REMYPE,
+            lang="es-PE",
+            mensaje="Entrando al REMYPE...",
+        )
+    )
+
+
+def _pagina_autoenvio_sunat(
+    accion_url: str, ruc: str, usuario_sol: str, clave_sol: str, state, original_url, lang: str,
+    mensaje: str = "Entrando a SUNAT...",
+) -> str:
     """
     Arma el HTML minimo con el formulario oculto que replica exactamente
     lo que hace el boton "Iniciar sesion" del login real de SUNAT --
@@ -1064,14 +1144,14 @@ def _pagina_autoenvio_sunat(accion_url: str, ruc: str, usuario_sol: str, clave_s
 <html lang="es">
 <head>
 <meta charset="utf-8">
-<title>Entrando a SUNAT...</title>
+<title>{esc(mensaje)}</title>
 <style>
   body {{ font-family: sans-serif; display: flex; align-items: center; justify-content: center;
           height: 100vh; margin: 0; background: #f4f7f6; color: #1e293b; }}
 </style>
 </head>
 <body>
-  <p>Entrando a SUNAT...</p>
+  <p>{esc(mensaje)}</p>
   <form id="loginDirecto" action="{esc(accion_url)}" method="POST">
     <input type="hidden" name="tipo" value="2">
     <input type="hidden" name="dni" value="">

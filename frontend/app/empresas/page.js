@@ -22,6 +22,7 @@ import {
   LogOut,
   CheckCheck,
   KeyRound,
+  BadgeCheck,
 } from "lucide-react";
 import Sidebar from "../../components/Sidebar";
 import { api, getToken, API_URL } from "../../lib/api";
@@ -231,6 +232,7 @@ function EmpresasPageContenido() {
   const cciBono = useCciEmpresas(); // aviso temporal del BonoMYPE (borrar despues del 04/12/2026)
   const [entrandoDeclaraciones, setEntrandoDeclaraciones] = useState({}); // { [empresaId]: boolean }
   const [entrandoRentaAnual, setEntrandoRentaAnual] = useState({}); // { [empresaId]: boolean }
+  const [entrandoRemype, setEntrandoRemype] = useState({}); // { [empresaId]: boolean }
   const [marcandoTodoLeido, setMarcandoTodoLeido] = useState(false);
   const masivaEnCursoAnteriorRef = useRef(false);
   // Reemplazan los alert() nativos que solo avisaban un resultado (no
@@ -508,6 +510,25 @@ function EmpresasPageContenido() {
     }
   }
 
+  // Mismo mecanismo que entrarDirectoARentaAnual, pero al REMYPE del MTPE
+  // (Registro de la Micro y Pequena Empresa, donde esta "Imprimir
+  // Acreditacion"). No espera Chrome en el servidor: entra al instante.
+  async function entrarDirectoARemype(empresaId) {
+    const pestana = window.open("", "_blank");
+    setEntrandoRemype((prev) => ({ ...prev, [empresaId]: true }));
+    try {
+      const { token } = await api.obtenerTokenIngresoDirectoRemype(empresaId);
+      if (pestana) {
+        pestana.location.href = `${API_URL}/empresas/${empresaId}/ingreso-directo-remype?token=${encodeURIComponent(token)}`;
+      }
+    } catch (err) {
+      if (pestana) pestana.close();
+      alert(err.message);
+    } finally {
+      setEntrandoRemype((prev) => ({ ...prev, [empresaId]: false }));
+    }
+  }
+
   // Opciones armadas de los valores que de verdad trae SUNAT hoy (no una
   // lista fija de catalogo) -- ver comentario junto a los <select> de abajo.
   const opcionesEstadoContribuyente = useMemo(
@@ -730,6 +751,8 @@ function EmpresasPageContenido() {
                     onEntrarDeclaraciones={() => entrarDirectoADeclaraciones(e.id)}
                     entrandoRentaAnual={!!entrandoRentaAnual[e.id]}
                     onEntrarRentaAnual={() => entrarDirectoARentaAnual(e.id)}
+                    entrandoRemype={!!entrandoRemype[e.id]}
+                    onEntrarRemype={() => entrarDirectoARemype(e.id)}
                     onClavePlame={() => setClavePlame({ empresa_id: e.id, ruc: e.ruc, razon_social: e.razon_social })}
                     cci={cciBono.porEmpresa[e.id]}
                     onRevisarCci={() => cciBono.revisar(e.id)}
@@ -803,6 +826,8 @@ function TarjetaEmpresa({
   onEntrarDeclaraciones,
   entrandoRentaAnual,
   onEntrarRentaAnual,
+  entrandoRemype,
+  onEntrarRemype,
   onClavePlame,
   cci,
   onRevisarCci,
@@ -981,6 +1006,22 @@ function TarjetaEmpresa({
             <LogIn size={13} strokeWidth={2} />
           )}
           {entrandoRentaAnual ? "Entrando..." : "DJ Anual"}
+        </button>
+
+        {/* REMYPE del MTPE (acreditacion de micro o pequena empresa). Tono
+            suave a proposito: es una consulta ocasional, no una alerta. */}
+        <button
+          onClick={onEntrarRemype}
+          disabled={entrandoRemype}
+          title="Entra directo al REMYPE del Ministerio de Trabajo con la Clave SOL de la empresa. Ahí puedes ver si está acreditada como micro o pequeña empresa e imprimir la acreditación."
+          className="inline-flex items-center gap-1.5 rounded-lg bg-teal-50/70 px-2.5 py-1.5 text-xs font-semibold text-teal-700/90 ring-1 ring-teal-100 transition-all duration-300 ease-out hover:-translate-y-0.5 hover:bg-teal-50 disabled:cursor-not-allowed disabled:opacity-60 disabled:hover:translate-y-0"
+        >
+          {entrandoRemype ? (
+            <Loader2 size={13} strokeWidth={2} className="animate-spin" />
+          ) : (
+            <BadgeCheck size={13} strokeWidth={2} />
+          )}
+          {entrandoRemype ? "Entrando..." : "REMYPE"}
         </button>
 
         {/* Solo empresas obligadas a la PLAME (por su historial, sus recibos por

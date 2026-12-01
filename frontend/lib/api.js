@@ -213,6 +213,10 @@ export const api = {
   obtenerTokenIngresoDirectoRentaAnual: (empresaId) =>
     apiFetch(`/empresas/${empresaId}/ingreso-directo-renta-anual/token`, { method: "POST" }),
 
+  /** Igual que obtenerTokenIngresoDirecto, pero para el REMYPE del MTPE (ahi se imprime la acreditacion). */
+  obtenerTokenIngresoDirectoRemype: (empresaId) =>
+    apiFetch(`/empresas/${empresaId}/ingreso-directo-remype/token`, { method: "POST" }),
+
   /**
    * Dispara en segundo plano un "pre-calentado" del ingreso directo (ver
    * backend/app/ingreso_directo_cache.py) -- se llama una vez al abrir la
