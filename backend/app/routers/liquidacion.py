@@ -21,6 +21,7 @@ Cada cambio queda en LiquidacionEvento.
 """
 import html
 import math
+from collections import Counter
 from datetime import date, datetime, timedelta, timezone
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
@@ -30,7 +31,9 @@ from sqlalchemy.orm import Session
 from app.acceso import es_admin, filtrar_empresas_visibles, obtener_empresa_visible
 from app.cartera import puede_trabajar
 from app.calculo_liquidacion import ACCION_VENTAS_ESCRITAS, calcular_periodo, serie_diaria
-from app.comprobantes_vigentes import FUENTE_LC, filtro_vigentes, fuente_del_periodo, periodos_con_preliminar
+from app.comprobantes_vigentes import (
+    FUENTE_LC, filtro_vigentes, fuente_del_periodo, lc_fuera_del_preliminar, periodos_con_preliminar,
+)
 from app.credito_compras import MESES_ATRAS, MOTIVOS as MOTIVOS_COMPRA, RevisionCompras
 from app.cumplimiento import filtrar_activas_en_sunat
 from app.database import get_db
@@ -374,7 +377,10 @@ def _resumen_periodo(db: Session, empresa_id: str, periodo: str, hasta_cuenta: s
     n, total = db.query(func.count(C.id), func.coalesce(func.sum(C.total), 0)).filter(
         C.empresa_id == empresa_id, C.libro == "RCE", C.fuente == FUENTE_LC, C.periodo == periodo,
     ).one()
-    resumen["liquidaciones_compra"] = {"cantidad": n, "monto": round(total, 2)}
+    resumen["liquidaciones_compra"] = {
+        "cantidad": n, "monto": round(total, 2),
+        "fuera_del_preliminar": len(lc_fuera_del_preliminar(db, empresa_id, periodo)),
+    }
 
     R = LiquidacionRetencionPercepcion
     for tipo, origen, nombre in (("retencion", "comprobante", "retenciones"), ("percepcion", "comprobante", "percepciones"),
@@ -659,6 +665,15 @@ def actualizar_panel(
 # --- Fase 5: revision de compras y credito fiscal (app/credito_compras.py) ---
 
 
+def _lc_fuera(c: LiquidacionComprobante) -> dict:
+    """Una liquidacion de compra emitida que no esta en el preliminar de su mes (alerta)."""
+    return {
+        "car": c.car_sunat, "periodo": c.periodo, "fecha_emision": c.fecha_emision, "serie": c.serie, "numero": c.numero,
+        "doc_vendedor": (c.doc_contraparte or "").strip(), "vendedor": html.unescape(c.nombre_contraparte or ""),
+        "total": round(c.total or 0, 2), "moneda": c.moneda or "PEN",
+    }
+
+
 def _compras(db: Session, empresa: Empresa, usuario: Usuario, periodo: str) -> dict:
     compras = db.query(LiquidacionComprobante).filter(filtro_vigentes(db, empresa.id, "RCE", periodo)).all()
     revision =RevisionCompras(db, empresa.id, empresa.ruc, hoy_peru()).del_periodo(periodo, compras)
@@ -679,6 +694,7 @@ def _compras(db: Session, empresa: Empresa, usuario: Usuario, periodo: str) -> d
         "hay_compras": leida is not None,
         "fuente": fuente_del_periodo(db, empresa.id, "RCE", periodo),
         "liquidaciones_compra": sum(1 for c in compras if c.fuente == FUENTE_LC),
+        "lc_fuera_del_preliminar": [_lc_fuera(c) for c in lc_fuera_del_preliminar(db, empresa.id, periodo)],
         "resumen": {**revision["resumen"], "detracciones_al": revision["detracciones_al"]},
         "grupos": revision["grupos"],
         "filas": revision["filas"],
@@ -865,6 +881,8 @@ def ver_compras_del_anio(
             return "preliminar"
         return "propuesta" if m in leidos or por_mes[m] else None
 
+    fuera = lc_fuera_del_preliminar(db, empresa.id, meses[0], meses[-1])
+    fuera_por_mes = Counter(c.periodo for c in fuera)
     config = db.get(LiquidacionEmpresa, empresa.id)
     return {
         "anio": anio,
@@ -872,8 +890,12 @@ def ver_compras_del_anio(
         "puede_leer": _puede_leer(db, empresa, usuario),
         "tiene_api": bool(config and config.api_client_id and config.api_secret_cifrado),
         "en_curso": bool(lecturas_en_curso(db, empresa.id, datetime.now(timezone.utc))),
-        "meses": [_sumar_compras(m, por_mes[m], m in leidos or bool(por_mes[m]), _fuente(m)) for m in meses],
-        "totales": _sumar_compras(str(anio), compras, True, None),
+        "meses": [
+            {**_sumar_compras(m, por_mes[m], m in leidos or bool(por_mes[m]), _fuente(m)), "lc_fuera_del_preliminar": fuera_por_mes[m]}
+            for m in meses
+        ],
+        "totales": {**_sumar_compras(str(anio), compras, True, None), "lc_fuera_del_preliminar": len(fuera)},
+        "lc_fuera_del_preliminar": [_lc_fuera(c) for c in fuera],
         "filas": [
             {
                 "car": c.car_sunat, "periodo": c.periodo, "fuente": c.fuente, "fecha_emision": c.fecha_emision,

@@ -211,8 +211,14 @@ Hecho y probado (203 pruebas automáticas; build del frontend correcto; prueba r
 - Vista **Compras del año** (`/cumplimiento/liquidacion/{id}/compras/anual`): mes a mes con su fuente,
   lista de comprobantes, búsqueda, filtro de LC, CSV y botón para leer los meses que faltan.
 
-Pendiente de la Fase 1: la alerta en pantalla de LC emitidas que no están en el preliminar (como la
-E001-492).
+- **Alerta de LC fuera del preliminar** (`comprobantes_vigentes.lc_fuera_del_preliminar`): LC aceptada
+  en el Menú SOL de un mes con preliminar que no aparece en ningún preliminar de la empresa (por CAR; si
+  se anotó en un mes posterior, no se avisa). Se muestra en la revisión de compras del mes, en Compras
+  del año (aviso con la lista y "+N" en la columna de LC del mes) y en Datos de SUNAT del tablero. El
+  cálculo no la cuenta: solo avisa. Limitación: las LC de un mes se leen cuando ese mes se liquida; los
+  meses antiguos solo tienen alerta si su LC se leyó antes.
+
+Fase 1 completa.
 
 Scripts de las pruebas: `~/exploracion/` en el servidor (`explorar_cpe_*.py`, `explorar_lc_sol.py`,
 `probar_sire_fuentes.py`), resultados en `~/exploracion/cpe_misky/` y `~/exploracion/cpe_khasp/`.

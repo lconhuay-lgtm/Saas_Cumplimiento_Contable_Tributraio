@@ -12,7 +12,7 @@ from sqlalchemy.orm import sessionmaker
 import app.jobs_liquidacion as jobs_liquidacion
 import app.routers.liquidacion as liquidacion
 import lectores_liquidacion
-from app.comprobantes_vigentes import car_liquidacion_compra, filtro_vigentes, fuente_del_periodo
+from app.comprobantes_vigentes import car_liquidacion_compra, filtro_vigentes, fuente_del_periodo, lc_fuera_del_preliminar
 from app.liquidaciones_compra import montos_del_xml, normalizar_liquidacion_compra
 from app.models import LiquidacionComprobante, LiquidacionLectura
 from app.sire_api import presentado
@@ -119,6 +119,17 @@ def test_preliminar_manda_y_la_propuesta_se_completa_con_las_lc(db_session):
     # Las ventas no se mezclan con las compras.
     assert db_session.query(LiquidacionComprobante).filter(filtro_vigentes(db_session, emp, "RVIE", "2026-09")).count() == 0
 
+    # Alerta: LC9 se emitio en setiembre (ya con preliminar) y no esta en ningun preliminar.
+    assert [c.car_sunat for c in lc_fuera_del_preliminar(db_session, emp, "2026-09")] == ["LC9"]
+    # Octubre no tiene preliminar: sus LC ya se suman a la propuesta, no hay alerta.
+    assert lc_fuera_del_preliminar(db_session, emp, "2026-10") == []
+    # Si la LC esta en el preliminar de su mes o de otro mes posterior, tampoco.
+    aplicar(db_session, emp, "RCE", "2026-09", [_comprobante("LC9", "2026-09", "lc", tipo="04"),
+                                                _comprobante("LC1", "2026-09", "lc", tipo="04")], ahora, fuente="lc")
+    aplicar(db_session, emp, "RCE", "2026-11", [_comprobante("LC9", "2026-11", "x", tipo="04")], ahora, fuente="preliminar")
+    db_session.commit()
+    assert lc_fuera_del_preliminar(db_session, emp, "2026-01", "2026-12") == []
+
 
 def test_lectura_con_preliminar_y_liquidaciones_de_compra(client, db_session, monkeypatch):
     ctx = _preparar_empresa(client, db_session)
@@ -184,8 +195,21 @@ def test_lectura_con_preliminar_y_liquidaciones_de_compra(client, db_session, mo
     assert octubre["fuente"] == "propuesta" and octubre["liquidaciones_compra"] == 1
     assert sorted((f["tipo_comprobante"], f["fuente"]) for f in octubre["filas"]) == [("01", "propuesta"), ("04", "lc")]
     vista = client.get(f"/empresas/{emp}/liquidacion/lecturas?periodo=2026-10", headers=h).json()
-    assert vista["resumen"]["liquidaciones_compra"] == {"cantidad": 1, "monto": 40391.0}
+    assert vista["resumen"]["liquidaciones_compra"] == {"cantidad": 1, "monto": 40391.0, "fuera_del_preliminar": 0}
     assert vista["resumen"]["compras"]["cantidad"] == 2
+    assert octubre["lc_fuera_del_preliminar"] == [] and setiembre["lc_fuera_del_preliminar"] == []
+
+    # Una LC aceptada de setiembre que no esta en el preliminar (como KHASP E001-492): no cuenta y se avisa.
+    jobs_liquidacion.aplicar_comprobantes(db_session, emp, "RCE", "2026-09", [normalizar_liquidacion_compra(
+        _fila_lc("492", fecha="20/09/2026"))], jobs_liquidacion._ahora_utc(), fuente="lc")
+    db_session.commit()
+    setiembre = client.get(f"/empresas/{emp}/liquidacion/compras?periodo=2026-09", headers=h).json()
+    assert len(setiembre["filas"]) == 2
+    (fuera,) = setiembre["lc_fuera_del_preliminar"]
+    assert (fuera["serie"], fuera["numero"], fuera["periodo"], fuera["doc_vendedor"], fuera["vendedor"], fuera["total"]) == (
+        "E001", "492", "2026-09", "71765329", "VENDEDOR UNO", 40391.0)
+    vista = client.get(f"/empresas/{emp}/liquidacion/lecturas?periodo=2026-09", headers=h).json()
+    assert vista["resumen"]["liquidaciones_compra"]["fuera_del_preliminar"] == 1
 
     # Compras del ano: enero a noviembre (mes en curso).
     anual = client.get(f"/empresas/{emp}/liquidacion/compras/anual?anio=2026", headers=h).json()
@@ -196,6 +220,9 @@ def test_lectura_con_preliminar_y_liquidaciones_de_compra(client, db_session, mo
     assert (meses["2026-09"]["fuente"], meses["2026-09"]["cantidad"], meses["2026-09"]["liquidaciones_compra"]) == ("preliminar", 2, 1)
     assert (meses["2026-10"]["fuente"], meses["2026-10"]["cantidad"], meses["2026-10"]["liquidaciones_compra"]) == ("propuesta", 2, 1)
     assert anual["totales"]["cantidad"] == 5 and len(anual["filas"]) == 5
+    assert (meses["2026-09"]["lc_fuera_del_preliminar"], meses["2026-10"]["lc_fuera_del_preliminar"]) == (1, 0)
+    assert anual["totales"]["lc_fuera_del_preliminar"] == 1
+    assert [f["numero"] for f in anual["lc_fuera_del_preliminar"]] == ["492"]
     assert anual["puede_leer"] is True and anual["tiene_api"] is True and anual["en_curso"] is False
     assert client.get(f"/empresas/{emp}/liquidacion/compras/anual?anio=2027", headers=h).status_code == 400
     assert client.get(f"/empresas/{ctx['empresa_ajena_id']}/liquidacion/compras/anual?anio=2026", headers=h).status_code == 404

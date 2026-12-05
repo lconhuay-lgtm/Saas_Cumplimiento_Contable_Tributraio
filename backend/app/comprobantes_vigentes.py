@@ -8,7 +8,9 @@ propuesta). Se guardan aparte por fuente en liquidacion_comprobantes:
 - "propuesta": la que arma SUNAT. Nunca trae las liquidaciones de compra.
 - "lc": las liquidaciones de compra emitidas en el mes, leidas del Menu SOL
   (11.5.9.1.3). Completan la propuesta mientras el mes no se presenta; la que
-  ya venga en la propuesta (mismo CAR) no se cuenta dos veces.
+  ya venga en la propuesta (mismo CAR) no se cuenta dos veces. En los meses con
+  preliminar no cuentan; las que no aparecen en el preliminar se avisan
+  (lc_fuera_del_preliminar).
 
 Usar filtro_vigentes en toda consulta que sume o liste compras o ventas del
 registro, en vez de filtrar por fuente == "propuesta".
@@ -53,6 +55,27 @@ def filtro_vigentes(db, empresa_id: str, libro: str, desde: str, hasta: str | No
     else:
         vigente = sin_preliminar
     return and_(C.empresa_id == empresa_id, C.libro == libro, C.periodo >= desde, C.periodo <= hasta, vigente)
+
+
+def lc_fuera_del_preliminar(db, empresa_id: str, desde: str, hasta: str | None = None) -> list:
+    """
+    Liquidaciones de compra emitidas (Menu SOL, aceptadas) en meses que ya tienen
+    preliminar y que no estan en ningun preliminar de la empresa (por CAR). El
+    calculo no las cuenta: o falta anotarlas en el registro o fueron
+    reemplazadas por otra (KHASP E001-492 de 02/2026, mismo monto que E001-498).
+    """
+    C = LiquidacionComprobante
+    hasta = hasta or desde
+    con_preliminar = periodos_con_preliminar(db, empresa_id, "RCE", desde, hasta)
+    if not con_preliminar:
+        return []
+    anotadas = select(C.car_sunat).where(C.empresa_id == empresa_id, C.libro == "RCE", C.fuente == FUENTE_PRELIMINAR)
+    return (
+        db.query(C).filter(
+            C.empresa_id == empresa_id, C.libro == "RCE", C.fuente == FUENTE_LC,
+            C.periodo.in_(con_preliminar), C.car_sunat.not_in(anotadas),
+        ).order_by(C.periodo, C.fecha_emision, C.serie, C.numero).all()
+    )
 
 
 def fuente_del_periodo(db, empresa_id: str, libro: str, periodo: str) -> str:

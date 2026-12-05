@@ -7,6 +7,7 @@ import Sidebar from "../../../../../components/Sidebar";
 import { api, getToken } from "../../../../../lib/api";
 import { hoyPeruIso } from "../../../../../lib/fechas";
 import { periodosElegibles, textoPeriodo, textoSoles } from "../../../../../lib/liquidacion";
+import AlertaLcFuera from "./AlertaLcFuera";
 
 // Revision de compras y credito fiscal (Fase 5), como la pantalla 3 del boceto
 // (Liquidación en vivo.html): cada compra del registro del SIRE cruzada con los
@@ -187,6 +188,7 @@ function Compras() {
                 Todavía no se leen las compras del SIRE de {textoPeriodo(periodo)}. Usa «Leer datos de SUNAT» en el tablero.
               </div>
             )}
+            <AlertaLcFuera lcs={datos.lc_fuera_del_preliminar} />
 
             <div className="mt-5 flex flex-wrap gap-2">
               <Filtro activo={filtro === "todos"} onClick={() => setFiltro("todos")}>Todos · {datos.filas.length}</Filtro>

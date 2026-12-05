@@ -1389,10 +1389,28 @@ class LiquidacionCompraMesItem(BaseModel):
     fuente: str | None  # preliminar | propuesta | None (sin leer)
     cantidad: int
     liquidaciones_compra: int  # tipo 04 del mes (del preliminar o del Menu SOL)
+    lc_fuera_del_preliminar: int = 0  # LC emitidas del mes que no estan en el preliminar
     base_gravada: float
     igv: float
     no_gravado: float
     total: float
+
+
+class LiquidacionLcFueraItem(BaseModel):
+    """
+    Liquidacion de compra emitida (Menu SOL) en un mes con preliminar que no
+    esta en ningun preliminar de la empresa: el calculo no la cuenta
+    (app/comprobantes_vigentes.lc_fuera_del_preliminar).
+    """
+    car: str
+    periodo: str
+    fecha_emision: date | None
+    serie: str
+    numero: str
+    doc_vendedor: str
+    vendedor: str
+    total: float
+    moneda: str
 
 
 class LiquidacionComprasAnualResponse(BaseModel):
@@ -1404,6 +1422,7 @@ class LiquidacionComprasAnualResponse(BaseModel):
     meses: list[LiquidacionCompraMesItem]
     totales: LiquidacionCompraMesItem  # periodo = "AAAA"
     filas: list[LiquidacionCompraAnualItem]
+    lc_fuera_del_preliminar: list[LiquidacionLcFueraItem] = []
 
 
 class LiquidacionComprasAnualLeerRequest(BaseModel):
@@ -1416,6 +1435,7 @@ class LiquidacionComprasResponse(BaseModel):
     hay_compras: bool  # False: falta leer el SIRE del periodo
     fuente: str = "propuesta"  # preliminar (mes presentado) | propuesta (mas las LC del Menu SOL)
     liquidaciones_compra: int = 0  # LC del Menu SOL sumadas a la propuesta
+    lc_fuera_del_preliminar: list[LiquidacionLcFueraItem] = []  # alerta: emitidas y no anotadas
     resumen: LiquidacionComprasResumenItem
     grupos: list[LiquidacionGrupoItem]
     filas: list[LiquidacionCompraItem]

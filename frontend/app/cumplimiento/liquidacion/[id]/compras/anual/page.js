@@ -2,11 +2,12 @@
 import { Suspense, useEffect, useMemo, useState } from "react";
 import Link from "next/link";
 import { useParams, useRouter, useSearchParams } from "next/navigation";
-import { ArrowLeft, ChevronRight, Download, Loader2, RefreshCw } from "lucide-react";
+import { AlertTriangle, ArrowLeft, ChevronRight, Download, Loader2, RefreshCw } from "lucide-react";
 import Sidebar from "../../../../../../components/Sidebar";
 import { api, getToken } from "../../../../../../lib/api";
 import { hoyPeruIso } from "../../../../../../lib/fechas";
 import { textoPeriodo } from "../../../../../../lib/liquidacion";
+import AlertaLcFuera from "../AlertaLcFuera";
 
 // Compras de todo el ano, mes a mes (vista preliminar del modulo Comprobantes
 // de pago, PLAN_COMPROBANTES_DE_PAGO.md). Misma regla que el calculo
@@ -219,6 +220,7 @@ function ComprasDelAnio() {
               </button>
             </div>
             {aviso && <div className="mt-3 rounded-lg border border-slate-200 bg-white px-3 py-2.5 text-sm text-slate-700">{aviso}</div>}
+            <AlertaLcFuera lcs={datos.lc_fuera_del_preliminar} conMes />
 
             <div className="mt-5 overflow-x-auto rounded-xl border border-slate-200 bg-white">
               <table className="w-full text-sm">
@@ -253,7 +255,17 @@ function ComprasDelAnio() {
                           )}
                         </td>
                         <td className="px-4 py-2.5 text-right tabular-nums">{m.leido ? m.cantidad : "—"}</td>
-                        <td className="px-4 py-2.5 text-right tabular-nums">{m.leido ? m.liquidaciones_compra : "—"}</td>
+                        <td className="px-4 py-2.5 text-right tabular-nums">
+                          {m.lc_fuera_del_preliminar > 0 && (
+                            <span
+                              title={`${m.lc_fuera_del_preliminar} emitida(s) en el Menú SOL que no están en el preliminar`}
+                              className="mr-1.5 inline-flex items-center gap-0.5 text-xs font-semibold text-amber-700"
+                            >
+                              <AlertTriangle size={12} strokeWidth={2} />+{m.lc_fuera_del_preliminar}
+                            </span>
+                          )}
+                          {m.leido ? m.liquidaciones_compra : "—"}
+                        </td>
                         <td className="px-4 py-2.5 text-right tabular-nums">{m.leido ? soles(m.base_gravada) : ""}</td>
                         <td className="px-4 py-2.5 text-right tabular-nums">{m.leido ? soles(m.igv) : ""}</td>
                         <td className="px-4 py-2.5 text-right tabular-nums">{m.leido ? soles(m.no_gravado) : ""}</td>
