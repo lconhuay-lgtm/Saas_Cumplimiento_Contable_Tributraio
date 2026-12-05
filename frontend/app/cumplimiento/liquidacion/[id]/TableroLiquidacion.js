@@ -265,9 +265,17 @@ function ComprasResumen({ empresaId, periodo, compras }) {
     <div className={CAJA}>
       <div className="flex flex-wrap items-center justify-between gap-2">
         <h3 className="font-heading text-lg font-bold text-ink">Compras, detracciones y crédito fiscal</h3>
-        <Link href={`/cumplimiento/liquidacion/${empresaId}/compras?periodo=${periodo}`} className={`${BOTON} bg-accent text-white hover:bg-accent-dark`}>
-          Revisar compras
-        </Link>
+        <div className="flex flex-wrap gap-2">
+          <Link
+            href={`/empresas/${empresaId}/comprobantes?periodo=${periodo}`}
+            className={`${BOTON} border border-slate-200 bg-white text-slate-600 hover:border-accent hover:text-accent`}
+          >
+            Comprobantes de pago
+          </Link>
+          <Link href={`/cumplimiento/liquidacion/${empresaId}/compras?periodo=${periodo}`} className={`${BOTON} bg-accent text-white hover:bg-accent-dark`}>
+            Revisar compras
+          </Link>
+        </div>
       </div>
       <p className="mt-1 text-sm text-slate-600">
         Las compras de {mes} cruzadas con los depósitos de detracción

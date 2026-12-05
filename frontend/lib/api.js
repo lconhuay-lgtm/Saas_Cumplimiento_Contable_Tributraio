@@ -59,6 +59,28 @@ async function apiFetch(path, options = {}) {
   return res.json();
 }
 
+/** GET de un archivo con el token (un <a> o una pestana nueva no lo mandan) -> blob URL local. */
+async function blobUrl(path, mensaje) {
+  const token = getToken();
+  const res = await fetch(`${API_URL}${path}`, { headers: token ? { Authorization: `Bearer ${token}` } : {} });
+  if (res.status === 401) {
+    clearToken();
+    if (typeof window !== "undefined") window.location.href = "/login";
+    throw new Error("Sesion expirada, inicia sesion de nuevo.");
+  }
+  if (!res.ok) {
+    let detalle = `${mensaje} (${res.status})`;
+    try {
+      const data = await res.json();
+      detalle = data.detail || detalle;
+    } catch (e) {
+      // sin cuerpo JSON, se usa el detalle generico
+    }
+    throw new Error(detalle);
+  }
+  return URL.createObjectURL(await res.blob());
+}
+
 export const api = {
   // CCI Unico de SUNAT por empresa (ultima lectura) y pedir una nueva.
   listarCci: () => apiFetch("/cci"),
@@ -420,6 +442,22 @@ export const api = {
     apiFetch(`/empresas/${empresaId}/liquidacion/compras/anual/leer`, { method: "POST", body: JSON.stringify({ anio }) }),
   leerHistorialCompras: (empresaId) =>
     apiFetch(`/empresas/${empresaId}/liquidacion/compras/historial`, { method: "POST" }),
+
+  // Comprobantes de pago (PLAN_COMPROBANTES_DE_PAGO.md, Fase 3): datos por RUC.
+  listarComprobantes: (empresaId, periodo) =>
+    apiFetch(`/empresas/${empresaId}/comprobantes?periodo=${periodo}`),
+  verComprobante: (empresaId, comprobanteId) =>
+    apiFetch(`/empresas/${empresaId}/comprobantes/${comprobanteId}`),
+  descargarComprobanteAhora: (empresaId, comprobanteId) =>
+    apiFetch(`/empresas/${empresaId}/comprobantes/${comprobanteId}/descargar`, { method: "POST" }),
+  bajarComprobantesQueFaltan: (empresaId, periodo) =>
+    apiFetch(`/empresas/${empresaId}/comprobantes/bajar?periodo=${periodo}`, { method: "POST" }),
+  /** Blob URL del PDF, XML o CDR suelto (sacado del ZIP de SUNAT). Llamar URL.revokeObjectURL al terminar. */
+  archivoComprobanteUrl: (empresaId, comprobanteId, tipo) =>
+    blobUrl(`/empresas/${empresaId}/comprobantes/${comprobanteId}/archivos/${tipo}?suelto=true`, "No se pudo bajar el archivo"),
+  /** Blob URL del ZIP del mes (libro: RVIE, RCE o vacio para los dos). */
+  zipComprobantesUrl: (empresaId, periodo, libro) =>
+    blobUrl(`/empresas/${empresaId}/comprobantes/zip?periodo=${periodo}${libro ? `&libro=${libro}` : ""}`, "No se pudo armar el ZIP"),
 
   importarEmpresas: (archivo) => {
     const formData = new FormData();

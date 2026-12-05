@@ -300,3 +300,24 @@ Pendiente para las fases siguientes:
   está leído del código de la página: `POST /comprobantes/{ruc}/pedidos`); historia de 12 meses.
 - La consulta con filtros (`/comprobantes/{ruc}-{tipo}-{filtro}?numSerieCpe&fecEmisionIni...`) podría dar la
   lista sin depender del SIRE: falta probarla con todos sus parámetros.
+
+### Estado de la Fase 3 (05/12/2026)
+
+Pantalla **Comprobantes de pago** (`/empresas/{id}/comprobantes`), con el estilo de "Compras del año":
+
+- **Entradas:** botón "Comprobantes de pago" en la cabecera de la empresa y en el tablero de Liquidación en vivo
+  (caja de Compras, abre el mes del tablero).
+- **Lista del mes** (13 meses; por defecto el mes anterior): Todos / Ventas / Compras, filtro por tipo, por estado
+  (con archivos, por bajar, boletas a pedido, no están en SUNAT), búsqueda por nombre, RUC o número y CSV.
+  Cada fila muestra PDF, XML y CDR: en verde los ya bajados (clic: el PDF se abre en otra pestaña, el XML y el CDR
+  se bajan sueltos, sacados del ZIP de SUNAT con `?suelto=true`). Los anulados o de baja llevan su etiqueta.
+- **Detalle** (panel lateral): emisor, receptor, ítems, totales (OSE o portal, normalizados en
+  `cpe.detalle_de`), relacionados, observación y "Bajar ahora de SUNAT" para boletas a pedido y lo que falló.
+- **Bajar lo que falta:** `POST .../comprobantes/bajar?periodo=` completa la lista, reintenta lo que quedó en
+  error aunque haya agotado sus intentos y arranca la cadena; la página se actualiza sola mientras baja.
+- **ZIP del mes:** `GET .../comprobantes/zip?periodo=&libro=` arma (en un archivo temporal) `Ventas/` y
+  `Compras/` con el PDF, XML y CDR de lo ya bajado, sin repetir el CDR que viene dentro del XML, y un
+  `resumen.csv` con el estado de cada comprobante.
+- **Visibilidad por RUC compartido:** todo pasa por la misma regla de la Fase 0: el estudio ve los comprobantes
+  de su RUC solo si su propia Clave SOL entró bien, aunque los haya bajado la clave de otro estudio; si no, la
+  pantalla explica por qué y lleva a la configuración de la empresa.

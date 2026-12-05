@@ -1565,10 +1565,19 @@ class CpeComprobanteItem(BaseModel):
     estado_consulta: str
     error: str | None = None
     archivos: list[CpeArchivoItem]
-    datos: dict | None = None  # solo en el detalle
+    detalle: dict | None = None  # solo en el detalle: cpe.detalle_de (emisor, items, totales...)
 
 
 class CpeListaRespuesta(BaseModel):
     ruc: str
     periodo: str
     comprobantes: list[CpeComprobanteItem]
+    pendientes: int = 0  # del mes, por bajar (sin las boletas a pedido)
+    bajando: bool = False  # la cadena de descargas esta trabajando
+    sin_ingreso: bool = False  # SUNAT no dejo entrar hace poco: se reintenta en unas horas
+
+
+class CpeAvance(BaseModel):
+    pendientes: int
+    bajando: bool
+    sin_ingreso: bool

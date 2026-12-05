@@ -272,12 +272,18 @@ def test_pantalla_solo_con_clave_validada_y_boleta_a_pedido(client, db_session, 
     monkeypatch.setattr(cpe, "cliente_del_ruc", lambda db, ruc, renovar=False, intentos=None: sunat)
     r = client.post(f"/empresas/{b}/comprobantes/{boleta}/descargar", headers=hb)
     assert r.status_code == 200, r.text
-    assert r.json()["estado_consulta"] == "ok" and r.json()["datos"]["informacionItems"]
+    assert r.json()["estado_consulta"] == "ok" and r.json()["detalle"]["estado"] == "Activo"
+    assert len(r.json()["detalle"]["items"]) == 1
     assert {x["estado"] for x in r.json()["archivos"]} == {"ok"}
 
     r = client.get(f"/empresas/{a}/comprobantes/{boleta}/archivos/pdf", headers=ha)
     assert r.status_code == 200
     assert r.headers["content-type"] == "application/zip" and r.content[:2] == b"PK"
+    r = client.get(f"/empresas/{a}/comprobantes/{boleta}/archivos/pdf?suelto=true", headers=ha)
+    assert r.headers["content-type"] == "application/pdf" and r.content == b"%PDF"
+    r = client.get(f"/empresas/{a}/comprobantes/{boleta}/archivos/xml?suelto=true", headers=ha)
+    assert r.content == b"<Invoice/>" and "attachment" in r.headers["content-disposition"]
+    assert client.get(f"/empresas/{a}/comprobantes/{boleta}/archivos/cdr?suelto=true", headers=ha).content == b"<CDR/>"
     assert client.get(f"/empresas/{a}/comprobantes/{lista[2]['id']}/archivos/pdf", headers=ha).status_code == 404
 
     def sin_ingreso(db, ruc, renovar=False, intentos=None):
@@ -369,3 +375,76 @@ def test_antiguo_y_emisor_que_siempre_falla(client, db_session, disco, monkeypat
     r = cpe.procesar_pendientes()
     assert r["sigue"] is False and cola_comprobantes.count == antes
     assert not redis_conn.exists(cpe.CLAVE_CADENA)
+
+
+def test_detalle_ordena_el_json_de_sunat():
+    ose = {
+        "datosEmisor": {"numRuc": PROVEEDOR, "desRazonSocialEmis": "PROVEEDOR SAC", "desDirEmis": "AV. LIMA 1"},
+        "datosReceptor": {"codDocIdeRecep": "6", "numDocIdeRecep": RUC, "desRazonSocialRecep": "CLIENTE SAC"},
+        "fecEmision": "05/11/2026", "codMoneda": "PEN", "indEstadoCpe": "2", "desMtoTotalLetras": "CIENTO DIECIOCHO",
+        "informacionItems": [{"cntItems": "2", "desUnidadMedida": "UNIDAD", "desItem": "Cable", "mtoValUnitario": 50,
+                              "mtoImpTotal": "118.00"}],
+        "procedenciaMasiva": {"mtoTotalValVentaGrabado": 100, "mtoSumIGV": "18.00", "mtoSumISC": 0,
+                              "mtoImporteTotal": 118},
+        "informacionDocumentosRelacionados": [{"codCpeRel": "01", "numSerieDocRel": "F001", "numDocRel": "9"}],
+    }
+    d = cpe.detalle_de(ose)
+    assert d["emisor"]["nombre"] == "PROVEEDOR SAC" and d["receptor"]["numero"] == RUC
+    assert d["estado"] == "Anulado o revertido" and d["total"] == 118
+    assert d["items"][0] | {} == {"cantidad": 2.0, "unidad": "UNIDAD", "codigo": "", "descripcion": "Cable",
+                                  "valor_unitario": 50.0, "descuento": None, "icbper": None, "importe": 118.0}
+    assert d["totales"] == [{"etiqueta": "Op. gravadas", "monto": 100.0}, {"etiqueta": "IGV", "monto": 18.0}]
+    assert d["relacionados"][0]["serie"] == "F001"
+    # Emitido en el portal de SUNAT: los totales vienen en otro bloque.
+    portal = cpe.detalle_de({"procedenciaIndivual": {"mtoOpGravado": 50, "mtoIGV": 9, "mtoImporteTotal": 59}})
+    assert [t["etiqueta"] for t in portal["totales"]] == ["Op. gravadas", "IGV"] and portal["total"] == 59
+    assert cpe.detalle_de({}) is None
+
+
+def test_zip_del_mes_y_bajar_lo_que_falta(client, db_session, disco, monkeypatch):
+    a, ha = _empresa(client, db_session)
+    _cargar_sire(db_session, a)
+    base = f"/empresas/{a}/comprobantes"
+    assert client.get(f"{base}?periodo=2026-11", headers=ha).json()["pendientes"] == 3
+    # Nada bajado todavia: no hay ZIP.
+    assert client.get(f"{base}/zip?periodo=2026-11", headers=ha).status_code == 404
+
+    sunat = FakeSunat(faltan={clave_comprobante(PROVEEDOR, "01", "F002", "7066", "recibido")})
+
+    class Falla(FakeSunat):
+        def archivo(self, clave, tipo):
+            if tipo == "pdf" and "-04-" in clave:
+                raise cpe_sunat.ErrorCpe("SUNAT no respondió después de 8 intentos (último: 500)")
+            return sunat.archivo(clave, tipo)
+
+    monkeypatch.setattr(cpe, "cliente_del_ruc", lambda db, ruc, renovar=False, intentos=None: Falla(faltan=sunat.faltan))
+    for c in db_session.query(CpeComprobante).all():
+        cpe.procesar_comprobante(db_session, Falla(faltan=sunat.faltan), c)
+    lc = db_session.query(CpeComprobante).filter_by(tipo="04").one()
+    pdf_lc = next(x for x in lc.archivos if x.tipo == "pdf")
+    pdf_lc.intentos = cpe.MAX_INTENTOS  # ya agoto sus intentos
+    db_session.commit()
+
+    r = client.get(f"{base}/zip?periodo=2026-11", headers=ha)
+    assert r.status_code == 200, r.text
+    assert r.headers["content-type"] == "application/zip"
+    with zipfile.ZipFile(io.BytesIO(r.content)) as z:
+        nombres = sorted(z.namelist())
+        resumen = z.read("resumen.csv").decode("utf-8-sig").splitlines()
+    # Factura emitida (F001) y la LC sin PDF: cada archivo una vez, el CDR del XML no se repite.
+    assert nombres == ["Compras/R-c.xml", "Compras/c.xml", "Ventas/R-c.xml", "Ventas/c.pdf", "Ventas/c.xml",
+                       "resumen.csv"]
+    assert len(resumen) == 1 + 5 and any(";F002;7066;" in f and f.endswith(";no_existe;no_existe;no_existe")
+                                         for f in resumen)
+    r = client.get(f"{base}/zip?periodo=2026-11&libro=RCE", headers=ha)
+    assert r.status_code == 200 and "compras" in r.headers["content-disposition"]
+
+    # "Bajar lo que falta": reintenta el PDF que fallo aunque haya agotado sus intentos y arranca la cadena.
+    r = client.post(f"{base}/bajar?periodo=2026-11", headers=ha)
+    assert r.status_code == 200, r.text
+    assert r.json() == {"pendientes": 1, "bajando": True, "sin_ingreso": False}
+    assert cola_comprobantes.count == 1 and redis_conn.exists(cpe.CLAVE_CADENA)
+    db_session.expire_all()
+    assert (pdf_lc.estado, pdf_lc.intentos) == ("pendiente", 0)
+    assert client.get(f"{base}?periodo=2026-11", headers=ha).json()["bajando"] is True
+    assert client.post(f"{base}/bajar?periodo=2026-1", headers=ha).status_code == 422

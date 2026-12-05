@@ -1,27 +1,39 @@
 """
-Comprobantes de pago de una empresa (Fase 2: lista, detalle, descarga a
-pedido y archivos; la pantalla es la Fase 3). Los datos son por RUC
-(app/cpe.py): una empresa ve los de su RUC solo si su Clave SOL ya entro bien
-a SUNAT (Empresa.clave_sol_validada_en, Fase 0).
+Comprobantes de pago de una empresa: lista del mes, detalle con items,
+descarga a pedido, archivos sueltos y el ZIP del mes (Fases 2 y 3). Los datos
+son por RUC (app/cpe.py): una empresa ve los de su RUC solo si su Clave SOL ya
+entro bien a SUNAT (Empresa.clave_sol_validada_en, Fase 0), aunque los haya
+bajado la clave de otro estudio.
 """
+import os
 import re
+import tempfile
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
-from fastapi.responses import Response
+from fastapi.responses import FileResponse, Response
 from sqlalchemy.orm import Session
+from starlette.background import BackgroundTask
 
 from app.acceso import obtener_empresa_visible
 from app.almacenamiento import AlmacenamientoError, leer_documento
-from app.cpe import descargar_a_pedido, sincronizar_lista
+from app.cpe import (
+    archivo_suelto, avance_del_mes, descargar_a_pedido, detalle_de, pedir_lo_que_falta, sincronizar_lista, zip_del_mes,
+)
 from app.cpe_sunat import ErrorIngreso
 from app.database import get_db
 from app.deps import get_usuario_actual
 from app.models import CpeComprobante, Empresa, Usuario
-from app.schemas import CpeArchivoItem, CpeComprobanteItem, CpeListaRespuesta
+from app.schemas import CpeArchivoItem, CpeAvance, CpeComprobanteItem, CpeListaRespuesta
 
 router = APIRouter(prefix="/empresas/{empresa_id}/comprobantes", tags=["comprobantes"])
 
 PERIODO = re.compile(r"^\d{4}-\d{2}$")
+
+
+def _periodo(periodo: str) -> str:
+    if not PERIODO.match(periodo):
+        raise HTTPException(status_code=422, detail="El periodo va como AAAA-MM")
+    return periodo
 
 
 def _empresa(empresa_id: str, usuario: Usuario, db: Session) -> Empresa:
@@ -42,14 +54,14 @@ def _comprobante(empresa: Empresa, comprobante_id: str, db: Session) -> CpeCompr
     return c
 
 
-def _item(c: CpeComprobante, con_datos: bool = False) -> CpeComprobanteItem:
+def _item(c: CpeComprobante, con_detalle: bool = False) -> CpeComprobanteItem:
     return CpeComprobanteItem(
         id=c.id, rol=c.rol, libro=c.libro, tipo=c.tipo, serie=c.serie, numero=c.numero, periodo=c.periodo,
         fecha_emision=c.fecha_emision, ruc_emisor=c.ruc_emisor, doc_contraparte=c.doc_contraparte,
         nombre_contraparte=c.nombre_contraparte, moneda=c.moneda, total=c.total, origen=c.origen,
         estado_sunat=c.estado_sunat, estado_consulta=c.estado_consulta, error=c.error,
         archivos=[CpeArchivoItem(tipo=a.tipo, estado=a.estado, nombre=a.nombre, tamano=a.tamano) for a in c.archivos],
-        datos=c.datos if con_datos else None,
+        detalle=detalle_de(c.datos) if con_detalle else None,
     )
 
 
@@ -61,8 +73,7 @@ def listar(
     usuario: Usuario = Depends(get_usuario_actual),
     db: Session = Depends(get_db),
 ):
-    if not PERIODO.match(periodo):
-        raise HTTPException(status_code=422, detail="El periodo va como AAAA-MM")
+    _periodo(periodo)
     empresa = _empresa(empresa_id, usuario, db)
     # La lista sale del SIRE ya leido: se completa aca por si llego algo nuevo.
     if sincronizar_lista(db, empresa.ruc, periodo):
@@ -71,14 +82,53 @@ def listar(
     if libro:
         q = q.filter(CpeComprobante.libro == libro)
     filas = q.order_by(CpeComprobante.fecha_emision.desc(), CpeComprobante.serie, CpeComprobante.numero).all()
-    return CpeListaRespuesta(ruc=empresa.ruc, periodo=periodo, comprobantes=[_item(c) for c in filas])
+    return CpeListaRespuesta(ruc=empresa.ruc, periodo=periodo, comprobantes=[_item(c) for c in filas],
+                             **avance_del_mes(db, empresa.ruc, periodo))
+
+
+@router.post("/bajar", response_model=CpeAvance)
+def bajar_lo_que_falta(empresa_id: str, periodo: str = Query(..., description="AAAA-MM"),
+                       usuario: Usuario = Depends(get_usuario_actual), db: Session = Depends(get_db)):
+    """Pone a bajar en segundo plano lo que falte del mes (y reintenta lo que fallo)."""
+    _periodo(periodo)
+    empresa = _empresa(empresa_id, usuario, db)
+    return CpeAvance(**pedir_lo_que_falta(db, empresa.ruc, periodo))
+
+
+@router.get("/zip")
+def zip_del_periodo(
+    empresa_id: str,
+    periodo: str = Query(..., description="AAAA-MM"),
+    libro: str | None = Query(None, pattern="^(RVIE|RCE)$"),
+    usuario: Usuario = Depends(get_usuario_actual),
+    db: Session = Depends(get_db),
+):
+    """Un ZIP con el PDF, XML y CDR de lo ya bajado del mes, en Ventas/ y Compras/, y un resumen.csv."""
+    _periodo(periodo)
+    empresa = _empresa(empresa_id, usuario, db)
+    tmp = tempfile.NamedTemporaryFile(prefix="cpe-", suffix=".zip", delete=False)
+    try:
+        with tmp:
+            archivos = zip_del_mes(db, empresa.ruc, periodo, libro, tmp)
+    except Exception:
+        os.remove(tmp.name)
+        raise
+    if not archivos:
+        os.remove(tmp.name)
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND,
+                            detail="Todavía no hay archivos descargados de este mes")
+    parte = {"RVIE": " ventas", "RCE": " compras"}.get(libro or "", "")
+    return FileResponse(
+        tmp.name, media_type="application/zip", filename=f"Comprobantes {empresa.ruc} {periodo}{parte}.zip",
+        headers={"Cache-Control": "no-store"}, background=BackgroundTask(os.remove, tmp.name),
+    )
 
 
 @router.get("/{comprobante_id}", response_model=CpeComprobanteItem)
 def detalle(empresa_id: str, comprobante_id: str, usuario: Usuario = Depends(get_usuario_actual),
             db: Session = Depends(get_db)):
     empresa = _empresa(empresa_id, usuario, db)
-    return _item(_comprobante(empresa, comprobante_id, db), con_datos=True)
+    return _item(_comprobante(empresa, comprobante_id, db), con_detalle=True)
 
 
 @router.post("/{comprobante_id}/descargar", response_model=CpeComprobanteItem)
@@ -91,13 +141,13 @@ def descargar(empresa_id: str, comprobante_id: str, usuario: Usuario = Depends(g
         c = descargar_a_pedido(db, c)
     except ErrorIngreso as e:
         raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=f"No se pudo entrar a SUNAT: {e}")
-    return _item(c, con_datos=True)
+    return _item(c, con_detalle=True)
 
 
 @router.get("/{comprobante_id}/archivos/{tipo}")
-def archivo(empresa_id: str, comprobante_id: str, tipo: str, usuario: Usuario = Depends(get_usuario_actual),
-            db: Session = Depends(get_db)):
-    """El ZIP tal como lo entrego SUNAT."""
+def archivo(empresa_id: str, comprobante_id: str, tipo: str, suelto: bool = False,
+            usuario: Usuario = Depends(get_usuario_actual), db: Session = Depends(get_db)):
+    """El ZIP tal como lo entrego SUNAT, o con suelto=true solo el PDF o el XML de adentro."""
     empresa = _empresa(empresa_id, usuario, db)
     c = _comprobante(empresa, comprobante_id, db)
     a = next((a for a in c.archivos if a.tipo == tipo), None)
@@ -107,6 +157,15 @@ def archivo(empresa_id: str, comprobante_id: str, tipo: str, usuario: Usuario = 
         contenido = leer_documento(a.referencia)
     except AlmacenamientoError as e:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(e))
+    adentro = archivo_suelto(contenido, tipo) if suelto else None
+    if adentro:
+        nombre = re.sub(r"[^\w.\-]", "_", adentro[1])
+        pdf = nombre.lower().endswith(".pdf")
+        return Response(
+            content=adentro[0], media_type="application/pdf" if pdf else "application/xml",
+            headers={"Content-Disposition": f'{"inline" if pdf else "attachment"}; filename="{nombre}"',
+                     "Cache-Control": "no-store"},
+        )
     nombre = re.sub(r"[^\w.\-]", "_", a.nombre or f"{c.serie}-{c.numero}-{tipo}.zip")
     return Response(
         content=contenido, media_type="application/zip",

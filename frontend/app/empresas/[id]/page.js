@@ -403,6 +403,14 @@ export default function DetalleEmpresaPage() {
             {entrandoA === "declaraciones" ? <Loader2 size={15} strokeWidth={2} className="animate-spin" /> : <LogIn size={15} strokeWidth={2} />}
             {entrandoA === "declaraciones" ? "Entrando..." : "Ir a Declaraciones y Pagos"}
           </button>
+          <Link
+            href={`/empresas/${id}/comprobantes`}
+            title="Facturas, boletas y notas del SIRE con su PDF, XML y CDR bajados de SUNAT."
+            className="flex items-center gap-1.5 rounded-lg border border-slate-200 px-4 py-2 text-sm font-medium text-slate-700 transition-all duration-300 ease-out hover:border-accent hover:text-accent"
+          >
+            <FileText size={15} strokeWidth={1.5} />
+            Comprobantes de pago
+          </Link>
           <button
             onClick={marcarTodos}
             disabled={!hayPendientes}

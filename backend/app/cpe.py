@@ -29,7 +29,7 @@ from datetime import date, datetime, timezone
 from sqlalchemy import or_
 from sqlalchemy.orm import Session
 
-from app.almacenamiento import AlmacenamientoError, guardar_bytes
+from app.almacenamiento import AlmacenamientoError, guardar_bytes, leer_documento
 from app.comprobantes_vigentes import FUENTE_LC
 from app.cpe_sunat import (
     VIDA_TOKEN_SEG, Antiguo, ClienteCpe, ErrorCpe, ErrorIngreso, NoExiste, TokenVencido, clave_comprobante, codigo_api,
@@ -434,3 +434,202 @@ def descargar_a_pedido(db: Session, comprobante: CpeComprobante) -> CpeComproban
         procesar_comprobante(db, cliente, comprobante)
     db.refresh(comprobante)
     return comprobante
+
+
+# ---------------------------------------------------------------- pantalla (Fase 3)
+
+ESTADOS_SUNAT = {"0": "Activo", "1": "Baja", "2": "Anulado o revertido"}
+
+# Totales segun de donde vino el comprobante: los de OSE/PSE traen
+# procedenciaMasiva y los del portal de SUNAT procedenciaIndivual (asi, sin "d").
+TOTALES_OSE = (
+    ("Op. gravadas", "mtoTotalValVentaGrabado"), ("Op. exoneradas", "mtoTotalValVentaExonerado"),
+    ("Op. inafectas", "mtoTotalValVentaInafecto"), ("Op. gratuitas", "mtoTotalValVentaGratuito"),
+    ("Exportación", "mtoTotalValVentaExportacion"), ("Descuentos", "mtoTotalDtos"),
+    ("Anticipos", "mtoTotalAnticipo"), ("ISC", "mtoSumISC"), ("IGV", "mtoSumIGV"), ("ICBPER", "mtoSumICBPER"),
+    ("Otros cargos", "mtoSumOtrosCargos"), ("Otros tributos", "mtoSumOtrosTributos"), ("Redondeo", "mtoRedondeo"),
+)
+TOTALES_PORTAL = (
+    ("Op. gravadas", "mtoOpGravado"), ("Op. exoneradas", "mtoOpExonerado"), ("Op. inafectas", "mtoOpInafecto"),
+    ("Descuentos", "mtoDtos"), ("Anticipos", "mtoAnticipos"), ("Valor de venta", "mtoValorVenta"),
+    ("ISC", "mtoISC"), ("IGV", "mtoIGV"), ("ICBPER", "mtoICBPER"), ("Otros cargos", "mtoOtrosCargos"),
+    ("Otros tributos", "mtoOtrosTributos"), ("Retención del IR", "mtoIrRetencion"),
+    ("Total liquidación", "mtoTotalLiquidacion"), ("Redondeo", "mtoRedondeo"),
+)
+
+
+def _monto(valor) -> float | None:
+    if valor in (None, ""):
+        return None
+    try:
+        return float(str(valor).replace(",", ""))
+    except ValueError:
+        return None
+
+
+def _texto(valor) -> str:
+    return str(valor or "").strip()
+
+
+def detalle_de(datos: dict | None) -> dict | None:
+    """El JSON de SUNAT ordenado para la pantalla: emisor, receptor, items, totales y relacionados."""
+    if not datos:
+        return None
+    emisor, receptor = datos.get("datosEmisor") or {}, datos.get("datosReceptor") or {}
+    bloque, campos = datos.get("procedenciaMasiva"), TOTALES_OSE
+    if not isinstance(bloque, dict) or not bloque:
+        bloque = datos.get("procedenciaIndivual") or datos.get("procedenciaIndividual") or {}
+        campos = TOTALES_PORTAL
+    totales = []
+    if isinstance(bloque, dict):
+        for etiqueta, campo in campos:
+            monto = _monto(bloque.get(campo))
+            if monto:
+                totales.append({"etiqueta": etiqueta, "monto": monto})
+    items = [
+        {
+            "cantidad": _monto(i.get("cntItems")),
+            "unidad": _texto(i.get("desUnidadMedida") or i.get("codUnidadMedida")),
+            "codigo": _texto(i.get("desCodigo")),
+            "descripcion": _texto(i.get("desItem")),
+            "valor_unitario": _monto(i.get("mtoValUnitario")),
+            "descuento": _monto(i.get("mtoDesc")),
+            "icbper": _monto(i.get("mtoICBPER")),
+            "importe": _monto(i.get("mtoImpTotal")),
+        }
+        for i in (datos.get("informacionItems") or []) if isinstance(i, dict)
+    ]
+    relacionados = [
+        {"tipo": _texto(r.get("codCpeRel")), "serie": _texto(r.get("numSerieDocRel")),
+         "numero": _texto(r.get("numDocRel")), "descripcion": _texto(r.get("desCpeRel"))}
+        for r in (datos.get("informacionDocumentosRelacionados") or []) if isinstance(r, dict)
+    ]
+    total = _monto(bloque.get("mtoImporteTotal")) if isinstance(bloque, dict) else None
+    return {
+        "emisor": {"ruc": _texto(emisor.get("numRuc")), "nombre": _texto(emisor.get("desRazonSocialEmis")),
+                   "nombre_comercial": _texto(emisor.get("desNomComercialEmis")),
+                   "direccion": _texto(emisor.get("desDirEmis"))},
+        "receptor": {"tipo_doc": _texto(receptor.get("codDocIdeRecep")),
+                     "numero": _texto(receptor.get("numDocIdeRecep")),
+                     "nombre": _texto(receptor.get("desRazonSocialRecep"))},
+        "fecha": _texto(datos.get("fecEmision")),
+        "moneda": _texto(datos.get("codMoneda")),
+        "estado": ESTADOS_SUNAT.get(_texto(datos.get("indEstadoCpe")), ""),
+        "items": items,
+        "totales": totales,
+        "total": total,
+        "total_letras": _texto(datos.get("desMtoTotalLetras")),
+        "relacionados": relacionados,
+        "observacion": _texto(datos.get("desObservacion")),
+    }
+
+
+def avance_del_mes(db: Session, ruc: str, periodo: str) -> dict:
+    """Cuantos comprobantes del mes quedan por bajar y si la cadena esta trabajando."""
+    from app.queue_conn import redis_conn
+
+    pendientes = _pendientes(db, ruc).filter(CpeComprobante.periodo == periodo).count()
+    sin_ingreso = bool(redis_conn.exists(CLAVE_PAUSA.format(ruc=ruc)))
+    cadena = bool(redis_conn.exists(CLAVE_CADENA))
+    return {"pendientes": pendientes, "bajando": bool(pendientes and cadena and not sin_ingreso),
+            "sin_ingreso": sin_ingreso}
+
+
+def pedir_lo_que_falta(db: Session, ruc: str, periodo: str) -> dict:
+    """
+    Boton "Bajar lo que falta": completa la lista del mes, vuelve a intentar lo
+    que quedo en error (aunque ya haya agotado sus intentos) y arranca la
+    cadena. Las boletas de venta siguen a pedido, una por una.
+    """
+    sincronizar_lista(db, ruc, periodo)
+    del_mes = db.query(CpeComprobante).filter(CpeComprobante.ruc == ruc, CpeComprobante.periodo == periodo)
+    for c in del_mes.filter(CpeComprobante.estado_consulta == "error"):
+        c.estado_consulta, c.intentos = "pendiente", 0
+    ids = del_mes.filter(CpeComprobante.estado_consulta.in_(("ok", "pendiente"))).with_entities(CpeComprobante.id)
+    for a in db.query(CpeArchivo).filter(CpeArchivo.comprobante_id.in_(ids), CpeArchivo.estado == "error"):
+        a.estado, a.intentos = "pendiente", 0
+    db.commit()
+    avance = avance_del_mes(db, ruc, periodo)
+    if avance["pendientes"] and not avance["sin_ingreso"]:
+        iniciar_cadena()
+        avance = avance_del_mes(db, ruc, periodo)
+    return avance
+
+
+CARPETAS = {"RVIE": "Ventas", "RCE": "Compras"}
+
+
+def zip_del_mes(db: Session, ruc: str, periodo: str, libro: str | None, destino) -> int:
+    """
+    Escribe en `destino` (archivo abierto en binario) un ZIP con lo ya bajado
+    del mes: Ventas/ y Compras/ con el PDF, el XML y el CDR de cada comprobante
+    (sacados de los ZIP de SUNAT) y un resumen.csv. Devuelve cuantos archivos puso.
+    """
+    q = db.query(CpeComprobante).filter(CpeComprobante.ruc == ruc, CpeComprobante.periodo == periodo)
+    if libro:
+        q = q.filter(CpeComprobante.libro == libro)
+    filas = q.order_by(CpeComprobante.libro, CpeComprobante.fecha_emision, CpeComprobante.serie,
+                       CpeComprobante.numero).all()
+    puestos: dict[str, str] = {}  # ruta -> sha256
+    resumen = ["Libro;Fecha;Tipo;Serie;Numero;RUC emisor;Contraparte;Nombre;Moneda;Total;PDF;XML;CDR"]
+
+    def poner(z, ruta: str, contenido: bytes):
+        firma = hashlib.sha256(contenido).hexdigest()
+        base, ext = os.path.splitext(ruta)
+        n = 1
+        while ruta in puestos:
+            if puestos[ruta] == firma:
+                return  # el CDR viene en el ZIP del XML y en el suyo
+            n += 1
+            ruta = f"{base} ({n}){ext}"
+        puestos[ruta] = firma
+        z.writestr(ruta, contenido)
+
+    with zipfile.ZipFile(destino, "w", zipfile.ZIP_DEFLATED) as z:
+        for c in filas:
+            carpeta = CARPETAS.get(c.libro, c.libro)
+            estados = {a.tipo: a.estado for a in c.archivos}
+            for a in c.archivos:
+                if a.estado != "ok" or not a.referencia:
+                    continue
+                try:
+                    contenido = leer_documento(a.referencia)
+                except AlmacenamientoError:
+                    estados[a.tipo] = "error"
+                    continue
+                try:
+                    with zipfile.ZipFile(io.BytesIO(contenido)) as interno:
+                        for nombre in interno.namelist():
+                            if not nombre.endswith("/"):
+                                poner(z, f"{carpeta}/{os.path.basename(nombre)}", interno.read(nombre))
+                except zipfile.BadZipFile:
+                    poner(z, f"{carpeta}/{os.path.basename(a.nombre or a.referencia)}", contenido)
+            fecha = c.fecha_emision.strftime("%d/%m/%Y") if c.fecha_emision else ""
+            nombre = (c.nombre_contraparte or "").replace(";", ",")
+            resumen.append(";".join([
+                carpeta, fecha, c.tipo, c.serie, c.numero, c.ruc_emisor, c.doc_contraparte, nombre, c.moneda,
+                f"{float(c.total or 0):.2f}", *(estados.get(t, "") for t in ARCHIVOS),
+            ]))
+        archivos = len(puestos)
+        if archivos:
+            z.writestr("resumen.csv", ("﻿" + "\r\n".join(resumen) + "\r\n").encode("utf-8"))
+    return archivos
+
+
+def archivo_suelto(contenido: bytes, tipo: str) -> tuple[bytes, str] | None:
+    """El PDF, el XML o el CDR que viene dentro del ZIP de SUNAT: (contenido, nombre)."""
+    try:
+        with zipfile.ZipFile(io.BytesIO(contenido)) as z:
+            nombres = [n for n in z.namelist() if not n.endswith("/")]
+            es_cdr = [n for n in nombres if os.path.basename(n).upper().startswith("R-")]
+            if tipo == "cdr":
+                elegidos = es_cdr
+            elif tipo == "xml":
+                elegidos = [n for n in nombres if n.lower().endswith(".xml") and n not in es_cdr]
+            else:
+                elegidos = [n for n in nombres if n.lower().endswith(".pdf")]
+            if not elegidos:
+                return None
+            return z.read(elegidos[0]), os.path.basename(elegidos[0])
+    except zipfile.BadZipFile:
+        return None
