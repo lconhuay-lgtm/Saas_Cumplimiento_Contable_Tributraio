@@ -1581,3 +1581,23 @@ class CpeAvance(BaseModel):
     pendientes: int
     bajando: bool
     sin_ingreso: bool
+
+
+class CpePanelEmpresa(BaseModel):
+    """Una empresa en el panel del modulo Comprobantes (cpe.resumen_por_ruc)."""
+    empresa_id: str
+    ruc: str
+    razon_social: str
+    clave_validada: bool  # sin clave validada no se muestran sus comprobantes
+    total: int = 0
+    listos: int = 0
+    por_bajar: int = 0
+    a_pedido: int = 0
+    sin_sunat: int = 0
+    sin_ingreso: bool = False
+
+
+class CpePanelRespuesta(BaseModel):
+    periodo: str
+    bajando: bool  # la cadena de descargas esta trabajando
+    empresas: list[CpePanelEmpresa]

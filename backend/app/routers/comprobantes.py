@@ -14,16 +14,19 @@ from fastapi.responses import FileResponse, Response
 from sqlalchemy.orm import Session
 from starlette.background import BackgroundTask
 
-from app.acceso import obtener_empresa_visible
+from app.acceso import filtrar_empresas_visibles, obtener_empresa_visible
 from app.almacenamiento import AlmacenamientoError, leer_documento
 from app.cpe import (
-    archivo_suelto, avance_del_mes, descargar_a_pedido, detalle_de, pedir_lo_que_falta, sincronizar_lista, zip_del_mes,
+    CLAVE_CADENA, CLAVE_PAUSA, archivo_suelto, avance_del_mes, descargar_a_pedido, detalle_de, pedir_lo_que_falta,
+    resumen_por_ruc, sincronizar_lista, zip_del_mes,
 )
 from app.cpe_sunat import ErrorIngreso
 from app.database import get_db
 from app.deps import get_usuario_actual
 from app.models import CpeComprobante, Empresa, Usuario
-from app.schemas import CpeArchivoItem, CpeAvance, CpeComprobanteItem, CpeListaRespuesta
+from app.schemas import (
+    CpeArchivoItem, CpeAvance, CpeComprobanteItem, CpeListaRespuesta, CpePanelEmpresa, CpePanelRespuesta,
+)
 
 router = APIRouter(prefix="/empresas/{empresa_id}/comprobantes", tags=["comprobantes"])
 
@@ -170,4 +173,38 @@ def archivo(empresa_id: str, comprobante_id: str, tipo: str, suelto: bool = Fals
     return Response(
         content=contenido, media_type="application/zip",
         headers={"Content-Disposition": f'attachment; filename="{nombre}"', "Cache-Control": "no-store"},
+    )
+
+
+# ---------------------------------------------------------------- modulo Comprobantes (menu)
+
+panel = APIRouter(prefix="/comprobantes", tags=["comprobantes"])
+
+
+@panel.get("/resumen", response_model=CpePanelRespuesta)
+def resumen_del_mes(periodo: str = Query(..., description="AAAA-MM"), usuario: Usuario = Depends(get_usuario_actual),
+                    db: Session = Depends(get_db)):
+    """Las empresas que ve el usuario con la situacion de sus comprobantes del mes. Solo lee."""
+    from app.queue_conn import redis_conn
+
+    _periodo(periodo)
+    empresas = (
+        filtrar_empresas_visibles(db.query(Empresa), usuario)
+        .filter(Empresa.activo.is_(True))
+        .order_by(Empresa.razon_social)
+        .all()
+    )
+    validadas = [e for e in empresas if e.clave_sol_validada_en]
+    cifras = resumen_por_ruc(db, sorted({e.ruc for e in validadas}), periodo)
+    pausados = {e.ruc for e in validadas if redis_conn.exists(CLAVE_PAUSA.format(ruc=e.ruc))}
+    return CpePanelRespuesta(
+        periodo=periodo,
+        bajando=bool(redis_conn.exists(CLAVE_CADENA)),
+        empresas=[
+            CpePanelEmpresa(
+                empresa_id=e.id, ruc=e.ruc, razon_social=e.razon_social, clave_validada=bool(e.clave_sol_validada_en),
+                sin_ingreso=e.ruc in pausados, **(cifras.get(e.ruc, {}) if e.clave_sol_validada_en else {}),
+            )
+            for e in empresas
+        ],
     )

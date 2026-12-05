@@ -26,7 +26,7 @@ import time
 import zipfile
 from datetime import date, datetime, timezone
 
-from sqlalchemy import or_
+from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
 
 from app.almacenamiento import AlmacenamientoError, guardar_bytes, leer_documento
@@ -633,3 +633,46 @@ def archivo_suelto(contenido: bytes, tipo: str) -> tuple[bytes, str] | None:
             return z.read(elegidos[0]), os.path.basename(elegidos[0])
     except zipfile.BadZipFile:
         return None
+
+
+def resumen_por_ruc(db: Session, rucs: list[str], periodo: str) -> dict[str, dict]:
+    """
+    Panel del modulo Comprobantes: por RUC, cuantos comprobantes del mes hay y
+    en que situacion (las mismas de la pantalla): listos, por_bajar, a_pedido y
+    sin_sunat. Solo lee.
+    """
+    if not rucs:
+        return {}
+    vacio = {"total": 0, "listos": 0, "por_bajar": 0, "a_pedido": 0, "sin_sunat": 0}
+    resultado = {r: dict(vacio) for r in rucs}
+    del_mes = db.query(CpeComprobante).filter(CpeComprobante.ruc.in_(rucs), CpeComprobante.periodo == periodo)
+    incompletos = dict(
+        del_mes.filter(
+            CpeComprobante.estado_consulta == "ok",
+            CpeComprobante.id.in_(
+                db.query(CpeArchivo.comprobante_id).filter(CpeArchivo.estado.in_(("pendiente", "error")))
+            ),
+        )
+        .with_entities(CpeComprobante.ruc, func.count(CpeComprobante.id))
+        .group_by(CpeComprobante.ruc)
+        .all()
+    )
+    for ruc, estado, n in (
+        del_mes.with_entities(CpeComprobante.ruc, CpeComprobante.estado_consulta, func.count(CpeComprobante.id))
+        .group_by(CpeComprobante.ruc, CpeComprobante.estado_consulta)
+        .all()
+    ):
+        fila = resultado[ruc]
+        fila["total"] += n
+        if estado == "a_pedido":
+            fila["a_pedido"] += n
+        elif estado in ("no_existe", "antiguo"):
+            fila["sin_sunat"] += n
+        elif estado == "ok":
+            fila["listos"] += n
+        else:
+            fila["por_bajar"] += n
+    for ruc, n in incompletos.items():
+        resultado[ruc]["listos"] -= n
+        resultado[ruc]["por_bajar"] += n
+    return resultado

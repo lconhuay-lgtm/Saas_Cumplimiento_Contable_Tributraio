@@ -52,6 +52,7 @@ app.include_router(clave_sol.router)
 app.include_router(cci.router)
 app.include_router(equipo.router)
 app.include_router(comprobantes.router)
+app.include_router(comprobantes.panel)
 app.include_router(bono_mype.router)  # TEMPORAL: BonoMYPE 2026, borrar despues del 23/12/2026
 
 

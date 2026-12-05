@@ -444,6 +444,7 @@ export const api = {
     apiFetch(`/empresas/${empresaId}/liquidacion/compras/historial`, { method: "POST" }),
 
   // Comprobantes de pago (PLAN_COMPROBANTES_DE_PAGO.md, Fase 3): datos por RUC.
+  resumenComprobantes: (periodo) => apiFetch(`/comprobantes/resumen?periodo=${periodo}`),
   listarComprobantes: (empresaId, periodo) =>
     apiFetch(`/empresas/${empresaId}/comprobantes?periodo=${periodo}`),
   verComprobante: (empresaId, comprobanteId) =>

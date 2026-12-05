@@ -5,7 +5,7 @@ import { useParams, useRouter, useSearchParams } from "next/navigation";
 import { AlertTriangle, ChevronRight, CloudDownload, Download, FileArchive, Loader2, Lock, X } from "lucide-react";
 import Sidebar from "../../../../components/Sidebar";
 import { api, getToken } from "../../../../lib/api";
-import { hoyPeruIso } from "../../../../lib/fechas";
+import { mayuscula, ultimosMeses } from "../../../../lib/comprobantes";
 import { textoPeriodo } from "../../../../lib/liquidacion";
 
 // Comprobantes de pago de la empresa (PLAN_COMPROBANTES_DE_PAGO.md, Fase 3).
@@ -67,10 +67,6 @@ function dia(iso) {
   return `${d}/${m}/${a}`;
 }
 
-function mayuscula(t) {
-  return t.charAt(0).toUpperCase() + t.slice(1);
-}
-
 function tipo(c) {
   return TIPOS[c.tipo] || `Tipo ${c.tipo}`;
 }
@@ -80,14 +76,6 @@ function situacion(c) {
   if (c.estado_consulta === "no_existe" || c.estado_consulta === "antiguo") return "sin_sunat";
   if (c.estado_consulta === "ok" && c.archivos.every((a) => a.estado !== "pendiente" && a.estado !== "error")) return "listos";
   return "por_bajar";
-}
-
-function ultimosMeses(cantidad) {
-  const [anio, mes] = hoyPeruIso().split("-").map(Number);
-  return Array.from({ length: cantidad }, (_, atras) => {
-    const total = anio * 12 + mes - 1 - atras;
-    return `${Math.floor(total / 12)}-${String((total % 12) + 1).padStart(2, "0")}`;
-  });
 }
 
 function guardarComo(url, nombre) {
@@ -183,6 +171,7 @@ function Comprobantes() {
   const [estadoFiltro, setEstadoFiltro] = useState("todos");
   const [busqueda, setBusqueda] = useState("");
   const [empresa, setEmpresa] = useState(null);
+  const [empresas, setEmpresas] = useState([]);
   const [datos, setDatos] = useState(null);
   const [error, setError] = useState("");
   const [sinClave, setSinClave] = useState("");
@@ -211,6 +200,8 @@ function Comprobantes() {
       return;
     }
     api.obtenerEmpresa(id).then(setEmpresa).catch(() => {});
+    // Para cambiar de empresa sin volver al panel: las que tienen la Clave SOL validada.
+    api.resumenComprobantes(periodo).then((r) => setEmpresas(r.empresas.filter((e) => e.clave_validada))).catch(() => {});
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [id]);
 
@@ -286,11 +277,9 @@ function Comprobantes() {
       <Sidebar />
       <main className="min-w-0 flex-1 px-8 pb-8 pt-24 xl:px-12">
         <nav className="flex flex-wrap items-center gap-1 text-sm text-slate-500">
-          <Link href="/empresas" className="hover:text-accent">Empresas</Link>
+          <Link href={`/comprobantes?periodo=${periodo}`} className="hover:text-accent">Comprobantes de pago</Link>
           <ChevronRight size={14} />
           <Link href={`/empresas/${id}`} className="hover:text-accent">{empresa?.razon_social || "..."}</Link>
-          <ChevronRight size={14} />
-          <span className="font-semibold text-ink">Comprobantes de pago</span>
         </nav>
 
         <div className="mt-4 flex flex-wrap items-start justify-between gap-3">
@@ -301,14 +290,31 @@ function Comprobantes() {
               SUNAT. Se actualizan cada madrugada; las boletas de venta se bajan cuando las pides.
             </p>
           </div>
-          <label className="flex items-center gap-2 text-sm font-semibold text-slate-600">
-            Mes
-            <select value={periodo} onChange={(e) => setPeriodo(e.target.value)} className={SELECT}>
-              {meses.map((p) => (
-                <option key={p} value={p}>{mayuscula(textoPeriodo(p))}</option>
-              ))}
-            </select>
-          </label>
+          <div className="flex flex-wrap items-center gap-3">
+            {empresas.length > 1 && (
+              <label className="flex items-center gap-2 text-sm font-semibold text-slate-600">
+                Empresa
+                <select
+                  value={id}
+                  onChange={(e) => router.push(`/empresas/${e.target.value}/comprobantes?periodo=${periodo}${libro ? `&libro=${libro}` : ""}`)}
+                  className={`${SELECT} max-w-xs`}
+                >
+                  {!empresas.some((e) => e.empresa_id === id) && <option value={id}>{empresa?.razon_social || "..."}</option>}
+                  {empresas.map((e) => (
+                    <option key={e.empresa_id} value={e.empresa_id}>{e.razon_social}</option>
+                  ))}
+                </select>
+              </label>
+            )}
+            <label className="flex items-center gap-2 text-sm font-semibold text-slate-600">
+              Mes
+              <select value={periodo} onChange={(e) => setPeriodo(e.target.value)} className={SELECT}>
+                {meses.map((p) => (
+                  <option key={p} value={p}>{mayuscula(textoPeriodo(p))}</option>
+                ))}
+              </select>
+            </label>
+          </div>
         </div>
 
         {sinClave && (

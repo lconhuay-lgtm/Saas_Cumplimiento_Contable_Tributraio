@@ -10,6 +10,7 @@ import {
   CalendarDays,
   ListChecks,
   ClipboardCheck,
+  Receipt,
   Users,
   Settings,
   MailWarning,
@@ -30,6 +31,7 @@ const ENLACES = [
   { href: "/dashboard", label: "Dashboard", Icon: LayoutDashboard },
   { href: "/empresas", label: "Empresas", Icon: Building2 },
   { href: "/cumplimiento", label: "Cumplimiento", Icon: ClipboardCheck },
+  { href: "/comprobantes", label: "Comprobantes", Icon: Receipt },
   { href: "/tareas", label: "Tareas", Icon: ListChecks },
   { href: "/cronograma", label: "Cronograma", Icon: CalendarDays },
   { href: "/salud", label: "Salud del sistema", Icon: HeartPulse, soloAdmin: true },
@@ -143,6 +145,8 @@ export default function Sidebar() {
   }
 
   function esActiva(ruta) {
+    // Los comprobantes de una empresa (/empresas/{id}/comprobantes) son parte del modulo Comprobantes.
+    if (/^\/empresas\/[^/]+\/comprobantes/.test(pathname)) return ruta === "/comprobantes";
     return pathname === ruta || pathname.startsWith(`${ruta}/`);
   }
 

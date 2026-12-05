@@ -448,3 +448,27 @@ def test_zip_del_mes_y_bajar_lo_que_falta(client, db_session, disco, monkeypatch
     assert (pdf_lc.estado, pdf_lc.intentos) == ("pendiente", 0)
     assert client.get(f"{base}?periodo=2026-11", headers=ha).json()["bajando"] is True
     assert client.post(f"{base}/bajar?periodo=2026-1", headers=ha).status_code == 422
+
+
+def test_panel_del_modulo_comprobantes(client, db_session, disco, monkeypatch):
+    a, ha = _empresa(client, db_session)
+    b, hb = _empresa(client, db_session, "b@example.com", "Estudio B", validar=False)
+    _cargar_sire(db_session, a)
+    client.get(f"/empresas/{a}/comprobantes?periodo=2026-11", headers=ha)  # arma la lista
+    sunat = FakeSunat(faltan={clave_comprobante(PROVEEDOR, "01", "F002", "7066", "recibido")})
+    factura = db_session.query(CpeComprobante).filter_by(serie="F001").one()
+    cpe.procesar_comprobante(db_session, sunat, factura)
+    for c in db_session.query(CpeComprobante).filter_by(serie="F002").all():
+        cpe.procesar_comprobante(db_session, sunat, c)
+
+    r = client.get("/comprobantes/resumen?periodo=2026-11", headers=ha)
+    assert r.status_code == 200, r.text
+    (fila,) = r.json()["empresas"]
+    assert fila["empresa_id"] == a and fila["clave_validada"] is True
+    # F001 listo; boleta y nota de boleta a pedido; F002 no esta en SUNAT; la LC por bajar.
+    assert (fila["total"], fila["listos"], fila["a_pedido"], fila["sin_sunat"], fila["por_bajar"]) == (5, 1, 2, 1, 1)
+
+    # Otro estudio con el mismo RUC y la clave sin validar: ve la empresa, pero sin cifras.
+    (otra,) = client.get("/comprobantes/resumen?periodo=2026-11", headers=hb).json()["empresas"]
+    assert otra["empresa_id"] == b and otra["clave_validada"] is False and otra["total"] == 0
+    assert client.get("/comprobantes/resumen?periodo=2026-13x", headers=ha).status_code == 422
