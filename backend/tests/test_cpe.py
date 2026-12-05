@@ -17,7 +17,7 @@ import app.almacenamiento as almacenamiento
 import app.cpe as cpe
 import app.cpe_sunat as cpe_sunat
 from app.cpe_sunat import ClienteCpe, ErrorIngreso, NoExiste, clave_comprobante, codigo_api
-from app.models import CpeArchivo, CpeComprobante, Empresa, LiquidacionComprobante
+from app.models import CpeArchivo, CpeComprobante, Empresa, LiquidacionComprobante, LiquidacionEmpresa
 from app.queue_conn import cola_comprobantes, redis_conn
 from tests.test_comprobantes_vigentes import _comprobante
 from tests.test_rbac_miembro import _crear_empresa, _registrar
@@ -45,6 +45,12 @@ def _sire(db, empresa_id, car, periodo="2026-11", fuente="propuesta", **cambios)
 def _validar(db, *ids):
     for eid in ids:
         db.get(Empresa, eid).clave_sol_validada_en = datetime.now(timezone.utc)
+    db.commit()
+
+
+def _activar_liquidacion(db, *ids):
+    for eid in ids:
+        db.merge(LiquidacionEmpresa(empresa_id=eid, activa=True))
     db.commit()
 
 
@@ -307,6 +313,9 @@ def test_cadena_nocturna(client, db_session, disco, monkeypatch):
     _sire(db_session, a, "VIEJO", libro="RVIE", serie="F001", numero="1", periodo="2026-01")  # fuera de los 2 meses
     db_session.commit()
 
+    # Sin la Liquidacion en vivo activada no se baja nada.
+    assert cpe.encolar_descargas_nocturnas()["rucs"] == 0
+    _activar_liquidacion(db_session, a)
     r = cpe.encolar_descargas_nocturnas()
     assert (r["rucs"], r["nuevos"], r["pendientes"], r["cadena_encolada"]) == (1, 7, 3, True)
     assert cola_comprobantes.count == 1
@@ -466,6 +475,9 @@ def test_panel_del_modulo_comprobantes(client, db_session, disco, monkeypatch):
     for c in db_session.query(CpeComprobante).filter_by(serie="F002").all():
         cpe.procesar_comprobante(db_session, sunat, c)
 
+    # El modulo solo muestra las empresas con la Liquidacion en vivo activada.
+    assert client.get("/comprobantes/resumen?periodo=2026-11", headers=ha).json()["empresas"] == []
+    _activar_liquidacion(db_session, a, b)
     r = client.get("/comprobantes/resumen?periodo=2026-11", headers=ha)
     assert r.status_code == 200, r.text
     (fila,) = r.json()["empresas"]
@@ -482,6 +494,7 @@ def test_panel_del_modulo_comprobantes(client, db_session, disco, monkeypatch):
 
 def test_sustento_manual_adjuntar_y_quitar(client, db_session, disco, monkeypatch):
     a, ha = _empresa(client, db_session)
+    _activar_liquidacion(db_session, a)
     _cargar_sire(db_session, a)
     base = f"/empresas/{a}/comprobantes"
     lista = client.get(f"{base}?periodo=2026-11&libro=RCE", headers=ha).json()["comprobantes"]

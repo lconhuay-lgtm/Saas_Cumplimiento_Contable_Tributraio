@@ -37,7 +37,7 @@ from app.cpe_sunat import (
 )
 from app.database import SessionLocal
 from app.hora_peru import hoy_peru
-from app.models import CpeArchivo, CpeComprobante, CredencialSol, Empresa, LiquidacionComprobante, Tenant
+from app.models import CpeArchivo, CpeComprobante, CredencialSol, Empresa, LiquidacionComprobante, LiquidacionEmpresa, Tenant
 from app.security import descifrar_clave_sol
 
 logger = logging.getLogger("app.cpe")
@@ -393,8 +393,16 @@ def iniciar_cadena() -> bool:
 
 
 def rucs_con_comprobantes(db: Session, desde_periodo: str) -> list[str]:
-    """RUC con clave validada que tienen comprobantes del SIRE o LC desde ese periodo."""
-    return sorted({
+    """
+    RUC con clave validada que tienen comprobantes del SIRE o LC desde ese periodo
+    y la Liquidacion en vivo activada en algun estudio (el modulo es parte de ella).
+    """
+    con_liquidacion = {
+        r for (r,) in db.query(Empresa.ruc)
+        .join(LiquidacionEmpresa, LiquidacionEmpresa.empresa_id == Empresa.id)
+        .filter(Empresa.activo.is_(True), LiquidacionEmpresa.activa.is_(True))
+    }
+    return sorted(con_liquidacion & {
         r for (r,) in db.query(Empresa.ruc)
         .join(Tenant, Tenant.id == Empresa.tenant_id)
         .join(LiquidacionComprobante, LiquidacionComprobante.empresa_id == Empresa.id)

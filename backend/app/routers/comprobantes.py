@@ -27,7 +27,7 @@ from app.cpe import (
 from app.cpe_sunat import ErrorIngreso
 from app.database import get_db
 from app.deps import get_usuario_actual
-from app.models import CpeComprobante, Empresa, Usuario
+from app.models import CpeComprobante, Empresa, LiquidacionEmpresa, Usuario
 from app.schemas import (
     CpeArchivoItem, CpeAvance, CpeComprobanteItem, CpeListaRespuesta, CpePanelEmpresa, CpePanelRespuesta,
 )
@@ -225,13 +225,15 @@ panel = APIRouter(prefix="/comprobantes", tags=["comprobantes"])
 @panel.get("/resumen", response_model=CpePanelRespuesta)
 def resumen_del_mes(periodo: str = Query(..., description="AAAA-MM"), usuario: Usuario = Depends(get_usuario_actual),
                     db: Session = Depends(get_db)):
-    """Las empresas que ve el usuario con la situacion de sus comprobantes del mes. Solo lee."""
+    """Las empresas que ve el usuario con la situacion de sus comprobantes del mes. Solo lee.
+    Solo las que tienen la Liquidacion en vivo activada: el modulo es parte de ella."""
     from app.queue_conn import redis_conn
 
     _periodo(periodo)
     empresas = (
         filtrar_empresas_visibles(db.query(Empresa), usuario)
-        .filter(Empresa.activo.is_(True))
+        .join(LiquidacionEmpresa, LiquidacionEmpresa.empresa_id == Empresa.id)
+        .filter(Empresa.activo.is_(True), LiquidacionEmpresa.activa.is_(True))
         .order_by(Empresa.razon_social)
         .all()
     )
