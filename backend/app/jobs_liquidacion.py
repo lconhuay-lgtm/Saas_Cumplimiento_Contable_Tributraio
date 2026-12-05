@@ -4,9 +4,11 @@ empresa lee en orden las fuentes pedidas, cada una con su fila en
 LiquidacionLectura (estado / etapa / registros / error), asi nunca hay dos
 sesiones SOL de la misma empresa a la vez:
   1. declaraciones: los 0621 con sus casillas (Mis Declaraciones y Pagos)
-  2. retenciones, percepciones y cuenta de control (una sola sesion del Menu SOL)
+  2. retenciones, percepciones, liquidaciones de compra emitidas y cuenta de
+     control (una sola sesion del Menu SOL)
   3. aduanas: percepciones de importacion (consulta publica, sin clave)
-  4. sire: propuesta de ventas y compras del periodo (API oficial)
+  4. sire: ventas y compras del periodo (API oficial): el preliminar si el mes
+     ya se presento y si no la propuesta (app/comprobantes_vigentes.py)
 Todo es de solo lectura. Cada fuente reemplaza lo guardado en su rango con la
 lectura completa de SUNAT. Se piden con el boton "Leer datos de SUNAT" y, cada
 madrugada, solas (encolar_liquidacion_automatica, al final).
@@ -22,16 +24,19 @@ from app.models import (
     CredencialSol, Empresa, LiquidacionComprobante, LiquidacionCuentaControl, LiquidacionDeclaracion,
     LiquidacionEmpresa, LiquidacionLectura, LiquidacionRetencionPercepcion,
 )
+from app.comprobantes_vigentes import FUENTE_LC
+from app.liquidaciones_compra import normalizar_liquidacion_compra
 from app.rate_limit import adquirir_slot_global, liberar_slot_global
 from app.security import descifrar_clave_sol
-from app.sire_api import ErrorApiSire, TicketPendiente, descargar_propuesta, obtener_token
+from app.sire_api import (
+    ErrorApiSire, TicketPendiente, descargar_preliminar, descargar_propuesta, estados_periodos, obtener_token, presentado,
+)
 
 logger = logging.getLogger("app.jobs_liquidacion")
 
 # Orden en que se leen (ver arriba).
-FUENTES = ("declaraciones", "retenciones", "percepciones", "cuenta_control", "aduanas", "sire")
-FUENTES_SOL = ("retenciones", "percepciones", "cuenta_control")
-# Parametro 3.10: historial de 13 meses y, como minimo, desde enero del ano del periodo.
+FUENTES = ("declaraciones", "retenciones", "percepciones", "liquidaciones_compra", "cuenta_control", "aduanas", "sire")
+FUENTES_SOL = ("retenciones", "percepciones", "liquidaciones_compra", "cuenta_control")# Parametro 3.10: historial de 13 meses y, como minimo, desde enero del ano del periodo.
 MESES_HISTORIAL = 13
 # La cuenta de control muestra como maximo un ano por consulta.
 MESES_CUENTA_CONTROL = 12
@@ -331,7 +336,7 @@ def plan_automatico(db, empresa: Empresa, config: LiquidacionEmpresa, hoy: date)
         fuentes["sire"] = (periodo, periodo)
     vence = vencimiento(db, empresa, periodo)
     if hoy.weekday() in DIAS_SOL or (vence and dias_habiles_hasta(hoy, vence) <= DIAS_HABILES_ANTES_DEL_VENCIMIENTO):
-        fuentes["retenciones"] = fuentes["percepciones"] = (periodo, periodo)
+        fuentes["retenciones"] = fuentes["percepciones"] = fuentes["liquidaciones_compra"] = (periodo, periodo)
         if not _declarado(db, empresa.id, sumar_meses(hoy.strftime("%Y-%m"), -1)):
             fuentes["declaraciones"] = (sumar_meses(periodo, -2), periodo)
         desde, hasta = rango_fuente("cuenta_control", periodo, hoy)
@@ -425,34 +430,42 @@ def borrar_ticket(empresa_id: str, libro: str, periodo: str) -> None:
         logger.warning("No se pudo borrar el ticket del SIRE", exc_info=True)
 
 
-def leer_propuesta(db, empresa_id: str, token: str, libro: str, periodo: str, al_empezar=None) -> list[dict]:
+def leer_propuesta(
+    db, empresa_id: str, token: str, libro: str, periodo: str, al_empezar=None, fuente: str = "propuesta",
+) -> list[dict] | None:
     """
-    La propuesta de un libro y periodo, reusando el ticket que quedo pendiente
-    en un intento anterior. Si SUNAT dice que no hay comprobantes pero ya habia
-    leidos, no se borran: se avisa con un error. al_empezar: se llama despues
-    de esperar el turno, al empezar la descarga (para la etapa en pantalla).
+    La propuesta (o el preliminar, fuente="preliminar") de un libro y periodo,
+    reusando el ticket que quedo pendiente en un intento anterior. Si SUNAT
+    dice que no hay comprobantes pero ya habia leidos, no se borran: se avisa
+    con un error. al_empezar: se llama despues de esperar el turno, al empezar
+    la descarga (para la etapa en pantalla). Con el preliminar devuelve None
+    si la empresa no lo tiene en ese periodo.
     """
-    previo = ticket_guardado(empresa_id, libro, periodo)
+    clave = libro if fuente == "propuesta" else f"{libro}:{fuente}"
+    previo = ticket_guardado(empresa_id, clave, periodo)
     if previo is None:
-        _esperar_turno_sire()  # el cupo de 1 por minuto es para pedir propuestas nuevas
+        _esperar_turno_sire()  # el cupo de 1 por minuto es para pedir archivos nuevos
     if al_empezar:
         al_empezar()
+    descargar = descargar_propuesta if fuente == "propuesta" else descargar_preliminar
     try:
-        filas = descargar_propuesta(token, libro, periodo, ticket=previo)
+        filas = descargar(token, libro, periodo, ticket=previo)
     except TicketPendiente as e:
-        guardar_ticket(empresa_id, libro, periodo, e.ticket)
+        guardar_ticket(empresa_id, clave, periodo, e.ticket)
         raise
     except ErrorApiSire:
         if previo:
-            borrar_ticket(empresa_id, libro, periodo)
+            borrar_ticket(empresa_id, clave, periodo)
         raise
     if previo:
-        borrar_ticket(empresa_id, libro, periodo)
+        borrar_ticket(empresa_id, clave, periodo)
+    if filas is None:
+        return None
     if not filas:
         guardados = db.query(LiquidacionComprobante.id).filter(
             LiquidacionComprobante.empresa_id == empresa_id,
             LiquidacionComprobante.libro == libro,
-            LiquidacionComprobante.fuente == "propuesta",
+            LiquidacionComprobante.fuente == fuente,
             LiquidacionComprobante.periodo == periodo,
         ).count()
         if guardados:
@@ -462,6 +475,18 @@ def leer_propuesta(db, empresa_id: str, token: str, libro: str, periodo: str, al
                 "se conservan.", reintentable=False,
             )
     return filas
+
+
+def estados_sire(token: str, ruc: str) -> dict[str, dict[str, str]]:
+    """{"RVIE": {"2026-02": "Presentado", ...}, "RCE": {...}}; vacio si el SIRE no responde (se lee la propuesta)."""
+    estados = {}
+    for libro in ("RVIE", "RCE"):
+        try:
+            estados[libro] = estados_periodos(token, libro)
+        except ErrorApiSire as e:
+            logger.warning(f"Estados del SIRE {libro} de {ruc}: {e}")
+            estados[libro] = {}
+    return estados
 
 
 def programar_reintentos(db, fallidas: list[LiquidacionLectura], ahora: datetime | None = None) -> list[LiquidacionLectura]:
@@ -653,6 +678,15 @@ def ejecutar_lecturas_liquidacion(lectura_ids: list[str]) -> None:
                             else:
                                 _guardar(l, estado="error", error=(res["error"] or "")[:1000], etapa=None,
                                          registros_leidos=n, finalizado_en=datetime.now(timezone.utc))
+                        elif l.fuente == "liquidaciones_compra":
+                            if res["ok"]:
+                                filas = [f for f in map(normalizar_liquidacion_compra, res["filas"]) if f]
+                                _terminar(l, aplicar_comprobantes(
+                                    db, empresa.id, "RCE", l.periodo_desde, filas, ahora, fuente=FUENTE_LC,
+                                ))
+                                db.commit()
+                            else:
+                                _fallar(l, res["error"])
                         elif res["ok"]:
                             tipo = "retencion" if l.fuente == "retenciones" else "percepcion"
                             _terminar(l, aplicar_retenciones_percepciones(
@@ -702,16 +736,26 @@ def ejecutar_lecturas_liquidacion(lectura_ids: list[str]) -> None:
                     empresa.ruc, credencial.usuario_sol, clave,
                 )
                 # Varios meses: el historial de compras de la revision de compras (Fase 5), un mes a la vez.
+                # Mes presentado: vale el preliminar (lo que la empresa registro, con sus
+                # liquidaciones de compra); si no hay preliminar, o el mes no se presento, la propuesta.
+                estados = estados_sire(token, empresa.ruc)
                 periodo = lectura.periodo_desde
                 while periodo <= lectura.periodo_hasta:
                     for libro, etapa in (("RVIE", "leyendo_ventas"), ("RCE", "leyendo_compras")):
-                        _reportero(lectura.id)("esperando_turno_sire")
-                        filas = leer_propuesta(
-                            db, empresa.id, token, libro, periodo,
-                            al_empezar=lambda etapa=etapa: _reportero(lectura.id)(etapa),
-                        )
-                        leidos += aplicar_comprobantes(db, empresa.id, libro, periodo, filas, datetime.now(timezone.utc))
-                        db.commit()
+                        fuentes_libro = ["preliminar", "propuesta"] if presentado(estados[libro].get(periodo)) else ["propuesta"]
+                        for fuente in fuentes_libro:
+                            _reportero(lectura.id)("esperando_turno_sire")
+                            filas = leer_propuesta(
+                                db, empresa.id, token, libro, periodo,
+                                al_empezar=lambda etapa=etapa: _reportero(lectura.id)(etapa), fuente=fuente,
+                            )
+                            if filas is None:
+                                continue  # presentado sin preliminar: se lee la propuesta
+                            leidos += aplicar_comprobantes(
+                                db, empresa.id, libro, periodo, filas, datetime.now(timezone.utc), fuente=fuente,
+                            )
+                            db.commit()
+                            break
                     periodo = sumar_meses(periodo, 1)
                 _terminar(lectura, leidos)
             except ErrorApiSire as e:

@@ -77,9 +77,10 @@ export const FUENTES_LECTURA = [
   { id: "declaraciones", texto: "Declaraciones 0621", detalle: "Casillas de cada 0621 presentado (historial)" },
   { id: "retenciones", texto: "Retenciones recibidas", detalle: "Comprobantes de retención del mes" },
   { id: "percepciones", texto: "Percepciones recibidas", detalle: "Comprobantes de percepción del mes" },
+  { id: "liquidaciones_compra", texto: "Liquidaciones de compra", detalle: "Emitidas en el mes (la propuesta del SIRE no las trae)" },
   { id: "cuenta_control", texto: "Cuenta de control", detalle: "Retenciones y percepciones de los periodos declarados" },
   { id: "aduanas", texto: "Percepciones de importación", detalle: "Liquidaciones de cobranza de Aduanas" },
-  { id: "sire", texto: "Ventas y compras (SIRE)", detalle: "Propuesta del SIRE del mes" },
+  { id: "sire", texto: "Ventas y compras (SIRE)", detalle: "Preliminar si el mes ya se presentó; si no, la propuesta" },
 ];
 
 export const ESTADOS_LECTURA = {
@@ -96,6 +97,7 @@ export const ETAPAS_LECTURA = {
   leyendo_declaraciones: "Leyendo los 0621",
   leyendo_retenciones: "Leyendo retenciones",
   leyendo_percepciones: "Leyendo percepciones",
+  leyendo_liquidaciones_compra: "Leyendo liquidaciones de compra",
   leyendo_cuenta_control: "Leyendo la cuenta de control",
   esperando_turno_sire: "Esperando turno del SIRE",
   leyendo_ventas: "Leyendo ventas",

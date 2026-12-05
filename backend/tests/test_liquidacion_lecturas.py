@@ -213,14 +213,14 @@ def test_pedir_y_ver_lecturas(client, db_session, monkeypatch):
     # Sin credenciales de la API se lee todo menos el SIRE.
     r = client.post(url, json={"periodo": "2026-10"}, headers=ctx["headers_miembro"])
     assert r.status_code == 200, r.text
-    assert encoladas == [["declaraciones", "retenciones", "percepciones", "cuenta_control", "aduanas"]]
+    assert encoladas == [["declaraciones", "retenciones", "percepciones", "liquidaciones_compra", "cuenta_control", "aduanas"]]
     assert r.json()["en_curso"] is True and {l["estado"] for l in r.json()["lecturas"]} == {"pendiente"}
     assert client.post(url, json={"periodo": "2026-10"}, headers=ctx["headers_miembro"]).status_code == 409
     assert client.post(url, json={"periodo": "2026-10", "fuentes": ["sire"]}, headers=ctx["headers_admin"]).status_code == 400
 
     vista = client.get(f"{url}?periodo=2026-10", headers=ctx["headers_miembro"]).json()
-    assert vista["puede_leer"] is True and len(vista["lecturas"]) == 5
-    assert vista["resumen"]["ventas"] == {"cantidad": 0, "base": 0, "igv": 0}
+    assert vista["puede_leer"] is True and len(vista["lecturas"]) == 6
+    assert vista["resumen"]["ventas"] == {"cantidad": 0, "base": 0, "igv": 0, "fuente": "propuesta"}
 
     # La otra empresa no es del miembro: no la ve.
     assert client.get(f"/empresas/{ctx['empresa_ajena_id']}/liquidacion/lecturas?periodo=2026-10",
@@ -251,6 +251,7 @@ def test_trabajo_de_lecturas(client, db_session, monkeypatch):
                 {"ruc_agente": "20777777771", "documento": "R001-1", "periodo": "2026-10", "fecha_emision": "2026-10-05", "monto": 30.0, "cuenta": True},
             ]},
             "percepciones": {"ok": False, "error": "SUNAT no devolvio la consulta", "filas": []},
+            "liquidaciones_compra": {"ok": True, "error": None, "filas": []},
             "cuenta_control": {"ok": True, "error": None, "grupos": [("retencion", "")], "filas": [
                 {"periodo": "2026-09", "monto_base": 1000.0, "monto": 30.0, "tipo": "retencion", "ruc_agente": ""},
             ]},
@@ -267,6 +268,7 @@ def test_trabajo_de_lecturas(client, db_session, monkeypatch):
     monkeypatch.setattr(lectores_liquidacion, "leer_menu_sol", _sol)
     monkeypatch.setattr(jobs_liquidacion, "leer_percepciones_importacion", lambda ruc, desde, hasta: [])
     monkeypatch.setattr(jobs_liquidacion, "descargar_propuesta", _propuesta)
+    monkeypatch.setattr(jobs_liquidacion, "estados_periodos", lambda token, libro: {})
     monkeypatch.setattr(jobs_liquidacion, "hoy_peru", lambda: date(2026, 11, 3))
     monkeypatch.setattr(liquidacion, "encolar_lecturas", lambda lecturas: None)
 
@@ -278,6 +280,7 @@ def test_trabajo_de_lecturas(client, db_session, monkeypatch):
     estado = {l.fuente: (l.estado, l.registros_leidos) for l in db_session.query(LiquidacionLectura)}
     assert estado == {
         "declaraciones": ("completado", 1), "retenciones": ("completado", 1), "percepciones": ("error", 0),
+        "liquidaciones_compra": ("completado", 0),
         "cuenta_control": ("completado", 1), "aduanas": ("completado", 0), "sire": ("completado", 4),
     }
     assert {l.etapa for l in db_session.query(LiquidacionLectura)} == {None}  # no queda la ultima etapa
@@ -290,7 +293,7 @@ def test_trabajo_de_lecturas(client, db_session, monkeypatch):
 
     vista = client.get(f"/empresas/{emp}/liquidacion/lecturas?periodo=2026-10", headers=ctx["headers_miembro"]).json()
     assert vista["en_curso"] is False
-    assert vista["resumen"]["ventas"] == {"cantidad": 2, "base": 200.0, "igv": 36.0}
+    assert vista["resumen"]["ventas"] == {"cantidad": 2, "base": 200.0, "igv": 36.0, "fuente": "propuesta"}
     assert vista["resumen"]["retenciones"] == {"cantidad": 1, "monto": 30.0}
     assert vista["resumen"]["declaraciones"] == {"cantidad": 1, "ultimo_periodo": "2026-09"}
 
@@ -365,7 +368,7 @@ def test_lectura_automatica_de_madrugada(client, db_session, monkeypatch):
     # Noviembre sigue sin Menu SOL: no se abre otra sesion con la clave.
     _, plan = correr(date(2026, 11, 5))
     assert plan[(emp, "2026-10")] == {
-        "aduanas": octubre, "sire": octubre, "retenciones": octubre, "percepciones": octubre,
+        "aduanas": octubre, "sire": octubre, "retenciones": octubre, "percepciones": octubre, "liquidaciones_compra": octubre,
         "declaraciones": ("2026-08", "2026-10"), "cuenta_control": ("2025-10", "2026-09"),
     }
     assert plan[(emp, "2026-11")] == {"aduanas": noviembre, "sire": noviembre}
@@ -373,7 +376,7 @@ def test_lectura_automatica_de_madrugada(client, db_session, monkeypatch):
     # Viernes 13/11: faltan 2 dias habiles -> Menu SOL a diario; la cuenta de control ya es de esta semana.
     # La otra empresa no tiene vencimiento cargado y no es lunes ni jueves: solo Aduanas.
     _, plan = correr(date(2026, 11, 13))
-    assert set(plan[(emp, "2026-10")]) == {"aduanas", "sire", "retenciones", "percepciones", "declaraciones"}
+    assert set(plan[(emp, "2026-10")]) == {"aduanas", "sire", "retenciones", "percepciones", "liquidaciones_compra", "declaraciones"}
     assert set(plan[(otra, "2026-10")]) == {"aduanas"}
 
     # Aparece el 0621 de octubre: el lunes 16/11 ya sigue noviembre y no vuelve a leer el 0621.
@@ -387,6 +390,7 @@ def test_lectura_automatica_de_madrugada(client, db_session, monkeypatch):
     assert r["saltadas"] == 1 and set(plan) == {(emp, "2026-11")}
     assert plan[(emp, "2026-11")] == {
         "aduanas": noviembre, "sire": noviembre, "retenciones": noviembre, "percepciones": noviembre,
+        "liquidaciones_compra": noviembre,
         "cuenta_control": ("2025-11", "2026-10"),
     }
 

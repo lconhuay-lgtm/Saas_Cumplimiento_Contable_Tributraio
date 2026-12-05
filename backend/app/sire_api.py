@@ -177,7 +177,7 @@ def cantidad_informada(dato) -> int | None:
     return None
 
 
-def descargar_ticket(token: str, libro: str, periodo: str, ticket: str) -> bytes:
+def descargar_ticket(token: str, libro: str, periodo: str, ticket: str, que: str = "la propuesta") -> bytes:
     """
     Espera a que el ticket termine y baja su archivo. Devuelve b"" si SUNAT
     termino sin comprobantes: pedir el archivo da 422 cod 2244 "El archivo
@@ -198,7 +198,7 @@ def descargar_ticket(token: str, libro: str, periodo: str, ticket: str) -> bytes
         reg = registros[0] if registros else {}
         estado = str(reg.get("desEstadoProceso") or "").lower()
         if "error" in estado:
-            raise ErrorApiSire(f"El SIRE no pudo generar la propuesta {libro} {periodo}: {reg.get('desEstadoProceso')}")
+            raise ErrorApiSire(f"El SIRE no pudo generar {que} {libro} {periodo}: {reg.get('desEstadoProceso')}")
         archivos = reg.get("archivoReporte") or []
         if not archivos:
             if "termin" in estado and cantidad_informada(reg) == 0:
@@ -214,10 +214,10 @@ def descargar_ticket(token: str, libro: str, periodo: str, ticket: str) -> bytes
         )
         if d.status_code == 422 and "2244" in (d.text or ""):
             return b""
-        _exigir_200(d, f"descargar la propuesta {libro} {periodo}")
+        _exigir_200(d, f"descargar {que} {libro} {periodo}")
         return d.content
     raise TicketPendiente(
-        f"El SIRE no terminó de generar la propuesta {libro} {periodo} en 3 minutos. "
+        f"El SIRE no terminó de generar {que} {libro} {periodo} en 3 minutos. "
         "Se bajará en el próximo intento.", ticket,
     )
 
@@ -317,3 +317,71 @@ def descargar_propuesta(token: str, libro: str, periodo: str, ticket: str | None
     ticket = ticket or pedir_propuesta(token, libro, aaaamm)
     filas = leer_archivo_propuesta(descargar_ticket(token, libro, aaaamm, ticket))
     return [normalizar_comprobante(libro, f, periodo) for f in filas]
+
+
+# --- Preliminar del periodo (lo que la empresa registro al reemplazar la propuesta) ---
+# Probado con KHASP 02/2026 el 05/12/2026: la propuesta de compras traia 2
+# facturas y el preliminar 12 (las 10 liquidaciones de compra que la empresa
+# agrego). La propuesta NUNCA trae las liquidaciones de compra. Rutas del
+# manual SIRE Compras v28 (servicio 5.40) y Ventas v30 (servicio 5.22).
+# Sin preliminar el pedido responde 422 cod 1070 "No se ha encontrado
+# informacion de comprobantes de pago en Periodo Seleccionado".
+
+def pedir_preliminar(token: str, libro: str, periodo: str) -> str | None:
+    """Pide el archivo del preliminar (periodo "AAAAMM"). Devuelve el ticket, o None si no hay preliminar."""
+    if libro == "RVIE":
+        r = _get(
+            token, f"{URL_LIBROS}/rvierce/gestionlibro/web/registroslibros/{periodo}/reportepreliminar",
+            codTipoArchivo="0", codOrigenEnvio="2", codLibro=COD_LIBRO["RVIE"],
+        )
+    else:
+        r = _get(
+            token, f"{URL_LIBROS}/rce/preliminar/web/registroslibros/{periodo}/exportareportepreliminar",
+            codTipoArchivo="0", codOrigenEnvio="2",
+        )
+    if r.status_code == 422 and "1070" in (r.text or ""):
+        return None
+    _exigir_200(r, f"pedir el preliminar {libro} {periodo}")
+    ticket = (r.json() or {}).get("numTicket")
+    if not ticket:
+        raise ErrorApiSire(f"El SIRE no devolvió ticket para el preliminar {libro} {periodo}.")
+    return str(ticket)
+
+
+def descargar_preliminar(token: str, libro: str, periodo: str, ticket: str | None = None) -> list[dict] | None:
+    """
+    Comprobantes del preliminar del periodo ("AAAA-MM"), ya normalizados, o
+    None si la empresa no tiene preliminar en ese periodo. ticket: como en
+    descargar_propuesta. El de ventas no trae la columna periodo y sus montos
+    vienen sin decimales cuando son enteros ("228096"): normalizar_comprobante
+    ya cubre las dos cosas.
+    """
+    aaaamm = periodo.replace("-", "")
+    ticket = ticket or pedir_preliminar(token, libro, aaaamm)
+    if ticket is None:
+        return None
+    filas = leer_archivo_propuesta(descargar_ticket(token, libro, aaaamm, ticket, que="el preliminar"))
+    return [normalizar_comprobante(libro, f, periodo) for f in filas]
+
+
+def estados_periodos(token: str, libro: str) -> dict[str, str]:
+    """
+    Estado de cada periodo del libro en el SIRE: {"2026-02": "Presentado",
+    "2026-12": "No Presentado", ...}. Es la misma lista que muestra el SIRE web.
+    """
+    r = _get(token, f"{URL_LIBROS}/rvierce/padron/web/omisos/{COD_LIBRO[libro]}/periodos")
+    _exigir_200(r, f"consultar los periodos {libro}")
+    datos = r.json()
+    estados = {}
+    for ejercicio in datos if isinstance(datos, list) else []:
+        for p in ejercicio.get("lisPeriodos") or []:
+            per = str(p.get("perTributario") or "")
+            if len(per) == 6 and per.isdigit():
+                estados[f"{per[:4]}-{per[4:]}"] = str(p.get("desEstado") or "").strip()
+    return estados
+
+
+def presentado(estado: str | None) -> bool:
+    """'Presentado' cuenta; 'No Presentado' (o sin dato) no."""
+    texto = " ".join((estado or "").lower().split())
+    return texto.startswith("presentado")

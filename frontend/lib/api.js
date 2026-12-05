@@ -413,6 +413,11 @@ export const api = {
     apiFetch(`/empresas/${empresaId}/liquidacion/compras/${encodeURIComponent(car)}`, { method: "PUT", body: JSON.stringify(decision) }),
   quitarReglaProveedor: (empresaId, reglaId, periodo) =>
     apiFetch(`/empresas/${empresaId}/liquidacion/reglas-proveedor/${reglaId}?periodo=${periodo}`, { method: "DELETE" }),
+  // Compras de todo el ano (vista preliminar del modulo Comprobantes de pago).
+  verComprasDelAnio: (empresaId, anio) =>
+    apiFetch(`/empresas/${empresaId}/liquidacion/compras/anual?anio=${anio}`),
+  leerComprasDelAnio: (empresaId, anio) =>
+    apiFetch(`/empresas/${empresaId}/liquidacion/compras/anual/leer`, { method: "POST", body: JSON.stringify({ anio }) }),
   leerHistorialCompras: (empresaId) =>
     apiFetch(`/empresas/${empresaId}/liquidacion/compras/historial`, { method: "POST" }),
 

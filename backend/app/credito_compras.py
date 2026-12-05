@@ -1,7 +1,8 @@
 """
 Revision de compras y credito fiscal (Fase 5 de la Liquidacion en vivo).
 
-Cada compra del Registro de Compras del SIRE (la propuesta) se cruza con los
+Cada compra del Registro de Compras del SIRE (el preliminar si el mes ya se
+presento; si no, la propuesta con las liquidaciones de compra) se cruza con los
 depositos de detraccion que la empresa hizo como adquiriente (DetraccionPago)
 por RUC del proveedor, serie y numero (5.6). Reglas confirmadas por el
 contador el 05/11/2026:
@@ -29,6 +30,7 @@ from datetime import date
 from sqlalchemy import or_
 from sqlalchemy.orm import Session
 
+from app.comprobantes_vigentes import filtro_vigentes
 from app.detracciones_spot import (
     TOLERANCIA_SOLES, descripcion, habiles_hasta, monto_minimo, plazo_deposito, tasa,
 )
@@ -144,7 +146,7 @@ class RevisionCompras:
         depositos, dudosa = self._depositos_de(compra)
         plazo = plazo_deposito(periodo)
         fila = {
-            "car": compra.car_sunat, "periodo": periodo, "fecha_emision": compra.fecha_emision,
+            "car": compra.car_sunat, "periodo": periodo, "fecha_emision": compra.fecha_emision, "fuente": compra.fuente,
             "tipo_comprobante": compra.tipo_comprobante, "serie": compra.serie, "numero": compra.numero,
             "ruc": ruc, "proveedor": html.unescape(compra.nombre_contraparte or ""), "total": round(compra.total or 0, 2), "igv": round(igv, 2),
             "marca_sire": bool((compra.detraccion or "").strip()), "plazo": plazo, "codigo": None, "descripcion_codigo": "",
@@ -269,11 +271,7 @@ class RevisionCompras:
         if cars:
             senales.append(LiquidacionComprobante.car_sunat.in_(cars))
         return self.db.query(LiquidacionComprobante).filter(
-            LiquidacionComprobante.empresa_id == self.empresa_id,
-            LiquidacionComprobante.libro == "RCE",
-            LiquidacionComprobante.fuente == "propuesta",
-            LiquidacionComprobante.periodo >= sumar_meses(periodo, -MESES_ATRAS),
-            LiquidacionComprobante.periodo < periodo,
+            filtro_vigentes(self.db, self.empresa_id, "RCE", sumar_meses(periodo, -MESES_ATRAS), sumar_meses(periodo, -1)),
             or_(*senales),
         ).all()
 

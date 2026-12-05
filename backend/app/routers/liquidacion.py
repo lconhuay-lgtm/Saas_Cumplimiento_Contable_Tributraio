@@ -19,6 +19,7 @@ Liquidacion en vivo -- Etapa 1 (configuracion y acceso).
   LiquidacionEvento "revisado" con el periodo) y "Actualizar todas" del panel.
 Cada cambio queda en LiquidacionEvento.
 """
+import html
 import math
 from datetime import date, datetime, timedelta, timezone
 
@@ -29,6 +30,7 @@ from sqlalchemy.orm import Session
 from app.acceso import es_admin, filtrar_empresas_visibles, obtener_empresa_visible
 from app.cartera import puede_trabajar
 from app.calculo_liquidacion import ACCION_VENTAS_ESCRITAS, calcular_periodo, serie_diaria
+from app.comprobantes_vigentes import FUENTE_LC, filtro_vigentes, fuente_del_periodo, periodos_con_preliminar
 from app.credito_compras import MESES_ATRAS, MOTIVOS as MOTIVOS_COMPRA, RevisionCompras
 from app.cumplimiento import filtrar_activas_en_sunat
 from app.database import get_db
@@ -48,6 +50,7 @@ from app.schemas import (
     LiquidacionLecturasResponse, LiquidacionListaResponse, LiquidacionPanelResponse, LiquidacionRegimenRequest,
     LiquidacionSerieResponse, LiquidacionActualizarResponse, LiquidacionPeriodoRequest, LiquidacionRevisadoItem,
     LiquidacionVentasRequest, LiquidacionComprasResponse, LiquidacionCompraDecisionRequest,
+    LiquidacionComprasAnualLeerRequest, LiquidacionComprasAnualResponse,
 )
 from app.security import cifrar_clave_sol, descifrar_clave_sol
 from app.sire_api import ErrorApiSire, probar_conexion
@@ -363,8 +366,15 @@ def _resumen_periodo(db: Session, empresa_id: str, periodo: str, hasta_cuenta: s
         n, base, igv = db.query(
             func.count(C.id), func.coalesce(func.sum(C.base_gravada + C.descuento_base), 0),
             func.coalesce(func.sum(C.igv + C.descuento_igv), 0),
-        ).filter(C.empresa_id == empresa_id, C.libro == libro, C.fuente == "propuesta", C.periodo == periodo).one()
-        resumen[nombre] = {"cantidad": n, "base": round(base, 2), "igv": round(igv, 2)}
+        ).filter(filtro_vigentes(db, empresa_id, libro, periodo)).one()
+        resumen[nombre] = {
+            "cantidad": n, "base": round(base, 2), "igv": round(igv, 2),
+            "fuente": fuente_del_periodo(db, empresa_id, libro, periodo),
+        }
+    n, total = db.query(func.count(C.id), func.coalesce(func.sum(C.total), 0)).filter(
+        C.empresa_id == empresa_id, C.libro == "RCE", C.fuente == FUENTE_LC, C.periodo == periodo,
+    ).one()
+    resumen["liquidaciones_compra"] = {"cantidad": n, "monto": round(total, 2)}
 
     R = LiquidacionRetencionPercepcion
     for tipo, origen, nombre in (("retencion", "comprobante", "retenciones"), ("percepcion", "comprobante", "percepciones"),
@@ -650,11 +660,8 @@ def actualizar_panel(
 
 
 def _compras(db: Session, empresa: Empresa, usuario: Usuario, periodo: str) -> dict:
-    C = LiquidacionComprobante
-    compras = db.query(C).filter(
-        C.empresa_id == empresa.id, C.libro == "RCE", C.fuente == "propuesta", C.periodo == periodo,
-    ).all()
-    revision = RevisionCompras(db, empresa.id, empresa.ruc, hoy_peru()).del_periodo(periodo, compras)
+    compras = db.query(LiquidacionComprobante).filter(filtro_vigentes(db, empresa.id, "RCE", periodo)).all()
+    revision =RevisionCompras(db, empresa.id, empresa.ruc, hoy_peru()).del_periodo(periodo, compras)
     reglas = (
         db.query(LiquidacionReglaProveedor, Usuario)
         .outerjoin(Usuario, Usuario.id == LiquidacionReglaProveedor.usuario_id)
@@ -670,6 +677,8 @@ def _compras(db: Session, empresa: Empresa, usuario: Usuario, periodo: str) -> d
         "periodo": periodo,
         "razon_social": empresa.razon_social,
         "hay_compras": leida is not None,
+        "fuente": fuente_del_periodo(db, empresa.id, "RCE", periodo),
+        "liquidaciones_compra": sum(1 for c in compras if c.fuente == FUENTE_LC),
         "resumen": {**revision["resumen"], "detracciones_al": revision["detracciones_al"]},
         "grupos": revision["grupos"],
         "filas": revision["filas"],
@@ -797,3 +806,119 @@ def leer_historial_compras(
     db.commit()
     encolar_lecturas(lecturas)
     return {"desde": rango[0], "hasta": rango[1]}
+
+
+# --- Compras del ano (vista preliminar del modulo Comprobantes de pago) ---
+
+
+def _meses_del_anio(anio: int, hoy: date) -> list[str]:
+    """Los meses del ano que ya empezaron."""
+    if anio > hoy.year:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Ese año todavía no empieza.")
+    return [f"{anio}-{m:02d}" for m in range(1, (12 if anio < hoy.year else hoy.month) + 1)]
+
+
+def _sumar_compras(periodo: str, compras: list, leido: bool, fuente: str | None) -> dict:
+    return {
+        "periodo": periodo, "leido": leido, "fuente": fuente, "cantidad": len(compras),
+        "liquidaciones_compra": sum(1 for c in compras if c.tipo_comprobante == "04"),
+        "base_gravada": round(sum((c.base_gravada or 0) + (c.base_dgng or 0) for c in compras), 2),
+        "igv": round(sum((c.igv or 0) + (c.igv_dgng or 0) for c in compras), 2),
+        "no_gravado": round(sum(c.no_gravado or 0 for c in compras), 2),
+        "total": round(sum(c.total or 0 for c in compras), 2),
+    }
+
+
+@router.get("/empresas/{empresa_id}/liquidacion/compras/anual", response_model=LiquidacionComprasAnualResponse)
+def ver_compras_del_anio(
+    empresa_id: str,
+    anio: int = Query(ge=2023, le=2100),
+    db: Session = Depends(get_db),
+    usuario: Usuario = Depends(get_usuario_actual),
+):
+    """
+    Las compras del registro de cada mes del ano, con la misma regla del
+    calculo: el preliminar en los meses presentados (trae las liquidaciones de
+    compra) y la propuesta con las LC del Menu SOL en los demas.
+    """
+    empresa = obtener_empresa_visible(empresa_id, usuario, db)
+    meses = _meses_del_anio(anio, hoy_peru())
+    C = LiquidacionComprobante
+    compras = (
+        db.query(C).filter(filtro_vigentes(db, empresa.id, "RCE", meses[0], meses[-1]))
+        .order_by(C.periodo, C.fecha_emision, C.serie, C.numero).all()
+    )
+    L = LiquidacionLectura
+    leidos = set()
+    for desde, hasta in db.query(L.periodo_desde, L.periodo_hasta).filter(
+        L.empresa_id == empresa.id, L.fuente == "sire", L.estado == "completado",
+        L.periodo_desde <= meses[-1], L.periodo_hasta >= meses[0],
+    ):
+        leidos |= {m for m in meses if desde <= m <= hasta}
+    con_preliminar = periodos_con_preliminar(db, empresa.id, "RCE", meses[0], meses[-1])
+    por_mes = {m: [] for m in meses}
+    for c in compras:
+        por_mes.setdefault(c.periodo, []).append(c)
+
+    def _fuente(m: str) -> str | None:
+        if m in con_preliminar:
+            return "preliminar"
+        return "propuesta" if m in leidos or por_mes[m] else None
+
+    config = db.get(LiquidacionEmpresa, empresa.id)
+    return {
+        "anio": anio,
+        "razon_social": empresa.razon_social,
+        "puede_leer": _puede_leer(db, empresa, usuario),
+        "tiene_api": bool(config and config.api_client_id and config.api_secret_cifrado),
+        "en_curso": bool(lecturas_en_curso(db, empresa.id, datetime.now(timezone.utc))),
+        "meses": [_sumar_compras(m, por_mes[m], m in leidos or bool(por_mes[m]), _fuente(m)) for m in meses],
+        "totales": _sumar_compras(str(anio), compras, True, None),
+        "filas": [
+            {
+                "car": c.car_sunat, "periodo": c.periodo, "fuente": c.fuente, "fecha_emision": c.fecha_emision,
+                "tipo_comprobante": c.tipo_comprobante, "serie": c.serie, "numero": c.numero,
+                "ruc": (c.doc_contraparte or "").strip(), "proveedor": html.unescape(c.nombre_contraparte or ""),
+                "base_gravada": round((c.base_gravada or 0) + (c.base_dgng or 0), 2),
+                "igv": round((c.igv or 0) + (c.igv_dgng or 0), 2), "no_gravado": round(c.no_gravado or 0, 2),
+                "total": round(c.total or 0, 2), "moneda": c.moneda or "PEN",
+            }
+            for c in compras
+        ],
+    }
+
+
+@router.post("/empresas/{empresa_id}/liquidacion/compras/anual/leer", status_code=status.HTTP_202_ACCEPTED)
+def leer_compras_del_anio(
+    empresa_id: str,
+    datos: LiquidacionComprasAnualLeerRequest,
+    db: Session = Depends(get_db),
+    usuario: Usuario = Depends(get_usuario_actual),
+):
+    """
+    Lee del SIRE los meses del ano que aun no tienen preliminar (ventas y
+    compras, un pedido por minuto): los presentados traen ahora su preliminar
+    (con las liquidaciones de compra) y los demas, la propuesta del dia. Los
+    que ya tienen preliminar no se repiten.
+    """
+    empresa = obtener_empresa_visible(empresa_id, usuario, db)
+    if not _puede_leer(db, empresa, usuario):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Solo quien lleva esta empresa o un administrador puede pedir lecturas.")
+    config = db.get(LiquidacionEmpresa, empresa.id)
+    if config is None or not config.api_client_id or not config.api_secret_cifrado:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Falta configurar la API del SIRE de esta empresa.")
+    if db.query(CredencialSol).filter(CredencialSol.empresa_id == empresa.id).first() is None:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="La empresa no tiene clave SOL guardada.")
+    if lecturas_en_curso(db, empresa.id, datetime.now(timezone.utc)):
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Ya hay una lectura en curso para esta empresa.")
+    meses = _meses_del_anio(datos.anio, hoy_peru())
+    con_preliminar = periodos_con_preliminar(db, empresa.id, "RCE", meses[0], meses[-1])
+    faltan = [m for m in meses if m not in con_preliminar]
+    if not faltan:
+        return {"desde": None, "hasta": None, "meses": 0}
+    rango = (faltan[0], faltan[-1])
+    lecturas = crear_lecturas(db, empresa.id, usuario.id, rango[1], ["sire"], rangos={"sire": rango})
+    _evento(db, empresa.id, usuario, "historial_compras", f"{rango[0]}:{rango[1]}")
+    db.commit()
+    encolar_lecturas(lecturas)
+    return {"desde": rango[0], "hasta": rango[1], "meses": meses.index(rango[1]) - meses.index(rango[0]) + 1}

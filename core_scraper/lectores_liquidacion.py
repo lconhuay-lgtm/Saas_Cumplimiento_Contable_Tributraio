@@ -8,7 +8,8 @@ empresas piloto el 27-28/10/2026.
   Declaraciones y Pagos > Consulta de Declaraciones y Pagos, exe=55.2.1.1.1).
 - leer_menu_sol: en una sola sesion del Menu SOL, los comprobantes de
   retencion y de percepcion recibidos (11.5.8.1.2 y 11.5.7.1.2) y la cuenta
-  de control de retenciones y percepciones del sujeto (12.8.2.1.2).
+  de control de retenciones y percepciones del sujeto (12.8.2.1.2), y las
+  liquidaciones de compra emitidas con su XML (11.5.9.1.3).
 """
 import json
 import logging
@@ -448,6 +449,143 @@ def _leer_cuenta_control(navegador, desde: str, hasta: str) -> dict:
     return {"ok": not errores, "error": "; ".join(errores) or None, "filas": filas, "grupos": grupos}
 
 
+# --- Menu SOL: liquidaciones de compra emitidas (Consulta de Liquidacion de Compra) ---
+# Probado con KHASP 02/2026 el 05/12/2026: serie y numero vacios + rango de
+# fechas lista todas las LC del rango (11 en 2 paginas de una DataTable). La
+# lista no trae montos: salen del XML de cada una (~0,3 s cada una). La
+# propuesta del SIRE nunca trae las LC; el preliminar si.
+
+_CODIGO_LC = "11.5.9.1.3"
+
+_JS_BUSCAR_LC = """
+var ini = arguments[0], fin = arguments[1];
+var ids = ['txtSerie', 'txtNumero', 'txtFechaInicio', 'txtFechaFin'];
+for (var i = 0; i < ids.length; i++) { if (!document.getElementById(ids[i])) return 'falta ' + ids[i]; }
+document.getElementById('txtSerie').value = '';
+document.getElementById('txtNumero').value = '';
+document.getElementById('txtFechaInicio').value = ini;
+document.getElementById('txtFechaFin').value = fin;
+var b = document.getElementById('btnValidar');
+if (!b) return 'sin boton Buscar';
+b.click();
+return 'ok';
+"""
+
+# Todas las filas de la tabla (la DataTable muestra 10 por pagina).
+_JS_FILAS_LC = """
+if (!document.getElementById('tblLista')) return null;
+try {
+  if (window.jQuery && jQuery.fn.dataTable && jQuery.fn.dataTable.isDataTable('#tblLista')) {
+    jQuery('#tblLista').DataTable().page.len(-1).draw(false);
+  }
+} catch (e) {}
+var info = document.getElementById('tblLista_info');
+return {
+  total: info ? info.textContent : '',
+  filas: Array.from(document.querySelectorAll('#tblLista tbody tr')).map(function (tr) {
+    var xml = tr.querySelector('button[onclick*="descargarXml"]');
+    return {celdas: Array.from(tr.querySelectorAll('td')).map(function (td) { return td.textContent.trim(); }),
+            xml: xml ? xml.getAttribute('onclick') : ''};
+  })
+};
+"""
+
+_JS_BAJAR_TEXTO = """
+var done = arguments[arguments.length - 1];
+fetch(arguments[0], {credentials: 'include'})
+  .then(function (r) { return r.text().then(function (t) { done([r.status, t]); }); })
+  .catch(function (e) { done([0, String(e)]); });
+"""
+
+
+def _texto_alerta(driver) -> str | None:
+    try:
+        alerta = driver.switch_to.alert
+        texto = alerta.text
+        alerta.accept()
+        return texto or ""
+    except Exception:
+        return None
+
+
+def _leer_liquidaciones_compra(navegador, desde: date, hasta: date) -> dict:
+    """
+    Las liquidaciones de compra emitidas entre desde y hasta, con el XML de
+    cada una (de ahi salen los montos: app/liquidaciones_compra.py).
+    filas: [{"serie", "numero", "fecha_emision" (dd/mm/aaaa), "tipo_documento",
+    "documento", "nombre", "estado", "xml"}].
+    """
+    nombre = "la consulta de liquidaciones de compra"
+    error_menu = _abrir_opcion_menu_sol(navegador, _ids_menu(_CODIGO_LC), _CODIGO_LC, nombre)
+    if error_menu:
+        return {"ok": False, "error": error_menu, "filas": []}
+    driver = navegador.driver
+    for _ in range(30):
+        if driver.execute_script("return !!document.getElementById('btnValidar') && !!document.getElementById('txtFechaInicio')"):
+            break
+        time.sleep(1)
+    else:
+        navegador._guardar_captura_error("liquidacion_lc_sin_formulario")
+        return {"ok": False, "error": f"No terminó de cargar {nombre}", "filas": []}
+
+    r = driver.execute_script(_JS_BUSCAR_LC, desde.strftime("%d/%m/%Y"), hasta.strftime("%d/%m/%Y"))
+    if r != "ok":
+        return {"ok": False, "error": f"No se pudo buscar en {nombre} ({r})", "filas": []}
+
+    datos = None
+    for _ in range(40):
+        time.sleep(1)
+        alerta = _texto_alerta(driver)
+        if alerta is not None:
+            # Sin resultados SUNAT avisa con un alert; cualquier otro aviso es un error.
+            if re.search(r"no\s+(se\s+)?(encontr|exist|hay|registr)", alerta, re.I):
+                return {"ok": True, "error": None, "filas": []}
+            return {"ok": False, "error": f"SUNAT respondió: {alerta[:200]}", "filas": []}
+        try:
+            datos = driver.execute_script(_JS_FILAS_LC)
+        except Exception:
+            datos = None
+        if datos is not None:
+            break
+        cuerpo = driver.execute_script("return document.body ? document.body.innerText : ''") or ""
+        if re.search(r"no\s+(se\s+)?(encontr|exist|hay)\w*\s+(resultado|registro|liquidaci|informaci)", cuerpo, re.I):
+            return {"ok": True, "error": None, "filas": []}
+    if datos is None:
+        navegador._guardar_captura_error("liquidacion_lc_sin_resultado")
+        return {"ok": False, "error": f"SUNAT no mostró el resultado de {nombre}", "filas": []}
+    time.sleep(1)
+    datos = driver.execute_script(_JS_FILAS_LC) or datos  # despues de mostrar todas las paginas
+
+    filas = []
+    for f in datos.get("filas") or []:
+        c = f.get("celdas") or []
+        if len(c) < 8 or not c[1]:
+            continue  # fila "Ningun dato disponible" de la DataTable
+        filas.append({
+            "serie": c[1], "numero": c[2], "fecha_emision": c[3], "tipo_documento": c[4],
+            "documento": c[5].strip(), "nombre": c[6], "estado": c[7], "xml": "",
+        })
+    m = re.search(r"total de\s+(\d+)", datos.get("total") or "")
+    if m and int(m.group(1)) != len(filas):
+        logger.warning(f"LC {navegador.empresa.get('ruc')}: SUNAT dice {m.group(1)} y se leyeron {len(filas)}")
+        return {"ok": False, "error": f"SUNAT informó {m.group(1)} liquidaciones y solo se pudieron leer {len(filas)}", "filas": []}
+
+    driver.set_script_timeout(60)
+    ruc = navegador.empresa.get("ruc") or ""
+    for fila in filas:
+        url = (f"consultaliquidacion.do?action=descargaComprobante&numSerie={fila['serie']}&numComp={fila['numero']}"
+               f"&numRuc=&nombrePdf=LC{ruc}-04-{fila['serie']}-{fila['numero']}.xml")
+        for intento in range(3):
+            status, texto = driver.execute_async_script(_JS_BAJAR_TEXTO, url)
+            if status == 200 and "<" in (texto or "")[:200]:
+                fila["xml"] = texto
+                break
+            time.sleep(1 + intento)
+        else:
+            return {"ok": False, "error": f"SUNAT no entregó el XML de la liquidación {fila['serie']}-{fila['numero']}", "filas": []}
+    return {"ok": True, "error": None, "filas": filas}
+
+
 def leer_menu_sol(
     ruc: str,
     usuario_sol: str,
@@ -456,6 +594,7 @@ def leer_menu_sol(
     retenciones: tuple[date, date] | None = None,
     percepciones: tuple[date, date] | None = None,
     cuenta_control: tuple[str, str] | None = None,
+    liquidaciones_compra: tuple[date, date] | None = None,
     headless: bool = True,
     on_progreso=None,
 ) -> dict:
@@ -463,11 +602,13 @@ def leer_menu_sol(
     Una sola sesion del Menu SOL para las lecturas pedidas:
     - retenciones / percepciones: (desde, hasta) por fecha de emision, maximo un mes.
     - cuenta_control: ("AAAA-MM", "AAAA-MM"), maximo 12 periodos y antes del mes actual.
+    - liquidaciones_compra: (desde, hasta) por fecha de emision, las LC que emitio la empresa.
 
     Returns:
         {"ok": bool (entro al Menu SOL), "error": str | None, "credenciales_rechazadas": bool,
          "resultados": {"retenciones": {"ok", "error", "filas"}, "percepciones": {...},
-                        "cuenta_control": {"ok", "error", "filas", "grupos"}}}
+                        "cuenta_control": {"ok", "error", "filas", "grupos"},
+                        "liquidaciones_compra": {"ok", "error", "filas"}}}
     """
     _reportar = _reportero(on_progreso)
     resultado_vacio = {"ok": False, "error": None, "resultados": {}}
@@ -485,12 +626,15 @@ def leer_menu_sol(
         if not navegador._hacer_clicks_sunat(empresa):
             return {**resultado_vacio, "error": error_inicio_sesion(navegador), "credenciales_rechazadas": navegador.credenciales_rechazadas}
 
-        for fuente, rango in (("retenciones", retenciones), ("percepciones", percepciones)):
+        for fuente, rango in (("retenciones", retenciones), ("percepciones", percepciones),
+                              ("liquidaciones_compra", liquidaciones_compra)):
             if rango is None:
                 continue
             _reportar(f"leyendo_{fuente}")
             try:
-                resultados[fuente] = _leer_comprobantes_recibidos(navegador, fuente, *rango)
+                leer = _leer_liquidaciones_compra if fuente == "liquidaciones_compra" else (
+                    lambda n, d, h, fuente=fuente: _leer_comprobantes_recibidos(n, fuente, d, h))
+                resultados[fuente] = leer(navegador, *rango)
             except Exception as e:
                 logger.error(f"Error leyendo {fuente} de {ruc}: {e}")
                 resultados[fuente] = {"ok": False, "error": str(e)[:300], "filas": []}

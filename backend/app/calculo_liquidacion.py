@@ -2,7 +2,9 @@
 Calculo del IGV y la Renta de un periodo para la Liquidacion en vivo (Bloque 2
 del piloto, PLAN_LIQUIDACION_EN_VIVO.md). Estima las casillas del 0621, con su
 mismo numero, a partir de lo que leyeron los lectores del Bloque 1:
-  - ventas y compras: propuesta del SIRE del periodo
+  - ventas y compras: del SIRE, el preliminar del periodo si ya se presento
+    y si no la propuesta mas las liquidaciones de compra del Menu SOL
+    (app/comprobantes_vigentes.py)
   - percepciones (171): comprobantes recibidos del mes y liquidaciones de
     Aduanas ya pagadas (parametros 3.6 y 3.7); retenciones (179):
     comprobantes recibidos del mes, sin los revertidos (3.5)
@@ -21,6 +23,7 @@ from decimal import ROUND_HALF_UP, Decimal
 
 from sqlalchemy.orm import Session
 
+from app.comprobantes_vigentes import filtro_vigentes
 from app.credito_compras import RevisionCompras
 from app.cronograma_sunat import grupo_para_empresa
 from app.hora_peru import ZONA_PERU, hoy_peru
@@ -280,11 +283,10 @@ class _Datos:
         ))
 
     def comprobantes(self, libro: str, periodo: str) -> list[LiquidacionComprobante]:
+        # Preliminar si la empresa ya lo presento; si no, la propuesta con las
+        # liquidaciones de compra del Menu SOL (app/comprobantes_vigentes.py).
         return self._una_vez(("comprobantes", libro, periodo), lambda: self.db.query(LiquidacionComprobante).filter(
-            LiquidacionComprobante.empresa_id == self.empresa_id,
-            LiquidacionComprobante.libro == libro,
-            LiquidacionComprobante.fuente == "propuesta",
-            LiquidacionComprobante.periodo == periodo,
+            filtro_vigentes(self.db, self.empresa_id, libro, periodo),
         ).all())
 
     def retenciones_percepciones(self, periodo: str) -> list[LiquidacionRetencionPercepcion]:

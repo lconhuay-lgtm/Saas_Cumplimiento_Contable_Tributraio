@@ -17,7 +17,7 @@ const PANEL = "/cumplimiento?tab=liquidacion";
 const BOTON =
   "inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-sm font-semibold text-slate-600 shadow-sm transition-colors hover:border-accent hover:text-accent";
 
-const TIPOS = { "01": "Factura", "02": "Recibo por honorarios", "03": "Boleta", "07": "Nota de crédito", "08": "Nota de débito",
+const TIPOS = { "01": "Factura", "02": "Recibo por honorarios", "03": "Boleta", "04": "Liquidación de compra", "07": "Nota de crédito", "08": "Nota de débito",
   "12": "Ticket", "14": "Recibo de servicios públicos", "50": "DAM" };
 
 const TONO_DETRACCION = {
@@ -47,6 +47,13 @@ function dia(iso, conAnio = true) {
   if (!iso) return "";
   const [a, m, d] = iso.slice(0, 10).split("-");
   return conAnio ? `${d}/${m}/${a}` : `${d}/${m}`;
+}
+
+/** De donde salen las compras del mes (backend: app/comprobantes_vigentes.py). */
+function textoOrigen(datos) {
+  if (datos.fuente === "preliminar") return "Fuente: preliminar del SIRE (lo que la empresa registró al presentar).";
+  const lc = datos.liquidaciones_compra;
+  return `Fuente: propuesta del SIRE${lc ? ` más ${lc} liquidación(es) de compra del Menú SOL` : ""}.`;
 }
 
 function comprobante(f) {
@@ -123,7 +130,8 @@ function Compras() {
           <div className="max-w-3xl">
             <h1 className="font-heading text-3xl font-bold tracking-tight text-ink">Revisión de compras y crédito fiscal</h1>
             <p className="mt-1 text-sm text-slate-600">
-              Cada compra del registro (propuesta del SIRE) cruzada con los depósitos de detracción. Lo que incluyas o excluyas
+              Cada compra del registro del SIRE (el preliminar si el mes ya se presentó; si no, la propuesta más las liquidaciones
+              de compra) cruzada con los depósitos de detracción. Lo que incluyas o excluyas
               aquí cambia solo el cálculo de la liquidación: el registro en SUNAT no se modifica.
             </p>
           </div>
@@ -142,6 +150,9 @@ function Compras() {
                 ))}
               </select>
             </label>
+            <Link href={`/cumplimiento/liquidacion/${id}/compras/anual?anio=${periodo.slice(0, 4)}`} className={BOTON}>
+              Compras del año
+            </Link>
             <Link href={`/cumplimiento/liquidacion/${id}`} className={BOTON}>
               <ArrowLeft size={15} strokeWidth={1.5} />
               Volver al tablero
@@ -163,6 +174,7 @@ function Compras() {
                   : "Aún no se leen los depósitos de detracción de esta empresa."}
               </span>
               <span>IGV de compras del registro: {textoSoles(datos.resumen.registro)}.</span>
+              <span>{textoOrigen(datos)}</span>
               {datos.puede_decidir && (
                 <button onClick={leerHistorial} className="font-semibold text-accent hover:underline">
                   Leer los 12 meses anteriores de compras
@@ -204,6 +216,7 @@ function Compras() {
                         <div className="text-xs text-slate-500">
                           {comprobante(f)} · {dia(f.fecha_emision)}
                           {f.periodo !== periodo && ` · registro de ${mesDe(f.periodo)}`}
+                          {f.fuente === "lc" && " · leída del Menú SOL (aún no está en el registro)"}
                         </div>
                       </td>
                       <td className="whitespace-nowrap px-4 py-3 text-right font-semibold tabular-nums text-ink">{textoSoles(f.igv)}</td>

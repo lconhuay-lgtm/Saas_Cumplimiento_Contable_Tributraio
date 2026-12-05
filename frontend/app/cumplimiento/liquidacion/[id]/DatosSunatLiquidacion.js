@@ -25,8 +25,14 @@ function textoResumen(fuente, r) {
       return r.cuenta_control.periodos
         ? `${r.cuenta_control.periodos} periodos · hasta ${textoPeriodo(r.cuenta_control.ultimo_periodo)}`
         : "Sin periodos guardados";
-    case "sire":
-      return `Ventas: ${r.ventas.cantidad} · IGV ${textoSoles(r.ventas.igv)} — Compras: ${r.compras.cantidad} · IGV ${textoSoles(r.compras.igv)}`;
+    case "liquidaciones_compra":
+      return r.liquidaciones_compra?.cantidad
+        ? `${r.liquidaciones_compra.cantidad} del mes · ${textoSoles(r.liquidaciones_compra.monto)}`
+        : "Ninguna en el mes";
+    case "sire": {
+      const origen = (libro) => (r[libro].fuente === "preliminar" ? " (preliminar)" : "");
+      return `Ventas${origen("ventas")}: ${r.ventas.cantidad} · IGV ${textoSoles(r.ventas.igv)} — Compras${origen("compras")}: ${r.compras.cantidad} · IGV ${textoSoles(r.compras.igv)}`;
+    }
     default:
       return "";
   }

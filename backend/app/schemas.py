@@ -1317,6 +1317,7 @@ class LiquidacionCompraItem(BaseModel):
     """Una compra del registro cruzada con sus depositos de detraccion (pantalla 3 del boceto)."""
     car: str
     periodo: str
+    fuente: str = "propuesta"  # preliminar | propuesta | lc (liquidacion de compra leida del Menu SOL)
     fecha_emision: date | None
     tipo_comprobante: str
     serie: str
@@ -1364,10 +1365,57 @@ class LiquidacionReglaProveedorItem(BaseModel):
     creado_en: datetime
 
 
+class LiquidacionCompraAnualItem(BaseModel):
+    """Una compra del registro en la vista del ano (montos en soles, con centimos)."""
+    car: str
+    periodo: str
+    fuente: str  # preliminar | propuesta | lc
+    fecha_emision: date | None
+    tipo_comprobante: str
+    serie: str
+    numero: str
+    ruc: str
+    proveedor: str
+    base_gravada: float
+    igv: float
+    no_gravado: float
+    total: float
+    moneda: str
+
+
+class LiquidacionCompraMesItem(BaseModel):
+    periodo: str
+    leido: bool  # False: el SIRE de ese mes aun no se leyo
+    fuente: str | None  # preliminar | propuesta | None (sin leer)
+    cantidad: int
+    liquidaciones_compra: int  # tipo 04 del mes (del preliminar o del Menu SOL)
+    base_gravada: float
+    igv: float
+    no_gravado: float
+    total: float
+
+
+class LiquidacionComprasAnualResponse(BaseModel):
+    anio: int
+    razon_social: str
+    puede_leer: bool
+    tiene_api: bool
+    en_curso: bool  # hay una lectura de SUNAT en curso para la empresa
+    meses: list[LiquidacionCompraMesItem]
+    totales: LiquidacionCompraMesItem  # periodo = "AAAA"
+    filas: list[LiquidacionCompraAnualItem]
+
+
+class LiquidacionComprasAnualLeerRequest(BaseModel):
+    anio: int = Field(ge=2023, le=2100)
+
+
 class LiquidacionComprasResponse(BaseModel):
     periodo: str
     razon_social: str
     hay_compras: bool  # False: falta leer el SIRE del periodo
+    fuente: str = "propuesta"  # preliminar (mes presentado) | propuesta (mas las LC del Menu SOL)
+    liquidaciones_compra: int = 0  # LC del Menu SOL sumadas a la propuesta
     resumen: LiquidacionComprasResumenItem
     grupos: list[LiquidacionGrupoItem]
     filas: list[LiquidacionCompraItem]
