@@ -5,7 +5,7 @@ import os
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-from app.routers import auth, empresas, consultas, admin, dashboard, ficha_ruc, reporte_tributario, cronograma, tareas, usuarios, invitaciones, notificaciones, sire, deudas, declaraciones, detracciones, liquidacion, clave_sol, cci, bono_mype, equipo
+from app.routers import auth, empresas, consultas, admin, dashboard, ficha_ruc, reporte_tributario, cronograma, tareas, usuarios, invitaciones, notificaciones, sire, deudas, declaraciones, detracciones, liquidacion, clave_sol, cci, bono_mype, equipo, comprobantes
 
 app = FastAPI(
     title="Anzen Sol multi-RUC -- API",
@@ -51,6 +51,7 @@ app.include_router(liquidacion.router)
 app.include_router(clave_sol.router)
 app.include_router(cci.router)
 app.include_router(equipo.router)
+app.include_router(comprobantes.router)
 app.include_router(bono_mype.router)  # TEMPORAL: BonoMYPE 2026, borrar despues del 23/12/2026
 
 

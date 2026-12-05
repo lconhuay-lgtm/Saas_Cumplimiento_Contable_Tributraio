@@ -43,7 +43,7 @@ logger.info(f"Pantalla virtual lista en DISPLAY={os.environ.get('DISPLAY')}")
 import signal
 
 from rq import Worker
-from app.queue_conn import redis_conn, cola_consultas
+from app.queue_conn import redis_conn, cola_comprobantes, cola_consultas
 
 
 def _limpiar_procesos_chrome_huerfanos():
@@ -144,8 +144,10 @@ def _reconciliar_al_arrancar():
 if __name__ == "__main__":
     _limpiar_procesos_chrome_huerfanos()
     _reconciliar_al_arrancar()
-    logger.info("Worker RQ arrancando, escuchando la cola 'consultas_buzon'...")
-    worker = Worker([cola_consultas], connection=redis_conn)
+    logger.info("Worker RQ arrancando, escuchando las colas 'consultas_buzon' y 'comprobantes'...")
+    # En orden: un trabajo de consultas (robots) siempre pasa antes que las
+    # descargas de comprobantes (app/cpe.py).
+    worker = Worker([cola_consultas, cola_comprobantes], connection=redis_conn)
     # with_scheduler=True: necesario para que funcionen los enqueue_in() que
     # usa el chequeo nocturno (Fase 2) para espaciar las consultas de todas
     # las empresas en el tiempo, en vez de dispararlas todas de una.

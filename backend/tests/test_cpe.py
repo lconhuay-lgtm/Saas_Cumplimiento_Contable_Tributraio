@@ -1,0 +1,371 @@
+"""
+Lector de comprobantes de pago (Fase 2, app/cpe.py y app/cpe_sunat.py): lista
+desde el SIRE, token sin Chrome, reintentos ante los 500 al azar de SUNAT,
+CDR sacado del ZIP del XML, boletas solo a pedido, datos por RUC y la cadena
+de trabajos. Datos ficticios; nunca se llama a SUNAT.
+"""
+import base64
+import io
+import json
+import zipfile
+from datetime import date, datetime, timezone
+
+import pytest
+from sqlalchemy.orm import sessionmaker
+
+import app.almacenamiento as almacenamiento
+import app.cpe as cpe
+import app.cpe_sunat as cpe_sunat
+from app.cpe_sunat import ClienteCpe, ErrorIngreso, NoExiste, clave_comprobante, codigo_api
+from app.models import CpeArchivo, CpeComprobante, Empresa, LiquidacionComprobante
+from app.queue_conn import cola_comprobantes, redis_conn
+from tests.test_comprobantes_vigentes import _comprobante
+from tests.test_rbac_miembro import _crear_empresa, _registrar
+
+RUC = "20494056934"
+PROVEEDOR = "20888888881"
+
+
+def _zip(*archivos):
+    salida = io.BytesIO()
+    with zipfile.ZipFile(salida, "w") as z:
+        for nombre, contenido in archivos:
+            z.writestr(nombre, contenido)
+    return salida.getvalue()
+
+
+def _sire(db, empresa_id, car, periodo="2026-11", fuente="propuesta", **cambios):
+    if "tipo" in cambios:
+        cambios["tipo_comprobante"] = cambios.pop("tipo")
+    datos = _comprobante(car, periodo, fuente) | {"fuente": fuente, "libro": "RCE"} | cambios
+    datos["fecha_emision"] = date.fromisoformat(datos["fecha_emision"])
+    db.add(LiquidacionComprobante(empresa_id=empresa_id, **datos))
+
+
+def _validar(db, *ids):
+    for eid in ids:
+        db.get(Empresa, eid).clave_sol_validada_en = datetime.now(timezone.utc)
+    db.commit()
+
+
+def _empresa(client, db, email="a@example.com", estudio="Estudio A", validar=True):
+    h = {"Authorization": f"Bearer {_registrar(client, email, estudio)}"}
+    eid = _crear_empresa(client, h, RUC)
+    if validar:
+        _validar(db, eid)
+    return eid, h
+
+
+def _cargar_sire(db, eid):
+    _sire(db, eid, "V1", libro="RVIE", serie="F001", numero="00000303", doc_contraparte="20111111111")
+    _sire(db, eid, "V2", libro="RVIE", tipo="03", serie="B001", numero="5", doc_contraparte="10203040")
+    _sire(db, eid, "V3", libro="RVIE", tipo="07", serie="BC01", numero="2")
+    _sire(db, eid, "C1", libro="RCE", serie="F002", numero="7066")
+    _sire(db, eid, "C1", libro="RCE", serie="F002", numero="7066", fuente="preliminar")  # el mismo, otra fuente
+    _sire(db, eid, "C2", libro="RCE", serie="E001", numero="9", doc_contraparte="10203040")  # sin RUC
+    _sire(db, eid, "L1", libro="RCE", tipo="04", serie="E001", numero="488", fuente="lc", doc_contraparte="77326595")
+    _sire(db, eid, "R1", libro="RCE", tipo="02", serie="E001", numero="1")  # no lo da la API
+    db.commit()
+
+
+class FakeSunat:
+    """Responde como ClienteCpe con datos guardados por clave."""
+
+    def __init__(self, faltan=(), sin_cdr_en_xml=False):
+        self.faltan, self.sin_cdr_en_xml = set(faltan), sin_cdr_en_xml
+        self.pedidos = []
+        self.llamadas = self.fallas = 0
+
+    def comprobante(self, clave):
+        self.pedidos.append((clave, "datos"))
+        if clave in self.faltan:
+            raise NoExiste("No hay resultados")
+        return {"indEstadoCpe": "0", "indProcedencia": "3", "informacionItems": [{"des": "ITEM"}]}
+
+    def archivo(self, clave, tipo):
+        self.pedidos.append((clave, tipo))
+        if tipo == "pdf":
+            return _zip(("c.pdf", b"%PDF")), f"{clave}-PDF.zip"
+        if tipo == "xml":
+            partes = [("c.xml", b"<Invoice/>")] + ([] if self.sin_cdr_en_xml else [("R-c.xml", b"<CDR/>")])
+            return _zip(*partes), f"{clave}-XML.zip"
+        return _zip(("R-c.xml", b"<CDR/>")), f"{clave}-CDR.zip"
+
+
+@pytest.fixture()
+def disco(tmp_path, monkeypatch):
+    monkeypatch.setattr(almacenamiento, "LOCAL_BASE_DIR", str(tmp_path))
+    monkeypatch.setattr(cpe, "PAUSA_ENTRE_COMPROBANTES_SEG", 0)
+    return tmp_path
+
+
+def test_codigos_de_la_api():
+    assert codigo_api("01", "F001") == "01"
+    assert codigo_api("07", "F001") == "F7"
+    assert codigo_api("08", "E001") == "F8"
+    assert codigo_api("07", "BC01") == "B7"
+    assert codigo_api("07", "EB01") == "B7"
+    assert clave_comprobante(RUC, "01", "F001", "303", "emitido") == f"{RUC}-01-F001-303-1"
+    assert clave_comprobante(PROVEEDOR, "01", "F002", "7066", "recibido") == f"{PROVEEDOR}-01-F002-7066-2"
+
+
+def test_la_lista_sale_del_sire_una_vez_por_ruc(client, db_session):
+    a, _ = _empresa(client, db_session)
+    b, _ = _empresa(client, db_session, "b@example.com", "Estudio B")  # la misma empresa en otro estudio
+    _cargar_sire(db_session, a)
+    _cargar_sire(db_session, b)
+
+    assert cpe.sincronizar_lista(db_session, RUC) == 5
+    assert cpe.sincronizar_lista(db_session, RUC) == 0
+    db_session.commit()
+    filas = {(c.libro, c.tipo, c.serie, c.numero): c for c in db_session.query(CpeComprobante).all()}
+    assert set(filas) == {("RVIE", "01", "F001", "303"), ("RVIE", "03", "B001", "5"), ("RVIE", "07", "BC01", "2"),
+                          ("RCE", "01", "F002", "7066"), ("RCE", "04", "E001", "488")}
+    factura = filas[("RVIE", "01", "F001", "303")]
+    assert (factura.rol, factura.ruc_emisor, factura.estado_consulta) == ("emitido", RUC, "pendiente")
+    compra = filas[("RCE", "01", "F002", "7066")]
+    assert (compra.rol, compra.ruc_emisor) == ("recibido", PROVEEDOR)
+    lc = filas[("RCE", "04", "E001", "488")]
+    assert (lc.rol, lc.ruc_emisor, lc.origen) == ("emitido", RUC, "lc")
+    # Boletas de venta y sus notas: solo a pedido.
+    for k in (("RVIE", "03", "B001", "5"), ("RVIE", "07", "BC01", "2")):
+        assert filas[k].estado_consulta == "a_pedido"
+        assert {a.estado for a in filas[k].archivos} == {"a_pedido"}
+    assert sorted(a.tipo for a in factura.archivos) == ["cdr", "pdf", "xml"]
+
+
+def test_descarga_datos_y_archivos_con_el_cdr_del_xml(client, db_session, disco):
+    a, _ = _empresa(client, db_session)
+    _cargar_sire(db_session, a)
+    cpe.sincronizar_lista(db_session, RUC)
+    db_session.commit()
+    sunat = FakeSunat(faltan={f"{PROVEEDOR}-01-F002-7066-2"})
+
+    for c in cpe._pendientes(db_session, RUC).all():
+        cpe.procesar_comprobante(db_session, sunat, c)
+
+    factura = db_session.query(CpeComprobante).filter_by(serie="F001").one()
+    assert factura.estado_consulta == "ok" and factura.datos["informacionItems"]
+    archivos = {x.tipo: x for x in factura.archivos}
+    assert {x.estado for x in archivos.values()} == {"ok"}
+    # El CDR salio del ZIP del XML: no se pidio /03.
+    assert (f"{RUC}-01-F001-303-1", "cdr") not in sunat.pedidos
+    with zipfile.ZipFile(io.BytesIO(almacenamiento.leer_documento(archivos["cdr"].referencia))) as z:
+        assert z.namelist() == ["R-c.xml"]
+    assert archivos["pdf"].referencia == f"cpe/{RUC}/2026-11/{RUC}-01-F001-303-pdf.zip"
+    assert len(archivos["pdf"].sha256) == 64 and archivos["pdf"].tamano > 0
+
+    # SUNAT no lo tiene: no se piden sus archivos.
+    compra = db_session.query(CpeComprobante).filter_by(serie="F002").one()
+    assert compra.estado_consulta == "no_existe"
+    assert {x.estado for x in compra.archivos} == {"no_existe"}
+    assert (f"{PROVEEDOR}-01-F002-7066-2", "pdf") not in sunat.pedidos
+    # Las boletas no se tocaron.
+    assert db_session.query(CpeComprobante).filter_by(serie="B001").one().estado_consulta == "a_pedido"
+    assert cpe._pendientes(db_session, RUC).count() == 0
+
+
+def test_reintenta_los_500_y_sin_cdr_en_el_xml_pide_el_cdr(client, db_session, disco, monkeypatch):
+    monkeypatch.setattr(cpe_sunat, "_dormir", lambda s: None)
+
+    class Resp:
+        def __init__(self, estado, cuerpo):
+            self.status_code, self.text = estado, json.dumps(cuerpo)
+            self._cuerpo = cuerpo
+
+        def json(self):
+            return self._cuerpo
+
+    respuestas = {
+        "/comprobantes/X": [Resp(500, {}), Resp(500, {}), Resp(200, {"comprobantes": [{"indEstadoCpe": "0"}]})],
+        "/comprobantes/X/03": [Resp(422, {"msg": "No hay resultados"})],
+        "/comprobantes/Y": [Resp(500, {})] * 8,
+    }
+    cliente = ClienteCpe("token-de-prueba")
+    cliente.sesion.get = lambda url, timeout: respuestas[url.replace(cpe_sunat.API, "")].pop(0)
+    assert cliente.comprobante("X") == {"indEstadoCpe": "0"}
+    assert (cliente.llamadas, cliente.fallas) == (3, 2)
+    with pytest.raises(NoExiste, match="No hay resultados"):
+        cliente.archivo("X", "cdr")
+    with pytest.raises(cpe_sunat.ErrorCpe, match="8 intentos"):
+        cliente.comprobante("Y")
+    assert cliente.sesion.headers["Authorization"] == "Bearer token-de-prueba"
+
+    # XML sin CDR adentro: se pide el CDR aparte. Una falla queda en "error" y se reintenta despues.
+    a, _ = _empresa(client, db_session)
+    _sire(db_session, a, "V1", libro="RVIE", serie="F001", numero="10")
+    db_session.commit()
+    cpe.sincronizar_lista(db_session, RUC)
+    db_session.commit()
+    sunat = FakeSunat(sin_cdr_en_xml=True)
+    original = sunat.archivo
+
+    def pdf_falla(clave, tipo):
+        if tipo == "pdf":
+            raise cpe_sunat.ErrorCpe("SUNAT no respondió después de 8 intentos (último: 500)")
+        return original(clave, tipo)
+
+    sunat.archivo = pdf_falla
+    c = db_session.query(CpeComprobante).one()
+    cpe.procesar_comprobante(db_session, sunat, c)
+    archivos = {x.tipo: x for x in c.archivos}
+    assert (archivos["pdf"].estado, archivos["pdf"].intentos) == ("error", 1)
+    assert archivos["xml"].estado == archivos["cdr"].estado == "ok"
+    assert (f"{RUC}-01-F001-10-1", "cdr") in sunat.pedidos
+    assert cpe._pendientes(db_session, RUC).count() == 1  # el PDF vuelve a intentarse
+    archivos["pdf"].intentos = cpe.MAX_INTENTOS
+    db_session.commit()
+    assert cpe._pendientes(db_session, RUC).count() == 0
+
+
+def test_token_sin_chrome(monkeypatch):
+    monkeypatch.setattr(cpe_sunat, "descubrir_login", lambda tipo: {
+        "ok": True, "accion_url": "https://api-seguridad.sunat.gob.pe/v1/clientessol/x/oauth2/j_security_check",
+        "state": "s", "original_url": "o", "lang": "es-PE", "error": None})
+    enviado = {}
+
+    class Sesion:
+        def __init__(self, login_url, opcion_url):
+            self.headers, self.login_url, self.opcion_url = {}, login_url, opcion_url
+
+        def post(self, url, data, timeout):
+            enviado.update(data)
+            return type("R", (), {"url": self.login_url, "text": ""})()
+
+        def get(self, url, timeout):
+            assert "code=11.38.1.1.1" in url
+            return type("R", (), {"url": self.opcion_url})()
+
+    ok = ("https://e-menu.sunat.gob.pe/cl-ti-itmenu/MenuInternet.htm?pestana=*",
+          "https://e-factura.sunat.gob.pe/app/contribuyentems/servicio/consultacpe/consulta/loader/nuevaconsulta.html?token=abc.def.ghi")
+    monkeypatch.setattr(cpe_sunat.requests, "Session", lambda: Sesion(*ok))
+    assert cpe_sunat.obtener_token(RUC, "USUARIO", "clave") == "abc.def.ghi"
+    assert (enviado["custom_ruc"], enviado["j_username"], enviado["j_password"]) == (RUC, "USUARIO", "clave")
+
+    rechazo = ("https://api-seguridad.sunat.gob.pe/v1/clientessol/x/oauth2/login?state=s", "")
+    monkeypatch.setattr(cpe_sunat.requests, "Session", lambda: Sesion(*rechazo))
+    with pytest.raises(ErrorIngreso) as e:
+        cpe_sunat.obtener_token(RUC, "USUARIO", "mala")
+    assert e.value.rechazada
+
+
+def test_pantalla_solo_con_clave_validada_y_boleta_a_pedido(client, db_session, disco, monkeypatch):
+    a, ha = _empresa(client, db_session)
+    b, hb = _empresa(client, db_session, "b@example.com", "Estudio B", validar=False)
+    _, hc = _empresa(client, db_session, "c@example.com", "Estudio C")
+    _cargar_sire(db_session, a)
+
+    r = client.get(f"/empresas/{a}/comprobantes?periodo=2026-11&libro=RVIE", headers=ha)
+    assert r.status_code == 200, r.text
+    lista = r.json()["comprobantes"]
+    assert [(c["serie"], c["estado_consulta"]) for c in lista] == [("B001", "a_pedido"), ("BC01", "a_pedido"), ("F001", "pendiente")]
+    # El otro estudio con el mismo RUC no ve nada hasta que su clave entre bien.
+    assert client.get(f"/empresas/{b}/comprobantes?periodo=2026-11", headers=hb).status_code == 403
+    _validar(db_session, b)
+    assert len(client.get(f"/empresas/{b}/comprobantes?periodo=2026-11", headers=hb).json()["comprobantes"]) == 5
+    # Un estudio sin esa empresa: 404.
+    boleta = lista[0]["id"]
+    assert client.get(f"/empresas/{a}/comprobantes/{boleta}", headers=hc).status_code == 404
+    assert client.get(f"/empresas/{a}/comprobantes?periodo=2026-1", headers=ha).status_code == 422
+
+    sunat = FakeSunat()
+    monkeypatch.setattr(cpe, "cliente_del_ruc", lambda db, ruc, renovar=False, intentos=None: sunat)
+    r = client.post(f"/empresas/{b}/comprobantes/{boleta}/descargar", headers=hb)
+    assert r.status_code == 200, r.text
+    assert r.json()["estado_consulta"] == "ok" and r.json()["datos"]["informacionItems"]
+    assert {x["estado"] for x in r.json()["archivos"]} == {"ok"}
+
+    r = client.get(f"/empresas/{a}/comprobantes/{boleta}/archivos/pdf", headers=ha)
+    assert r.status_code == 200
+    assert r.headers["content-type"] == "application/zip" and r.content[:2] == b"PK"
+    assert client.get(f"/empresas/{a}/comprobantes/{lista[2]['id']}/archivos/pdf", headers=ha).status_code == 404
+
+    def sin_ingreso(db, ruc, renovar=False, intentos=None):
+        raise ErrorIngreso("SUNAT no aceptó el usuario o la Clave SOL", rechazada=True)
+
+    monkeypatch.setattr(cpe, "cliente_del_ruc", sin_ingreso)
+    r = client.post(f"/empresas/{a}/comprobantes/{lista[2]['id']}/descargar", headers=ha)
+    assert r.status_code == 502 and "Clave SOL" in r.json()["detail"]
+
+
+def test_cadena_nocturna(client, db_session, disco, monkeypatch):
+    monkeypatch.setattr(cpe, "SessionLocal", sessionmaker(bind=db_session.get_bind(), autoflush=False))
+    monkeypatch.setattr(cpe, "_periodo_desde", lambda meses, hoy=None: "2026-10")
+    a, _ = _empresa(client, db_session)
+    _cargar_sire(db_session, a)
+    _sire(db_session, a, "VIEJO", libro="RVIE", serie="F001", numero="1", periodo="2026-01")  # fuera de los 2 meses
+    db_session.commit()
+
+    r = cpe.encolar_descargas_nocturnas()
+    assert (r["rucs"], r["nuevos"], r["pendientes"], r["cadena_encolada"]) == (1, 5, 3, True)
+    assert cola_comprobantes.count == 1
+    assert cpe.encolar_descargas_nocturnas()["cadena_encolada"] is False  # ya hay una cadena viva
+
+    sunat = FakeSunat()
+    monkeypatch.setattr(cpe, "cliente_del_ruc", lambda db, ruc, renovar=False, intentos=None: sunat)
+    r = cpe.procesar_pendientes()
+    assert r["sigue"] is False and r["rucs"][0]["hechos"] == 3
+    assert not redis_conn.exists(cpe.CLAVE_CADENA)
+    assert cola_comprobantes.count == 1  # no se encolo otro eslabon
+    db_session.expire_all()
+    assert db_session.query(CpeArchivo).filter_by(estado="ok").count() == 9
+
+    # Un RUC que no puede entrar se salta unas horas y la cadena termina.
+    _sire(db_session, a, "V9", libro="RVIE", serie="F001", numero="99")
+    db_session.commit()
+    cpe.encolar_descargas()
+
+    def sin_ingreso(db, ruc, renovar=False, intentos=None):
+        raise ErrorIngreso("SUNAT no aceptó el usuario o la Clave SOL", rechazada=True)
+
+    monkeypatch.setattr(cpe, "cliente_del_ruc", sin_ingreso)
+    r = cpe.procesar_pendientes()
+    assert r["sigue"] is False and "Clave SOL" in r["rucs"][0]["error"]
+    assert redis_conn.exists(cpe.CLAVE_PAUSA.format(ruc=RUC))
+    assert date(2026, 11, 5) == db_session.query(CpeComprobante).filter_by(numero="99").one().fecha_emision
+
+
+def test_antiguo_y_emisor_que_siempre_falla(client, db_session, disco, monkeypatch):
+    monkeypatch.setattr(cpe_sunat, "_dormir", lambda s: None)
+
+    class Resp:
+        status_code, text = 422, ""
+
+        def json(self):
+            return {"cod": "422", "errors": [{"codError": "112", "desError": "Fecha de emisión mayor a 12 meses"}]}
+
+    cliente = ClienteCpe("t")
+    cliente.sesion.get = lambda url, timeout: Resp()
+    with pytest.raises(cpe_sunat.Antiguo, match="mayor a 12 meses"):
+        cliente.comprobante("X")
+
+    monkeypatch.setattr(cpe, "SessionLocal", sessionmaker(bind=db_session.get_bind(), autoflush=False))
+    a, _ = _empresa(client, db_session)
+    for n in range(1, 5):  # 4 compras del mismo emisor, que SUNAT nunca responde
+        _sire(db_session, a, f"C{n}", serie="FV11", numero=str(n))
+    _sire(db_session, a, "VIEJA", libro="RVIE", serie="F001", numero="1")
+    db_session.commit()
+    cpe.sincronizar_lista(db_session, RUC)
+    db_session.commit()
+
+    class Sunat(FakeSunat):
+        def comprobante(self, clave):
+            if clave.startswith(PROVEEDOR):
+                self.pedidos.append((clave, "datos"))
+                raise cpe_sunat.ErrorCpe("SUNAT no respondió después de 8 intentos (último: 500)")
+            raise cpe_sunat.Antiguo("Fecha de emisión mayor a 12 meses")
+
+    sunat = Sunat()
+    monkeypatch.setattr(cpe, "cliente_del_ruc", lambda db, ruc, renovar=False, intentos=None: sunat)
+    r = cpe.procesar_ruc(db_session, RUC, cpe.time.time() + 60)
+    assert len([p for p in sunat.pedidos if p[0].startswith(PROVEEDOR)]) == 2  # tras 2 fallas, el resto espera
+    vieja = db_session.query(CpeComprobante).filter_by(serie="F001").one()
+    assert vieja.estado_consulta == "antiguo" and {x.estado for x in vieja.archivos} == {"antiguo"}
+    assert r["avances"] == 1
+
+    # Un eslabon sin nada resuelto no se vuelve a encolar.
+    cpe.iniciar_cadena()
+    antes = cola_comprobantes.count
+    r = cpe.procesar_pendientes()
+    assert r["sigue"] is False and cola_comprobantes.count == antes
+    assert not redis_conn.exists(cpe.CLAVE_CADENA)

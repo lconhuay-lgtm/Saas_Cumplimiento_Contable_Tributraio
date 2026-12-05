@@ -1535,3 +1535,40 @@ class ClaveSolResponse(BaseModel):
     usuario_sol: str
     clave_sol: str
     visible_seg: int
+
+
+class CpeArchivoItem(BaseModel):
+    """Un archivo de un comprobante (app/cpe.py): pdf | xml | cdr y su estado."""
+    tipo: str
+    estado: str  # pendiente | ok | no_existe | antiguo | error | a_pedido
+    nombre: str | None = None
+    tamano: int | None = None
+
+
+class CpeComprobanteItem(BaseModel):
+    """Un comprobante de pago guardado por RUC (CpeComprobante)."""
+    id: str
+    rol: str  # emitido | recibido
+    libro: str  # RVIE | RCE
+    tipo: str
+    serie: str
+    numero: str
+    periodo: str
+    fecha_emision: date | None
+    ruc_emisor: str
+    doc_contraparte: str
+    nombre_contraparte: str
+    moneda: str
+    total: float
+    origen: str  # sire | lc
+    estado_sunat: str  # 0 activo, 1 baja, 2 anulado o revertido
+    estado_consulta: str
+    error: str | None = None
+    archivos: list[CpeArchivoItem]
+    datos: dict | None = None  # solo en el detalle
+
+
+class CpeListaRespuesta(BaseModel):
+    ruc: str
+    periodo: str
+    comprobantes: list[CpeComprobanteItem]

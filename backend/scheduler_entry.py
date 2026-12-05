@@ -57,6 +57,7 @@ from app.scheduler_job import (
     encolar_detracciones_carga_inicial, encolar_rxh_semanal, encolar_detracciones_diaria,
 )
 from app.jobs_liquidacion import encolar_liquidacion_automatica
+from app.cpe import encolar_descargas_nocturnas
 from app.huerfanos import marcar_jobs_huerfanos
 from app.database import SessionLocal
 from app.cronograma_sunat import asegurar_cronograma_vigente
@@ -107,6 +108,10 @@ DECLARACIONES_MINUTO_UTC = int(os.environ.get("DECLARACIONES_MINUTO_UTC", "30"))
 #                                termina antes de la consulta masiva de las 6:00 a.m.
 LIQUIDACION_HORA_UTC = int(os.environ.get("LIQUIDACION_HORA_UTC", "6"))
 LIQUIDACION_MINUTO_UTC = int(os.environ.get("LIQUIDACION_MINUTO_UTC", "30"))
+# Comprobantes de pago (app/cpe.py): despues de la Liquidacion en vivo, que
+# trae el SIRE del que sale la lista. 8:30 UTC = 3:30 a.m. hora Peru.
+CPE_HORA_UTC = int(os.environ.get("CPE_HORA_UTC", "8"))
+CPE_MINUTO_UTC = int(os.environ.get("CPE_MINUTO_UTC", "30"))
 # Revision semanal de recibos por honorarios recibidos (obligacion PLAME):
 # sabado 19:00 UTC = 2:00 p.m. de Peru.
 RXH_DIA = os.environ.get("RXH_DIA", "sat")
@@ -213,6 +218,14 @@ def job_liquidacion_automatica():
         logger.info(f"Lectura automatica de la Liquidacion en vivo encolada: {encolar_liquidacion_automatica()}")
     except Exception:
         logger.exception("Fallo la lectura automatica de la Liquidacion en vivo")
+
+
+def job_comprobantes_nocturno():
+    logger.info("Encolando la descarga de comprobantes de pago...")
+    try:
+        logger.info(f"Descarga de comprobantes encolada: {encolar_descargas_nocturnas()}")
+    except Exception:
+        logger.exception("Fallo la descarga programada de comprobantes")
 
 
 def job_jobs_huerfanos():
@@ -417,6 +430,11 @@ if __name__ == "__main__":
         CronTrigger(hour=LIQUIDACION_HORA_UTC, minute=LIQUIDACION_MINUTO_UTC),
         id="liquidacion_automatica",
     )
+    scheduler.add_job(
+        job_comprobantes_nocturno,
+        CronTrigger(hour=CPE_HORA_UTC, minute=CPE_MINUTO_UTC),
+        id="comprobantes_nocturno",
+    )
     # Sabado 2:00 p.m. de Peru: sin consultas masivas ni lecturas diarias cerca.
     scheduler.add_job(
         job_rxh_semanal,
@@ -458,6 +476,7 @@ if __name__ == "__main__":
         f"del SIRE (las que lo necesitan) a las {SIRE_HORA_UTC:02d}:{SIRE_MINUTO_UTC:02d} UTC. "
         f"Declaraciones (las que lo necesitan) a las {DECLARACIONES_HORA_UTC:02d}:{DECLARACIONES_MINUTO_UTC:02d} UTC. "
         f"Liquidacion en vivo (empresas activadas) a las {LIQUIDACION_HORA_UTC:02d}:{LIQUIDACION_MINUTO_UTC:02d} UTC. "
+        f"Comprobantes de pago a las {CPE_HORA_UTC:02d}:{CPE_MINUTO_UTC:02d} UTC. "
         "Limpieza de jobs huerfanos cada 15 minutos. "
         f"Recibos por honorarios (obligacion PLAME) los {RXH_DIA} a las {RXH_HORA_UTC:02d}:{RXH_MINUTO_UTC:02d} UTC. "
         "(para probar sin esperar, usa los endpoints /admin/chequeo-nocturno, "

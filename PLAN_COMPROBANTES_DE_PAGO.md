@@ -253,3 +253,50 @@ Pendiente o fuera de esta fase:
 - Ficha RUC y reporte tributario siguen leyéndose por estudio (son a pedido).
 - Las pantallas de deudas, SIRE y declaraciones aún no dicen que la lectura vino de otro estudio.
 - "Comprobantes de pago visible si otro estudio tiene la liquidación" se hace con la pantalla (Fase 3).
+
+### Estado de la Fase 2 (05/12/2026)
+
+Hecho y probado (217 pruebas automáticas, 8 nuevas en `tests/test_cpe.py`; migración 0049 revisada en SQL;
+prueba real con MISKY y KHASP). Código: `app/cpe_sunat.py` (SUNAT) y `app/cpe.py` (lector y trabajos).
+
+**Lo más importante: el token sale sin Chrome.** Se entra al Menú SOL con la Clave SOL por una petición web
+(los mismos campos del "Ir a SUNAT") y se abre la opción 11.38: SUNAT redirige a la página de la consulta con el
+token en la dirección. Tarda 3-6 s y no ocupa cupo de robot. A algunas empresas (MISKY) SUNAT les muestra antes
+la pantalla "Autenticación de Seguridad"; se continúa sin código, igual que el robot. Con esto desaparece la carga
+de ~2 h diarias de Chrome que preocupaba en la sección 5.
+
+- **Tablas por RUC** `cpe_comprobantes` y `cpe_archivos` (migración 0049, solo tablas nuevas): la misma empresa
+  en dos estudios se baja una sola vez. Un estudio ve los comprobantes de su RUC solo si su Clave SOL está validada.
+- **Lista:** sale del SIRE y de las LC ya leídos (facturas, boletas, LC y notas). Las LC van como emitidas por la
+  empresa, en compras. Boletas de venta y sus notas quedan **a pedido**.
+- **Descarga:** datos completos (con ítems), PDF y XML; el CDR se saca del ZIP del XML (ahorra una llamada) y si
+  no viene se pide aparte. Archivos en `cpe/{ruc}/{periodo}/...zip` con huella SHA-256, en el disco hoy y en R2
+  cuando se active (mismo módulo de almacenamiento).
+- **Errores de SUNAT clasificados:** 500 se reintenta hasta 8 veces; 422 código 113 = **no existe** (p. ej. el CDR
+  de lo emitido en el portal); 422 código 112 = **antiguo** (solo sale por pedido, Fase 4); token vencido = se
+  renueva. Si dos comprobantes de un mismo emisor fallan del todo, lo demás de ese emisor espera a la próxima
+  vuelta; si una vuelta no resuelve nada, se detiene hasta la próxima madrugada.
+- **Trabajos:** cola nueva `comprobantes` que los workers atienden **después** de la de consultas (los robots
+  siempre pasan primero). Una sola cadena de vueltas de 10 minutos. Cada madrugada a las 3:30 a.m. (8:30 UTC) se
+  actualiza la lista de los RUC con clave validada y SIRE de los **últimos 2 meses** y se arranca la cadena.
+- **A pedido:** `POST /empresas/{id}/comprobantes/{comprobante}/descargar` baja en el momento (también boletas).
+  Además `GET /empresas/{id}/comprobantes?periodo=` (lista), el detalle y `.../archivos/{pdf|xml|cdr}` (ZIP).
+  La pantalla es la Fase 3.
+
+**Prueba real** (base temporal en memoria, sin tocar la de producción):
+
+| Empresa | Comprobantes | Completos | Notas |
+|---|---|---|---|
+| MISKY (oct-nov 2026) | 69 (58 procesados en 13 min) | 55: datos, PDF, XML y CDR si existe | Ventas, compras y notas de crédito (F7). 14 CDR "no existe" (series E001 del portal: normal). 11 quedaron para la siguiente vuelta porque su emisor (series FN..) falló dos veces |
+| KHASP (feb y nov 2026) | 15 | 11: las 10 LC y la factura de venta (sin CDR: las emite el portal) | Las 4 compras de series FV11/FV20 (un emisor grande) dan 500 **siempre** como recibidas: falla de SUNAT con ese emisor; 2 se intentaron y 2 quedaron para después |
+
+**Medido:** ~60 % de las llamadas devuelven el 500 al azar; con los reintentos cada comprobante toma ~14 s.
+Unos 12 KB por comprobante completo. Para ~11.000 comprobantes al mes (sin boletas) son ~1,5 h diarias de un
+worker, con prioridad baja. La primera vuelta (2 meses de toda la cartera) tardará unos días.
+
+Pendiente para las fases siguientes:
+- Fase 3: la pantalla (lista, detalle con ítems, descargas y ZIP del mes).
+- Fase 4: pedidos masivos para lo "antiguo" y para los emisores que siempre fallan (el formato del pedido ya
+  está leído del código de la página: `POST /comprobantes/{ruc}/pedidos`); historia de 12 meses.
+- La consulta con filtros (`/comprobantes/{ruc}-{tipo}-{filtro}?numSerieCpe&fecEmisionIni...`) podría dar la
+  lista sin depender del SIRE: falta probarla con todos sus parámetros.

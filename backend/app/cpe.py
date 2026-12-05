@@ -1,0 +1,436 @@
+"""
+Lector de comprobantes de pago (Fase 2 del modulo Comprobantes de pago, ver
+PLAN_COMPROBANTES_DE_PAGO.md). Todo se guarda por RUC (CpeComprobante,
+CpeArchivo): la misma empresa en dos estudios se baja una sola vez.
+
+  1. sincronizar_lista: que comprobantes existen. La API no lista por fechas,
+     asi que la lista sale de lo ya leido del SIRE y de las liquidaciones de
+     compra (LiquidacionComprobante). Las boletas de venta (y sus notas)
+     quedan "a_pedido": solo se bajan cuando alguien las pide.
+  2. procesar_comprobante: datos completos (JSON con items) y archivos PDF,
+     XML y CDR con app/cpe_sunat.py. El ZIP del XML casi siempre trae el CDR
+     (R-...xml): se saca de ahi y se ahorra la llamada.
+  3. Trabajos: una sola "cadena" en la cola "comprobantes" (los workers la
+     atienden despues de la de consultas, asi los robots tienen prioridad).
+     Cada eslabon trabaja hasta PRESUPUESTO_SEG y se vuelve a encolar si
+     queda algo. La programa el scheduler cada madrugada
+     (encolar_descargas_nocturnas) para los ultimos MESES_NOCTURNO meses.
+  4. descargar_a_pedido: un comprobante en el momento (desde la pantalla).
+Solo consultas en SUNAT.
+"""
+import hashlib
+import io
+import logging
+import os
+import time
+import zipfile
+from datetime import date, datetime, timezone
+
+from sqlalchemy import or_
+from sqlalchemy.orm import Session
+
+from app.almacenamiento import AlmacenamientoError, guardar_bytes
+from app.comprobantes_vigentes import FUENTE_LC
+from app.cpe_sunat import (
+    VIDA_TOKEN_SEG, Antiguo, ClienteCpe, ErrorCpe, ErrorIngreso, NoExiste, TokenVencido, clave_comprobante, codigo_api,
+    obtener_token,
+)
+from app.database import SessionLocal
+from app.hora_peru import hoy_peru
+from app.models import CpeArchivo, CpeComprobante, CredencialSol, Empresa, LiquidacionComprobante, Tenant
+from app.security import descifrar_clave_sol
+
+logger = logging.getLogger("app.cpe")
+
+# Tipos (tabla 10 del SIRE) que la Nueva Consulta entrega: factura, boleta,
+# liquidacion de compra, notas de credito y debito.
+TIPOS = ("01", "03", "04", "07", "08")
+ARCHIVOS = ("pdf", "xml", "cdr")
+# Un archivo o comprobante que fallo se vuelve a intentar hasta esto (en
+# distintos eslabones o madrugadas); despues queda en "error".
+MAX_INTENTOS = 5
+MESES_NOCTURNO = 2
+PRESUPUESTO_SEG = 10 * 60
+PAUSA_ENTRE_COMPROBANTES_SEG = 0.3
+# A pedido (desde la pantalla) se reintenta menos, para responder en segundos.
+INTENTOS_A_PEDIDO = 5
+CLAVE_CADENA = "cpe:cadena"
+CLAVE_PAUSA = "cpe:pausa:{ruc}"  # RUC que no pudo entrar: se salta unas horas
+PAUSA_SIN_INGRESO_SEG = 6 * 60 * 60
+# La cadena puede esperar en la cola detras de los robots: su marca dura horas
+# y cada eslabon la renueva. Si un worker muere, vence sola.
+VIDA_CADENA_SEG = 3 * 60 * 60
+
+_tokens: dict[str, tuple[str, float]] = {}  # ruc -> (token, vence); solo en memoria
+
+
+def _ahora() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _numero(numero: str) -> str:
+    n = (numero or "").strip()
+    return str(int(n)) if n.isdigit() else n.upper()
+
+
+def _es_de_boleta(tipo: str, serie: str) -> bool:
+    return tipo == "03" or (tipo in ("07", "08") and serie.upper().startswith(("B", "EB")))
+
+
+def _periodo_desde(meses: int, hoy: date | None = None) -> str:
+    hoy = hoy or hoy_peru()
+    a, m = hoy.year, hoy.month - (meses - 1)
+    while m < 1:
+        a, m = a - 1, m + 12
+    return f"{a}-{m:02d}"
+
+
+def _descargable(estado: str, intentos: int) -> bool:
+    return estado == "pendiente" or (estado == "error" and intentos < MAX_INTENTOS)
+
+
+# ---------------------------------------------------------------- lista
+
+def sincronizar_lista(db: Session, ruc: str, desde_periodo: str | None = None) -> int:
+    """
+    Crea los CpeComprobante (con sus 3 CpeArchivo) que falten para el RUC a
+    partir del SIRE y las liquidaciones de compra de cualquier empresa con ese
+    RUC. No commitea. Devuelve cuantos creo.
+    """
+    q = (
+        db.query(LiquidacionComprobante)
+        .join(Empresa, Empresa.id == LiquidacionComprobante.empresa_id)
+        .filter(Empresa.ruc == ruc, LiquidacionComprobante.tipo_comprobante.in_(TIPOS))
+    )
+    if desde_periodo:
+        q = q.filter(LiquidacionComprobante.periodo >= desde_periodo)
+    vistos = {
+        (e, t, s, n)
+        for e, t, s, n in db.query(
+            CpeComprobante.ruc_emisor, CpeComprobante.tipo, CpeComprobante.serie, CpeComprobante.numero
+        ).filter(CpeComprobante.ruc == ruc)
+    }
+    nuevos = 0
+    for f in q.all():
+        tipo, serie, numero = f.tipo_comprobante, (f.serie or "").strip().upper(), _numero(f.numero)
+        if f.libro == "RVIE" or tipo == "04":  # la liquidacion de compra la emite el comprador
+            emisor = ruc
+        else:
+            emisor = (f.doc_contraparte or "").strip()
+            if len(emisor) != 11 or not emisor.isdigit():
+                continue  # sin RUC no hay comprobante electronico que consultar
+        clave = (emisor, tipo, serie, numero)
+        if not serie or not numero or clave in vistos:
+            continue
+        vistos.add(clave)
+        a_pedido = f.libro == "RVIE" and _es_de_boleta(tipo, serie)
+        estado = "a_pedido" if a_pedido else "pendiente"
+        c = CpeComprobante(
+            ruc=ruc, rol="emitido" if emisor == ruc else "recibido", libro=f.libro, ruc_emisor=emisor,
+            tipo=tipo, serie=serie, numero=numero, periodo=f.periodo, fecha_emision=f.fecha_emision,
+            doc_contraparte=f.doc_contraparte or "", nombre_contraparte=(f.nombre_contraparte or "")[:200],
+            moneda=f.moneda or "PEN", total=f.total or 0, origen="lc" if f.fuente == FUENTE_LC else "sire",
+            datos={}, estado_consulta=estado,
+        )
+        c.archivos = [CpeArchivo(tipo=t, estado=estado, actualizado_en=_ahora()) for t in ARCHIVOS]
+        db.add(c)
+        nuevos += 1
+    db.flush()
+    return nuevos
+
+
+# ---------------------------------------------------------------- token
+
+def credencial_del_ruc(db: Session, ruc: str) -> tuple[str, str] | None:
+    """Usuario y clave SOL de la empresa con ese RUC cuya clave se valido mas recientemente."""
+    fila = (
+        db.query(CredencialSol)
+        .join(Empresa, Empresa.id == CredencialSol.empresa_id)
+        .join(Tenant, Tenant.id == Empresa.tenant_id)
+        .filter(Empresa.ruc == ruc, Empresa.activo.is_(True), Tenant.activo.is_(True),
+                Empresa.clave_sol_validada_en.isnot(None))
+        .order_by(Empresa.clave_sol_validada_en.desc())
+        .first()
+    )
+    if not fila:
+        return None
+    return fila.usuario_sol, descifrar_clave_sol(fila.clave_cifrada, fila.dek_cifrada)
+
+
+def cliente_del_ruc(db: Session, ruc: str, renovar: bool = False, intentos: int | None = None) -> ClienteCpe:
+    """ClienteCpe con un token vigente (reutiliza el del proceso si no vencio). Lanza ErrorIngreso."""
+    guardado = _tokens.get(ruc)
+    if guardado and not renovar and guardado[1] > time.time():
+        return ClienteCpe(guardado[0], intentos)
+    cred = credencial_del_ruc(db, ruc)
+    if not cred:
+        raise ErrorIngreso("No hay una Clave SOL validada para este RUC")
+    token = obtener_token(ruc, *cred)
+    _tokens[ruc] = (token, time.time() + VIDA_TOKEN_SEG)
+    return ClienteCpe(token, intentos)
+
+
+# ---------------------------------------------------------------- descarga
+
+def _cdr_del_xml(contenido: bytes) -> tuple[bytes, str] | None:
+    """El CDR (R-...xml) que viene dentro del ZIP del XML, en un ZIP propio."""
+    try:
+        with zipfile.ZipFile(io.BytesIO(contenido)) as z:
+            nombres = [n for n in z.namelist() if os.path.basename(n).upper().startswith("R-")]
+            if not nombres:
+                return None
+            base = os.path.basename(nombres[0])
+            salida = io.BytesIO()
+            with zipfile.ZipFile(salida, "w", zipfile.ZIP_DEFLATED) as nuevo:
+                nuevo.writestr(base, z.read(nombres[0]))
+            return salida.getvalue(), os.path.splitext(base)[0] + ".zip"
+    except zipfile.BadZipFile:
+        return None
+
+
+def _guardar(c: CpeComprobante, a: CpeArchivo, contenido: bytes, nombre: str) -> None:
+    referencia = f"cpe/{c.ruc}/{c.periodo}/{c.ruc_emisor}-{c.tipo}-{c.serie}-{c.numero}-{a.tipo}.zip"
+    a.referencia = guardar_bytes(referencia, contenido)
+    a.nombre = (nombre or os.path.basename(referencia))[:200]
+    a.tamano = len(contenido)
+    a.sha256 = hashlib.sha256(contenido).hexdigest()
+    a.estado, a.error = "ok", None
+
+
+def _fallo(obj, e: Exception) -> None:
+    obj.intentos += 1
+    obj.error = str(e)[:500]
+    if isinstance(obj, CpeArchivo):
+        obj.estado = "error"
+    else:
+        obj.estado_consulta = "error"
+
+
+def procesar_comprobante(db: Session, cliente: ClienteCpe, c: CpeComprobante) -> bool:
+    """
+    Baja lo que le falte al comprobante (datos y archivos) y commitea. Deja
+    pasar TokenVencido para que el llamador renueve el permiso. Devuelve True
+    si algo quedo resuelto (bajado o "no existe").
+    """
+    clave = clave_comprobante(c.ruc_emisor, codigo_api(c.tipo, c.serie), c.serie, c.numero, c.rol)
+    ahora = _ahora()
+    avanzo = False
+    if _descargable(c.estado_consulta, c.intentos):
+        try:
+            datos = cliente.comprobante(clave)
+            c.datos = datos
+            c.estado_sunat = str(datos.get("indEstadoCpe") or "")[:4]
+            c.procedencia = str(datos.get("indProcedencia") or "")[:4]
+            c.estado_consulta, c.error, c.consultado_en = "ok", None, ahora
+            avanzo = True
+        except (NoExiste, Antiguo) as e:
+            estado = "antiguo" if isinstance(e, Antiguo) else "no_existe"
+            c.estado_consulta, c.error, c.consultado_en = estado, str(e)[:500], ahora
+            avanzo = True
+            for a in c.archivos:
+                if a.estado != "ok":
+                    a.estado, a.actualizado_en = estado, ahora
+        except TokenVencido:
+            raise
+        except ErrorCpe as e:
+            _fallo(c, e)
+        if c.estado_consulta != "ok":
+            db.commit()
+            return avanzo
+    archivos = {a.tipo: a for a in c.archivos}
+    cdr_del_xml = None
+    for tipo in ARCHIVOS:
+        a = archivos.get(tipo)
+        if a is None or not _descargable(a.estado, a.intentos):
+            continue
+        a.actualizado_en = ahora
+        try:
+            if tipo == "cdr" and cdr_del_xml:
+                _guardar(c, a, *cdr_del_xml)
+                avanzo = True
+                continue
+            contenido, nombre = cliente.archivo(clave, tipo)
+            _guardar(c, a, contenido, nombre)
+            avanzo = True
+            if tipo == "xml":
+                cdr_del_xml = _cdr_del_xml(contenido)
+        except (NoExiste, Antiguo) as e:
+            a.estado, a.error = ("antiguo" if isinstance(e, Antiguo) else "no_existe"), str(e)[:500]
+            avanzo = True
+        except TokenVencido:
+            raise
+        except (ErrorCpe, AlmacenamientoError) as e:
+            _fallo(a, e)
+    db.commit()
+    return avanzo
+
+
+def _pendientes(db: Session, ruc: str | None = None):
+    """Comprobantes con datos o archivos por bajar (no los "a_pedido")."""
+    con_archivos = db.query(CpeArchivo.comprobante_id).filter(
+        or_(CpeArchivo.estado == "pendiente", (CpeArchivo.estado == "error") & (CpeArchivo.intentos < MAX_INTENTOS))
+    )
+    q = db.query(CpeComprobante).filter(
+        CpeComprobante.estado_consulta.in_(("pendiente", "error", "ok")),
+        or_(
+            CpeComprobante.estado_consulta == "pendiente",
+            (CpeComprobante.estado_consulta == "error") & (CpeComprobante.intentos < MAX_INTENTOS),
+            (CpeComprobante.estado_consulta == "ok") & CpeComprobante.id.in_(con_archivos),
+        ),
+    )
+    if ruc:
+        q = q.filter(CpeComprobante.ruc == ruc)
+    return q
+
+
+def procesar_ruc(db: Session, ruc: str, hasta: float) -> dict:
+    """Baja lo pendiente de un RUC hasta el instante `hasta` (time.time())."""
+    from app.queue_conn import redis_conn
+
+    hechos, avances, vistos, cliente = 0, 0, set(), None
+    caidos: dict[str, int] = {}  # emisor -> comprobantes que fallaron del todo en este eslabon
+    try:
+        cliente = cliente_del_ruc(db, ruc)
+        while time.time() < hasta:
+            # Cada comprobante una sola vez por eslabon: lo que fallo espera al siguiente.
+            q = _pendientes(db, ruc)
+            if vistos:
+                q = q.filter(CpeComprobante.id.not_in(vistos))
+            lote = q.order_by(CpeComprobante.fecha_emision.desc()).limit(20).all()
+            if not lote:
+                break
+            for c in lote:
+                if time.time() >= hasta:
+                    break
+                vistos.add(c.id)
+                # Algunos emisores dan 500 siempre (p. ej. las series FV.. de un emisor
+                # grande, 05/12/2026): tras 2 fallas completas, lo demas de ese emisor
+                # espera al siguiente eslabon en vez de gastar 8 intentos cada uno.
+                if caidos.get(c.ruc_emisor, 0) >= 2:
+                    continue
+                try:
+                    avanzo = procesar_comprobante(db, cliente, c)
+                except TokenVencido:
+                    db.rollback()
+                    cliente = cliente_del_ruc(db, ruc, renovar=True)
+                    avanzo = procesar_comprobante(db, cliente, c)
+                hechos += 1
+                avances += int(avanzo)
+                if not avanzo and c.estado_consulta == "error":
+                    caidos[c.ruc_emisor] = caidos.get(c.ruc_emisor, 0) + 1
+                time.sleep(PAUSA_ENTRE_COMPROBANTES_SEG)
+    except (ErrorIngreso, TokenVencido) as e:
+        db.rollback()
+        logger.warning(f"Comprobantes de {ruc}: no se pudo entrar a SUNAT ({e}); se salta unas horas")
+        redis_conn.set(CLAVE_PAUSA.format(ruc=ruc), "1", ex=PAUSA_SIN_INGRESO_SEG)
+        return {"ruc": ruc, "hechos": hechos, "avances": avances, "error": str(e)}
+    logger.info(
+        f"Comprobantes de {ruc}: {hechos} procesados, {avances} resueltos "
+        f"({cliente.llamadas} llamadas, {cliente.fallas} fallas)"
+    )
+    return {"ruc": ruc, "hechos": hechos, "avances": avances, "llamadas": cliente.llamadas, "fallas": cliente.fallas}
+
+
+# ---------------------------------------------------------------- trabajos
+
+def _rucs_con_pendientes(db: Session) -> list[str]:
+    from app.queue_conn import redis_conn
+
+    rucs = [r for (r,) in _pendientes(db).with_entities(CpeComprobante.ruc).distinct().order_by(CpeComprobante.ruc)]
+    return [r for r in rucs if not redis_conn.exists(CLAVE_PAUSA.format(ruc=r))]
+
+
+def procesar_pendientes() -> dict:
+    """Un eslabon de la cadena: trabaja PRESUPUESTO_SEG y, si queda algo, encola el siguiente."""
+    from app.queue_conn import cola_comprobantes, redis_conn
+
+    hasta = time.time() + PRESUPUESTO_SEG
+    redis_conn.set(CLAVE_CADENA, "1", ex=VIDA_CADENA_SEG)
+    db = SessionLocal()
+    resultados = []
+    try:
+        for ruc in _rucs_con_pendientes(db):
+            if time.time() >= hasta:
+                break
+            resultados.append(procesar_ruc(db, ruc, hasta))
+        # Si en todo el eslabon no se resolvio nada (SUNAT caida o solo emisores que
+        # fallan siempre), la cadena para hasta la proxima madrugada.
+        queda = bool(_rucs_con_pendientes(db)) and any(r.get("avances") for r in resultados)
+    except Exception:
+        redis_conn.delete(CLAVE_CADENA)
+        raise
+    finally:
+        db.close()
+    if queda:
+        redis_conn.set(CLAVE_CADENA, "1", ex=VIDA_CADENA_SEG)
+        cola_comprobantes.enqueue(procesar_pendientes, job_timeout=PRESUPUESTO_SEG + 5 * 60)
+    else:
+        redis_conn.delete(CLAVE_CADENA)
+    return {"rucs": resultados, "sigue": queda}
+
+
+def iniciar_cadena() -> bool:
+    """Encola procesar_pendientes si no hay ya una cadena viva. True si la encolo."""
+    from app.queue_conn import cola_comprobantes, redis_conn
+
+    if not redis_conn.set(CLAVE_CADENA, "1", nx=True, ex=VIDA_CADENA_SEG):
+        return False
+    cola_comprobantes.enqueue(procesar_pendientes, job_timeout=PRESUPUESTO_SEG + 5 * 60)
+    return True
+
+
+def rucs_con_comprobantes(db: Session, desde_periodo: str) -> list[str]:
+    """RUC con clave validada que tienen comprobantes del SIRE o LC desde ese periodo."""
+    return sorted({
+        r for (r,) in db.query(Empresa.ruc)
+        .join(Tenant, Tenant.id == Empresa.tenant_id)
+        .join(LiquidacionComprobante, LiquidacionComprobante.empresa_id == Empresa.id)
+        .filter(Empresa.activo.is_(True), Tenant.activo.is_(True), Empresa.clave_sol_validada_en.isnot(None),
+                LiquidacionComprobante.periodo >= desde_periodo)
+        .distinct()
+    })
+
+
+def encolar_descargas(rucs: list[str] | None = None, desde_periodo: str | None = None) -> dict:
+    """Actualiza la lista de los RUC y arranca la cadena. Sin rucs: todos los de los ultimos MESES_NOCTURNO meses."""
+    desde = desde_periodo or _periodo_desde(MESES_NOCTURNO)
+    db = SessionLocal()
+    try:
+        rucs = rucs or rucs_con_comprobantes(db, desde)
+        nuevos = 0
+        for ruc in rucs:
+            nuevos += sincronizar_lista(db, ruc, desde)
+        db.commit()
+        pendientes = _pendientes(db).filter(CpeComprobante.ruc.in_(rucs)).count() if rucs else 0
+    finally:
+        db.close()
+    encolada = iniciar_cadena() if pendientes else False
+    return {"rucs": len(rucs), "desde": desde, "nuevos": nuevos, "pendientes": pendientes, "cadena_encolada": encolada}
+
+
+def encolar_descargas_nocturnas() -> dict:
+    return encolar_descargas()
+
+
+# ---------------------------------------------------------------- a pedido
+
+def descargar_a_pedido(db: Session, comprobante: CpeComprobante) -> CpeComprobante:
+    """
+    Baja ya lo que le falte a un comprobante (tambien una boleta "a_pedido" y
+    lo que quedo en error). Lanza ErrorIngreso si no se pudo entrar a SUNAT.
+    """
+    if comprobante.estado_consulta in ("a_pedido", "error"):
+        comprobante.estado_consulta, comprobante.intentos = "pendiente", 0
+    for a in comprobante.archivos:
+        if a.estado in ("a_pedido", "error"):
+            a.estado, a.intentos = "pendiente", 0
+    db.commit()
+    cliente = cliente_del_ruc(db, comprobante.ruc, intentos=INTENTOS_A_PEDIDO)
+    try:
+        procesar_comprobante(db, cliente, comprobante)
+    except TokenVencido:
+        db.rollback()
+        cliente = cliente_del_ruc(db, comprobante.ruc, renovar=True, intentos=INTENTOS_A_PEDIDO)
+        procesar_comprobante(db, cliente, comprobante)
+    db.refresh(comprobante)
+    return comprobante

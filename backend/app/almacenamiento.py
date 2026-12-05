@@ -129,6 +129,25 @@ def guardar_documento_bytes(contenido: bytes, empresa_id: str, mensaje_id: str) 
         raise AlmacenamientoError(f"No se pudo guardar el documento: {e}") from e
 
 
+def guardar_bytes(referencia: str, contenido: bytes) -> str:
+    """
+    Guarda contenido en la referencia (ruta relativa, p. ej. "cpe/{ruc}/...")
+    del almacenamiento: local (bajo LOCAL_BASE_DIR) o S3/R2 (como clave del
+    objeto). Devuelve la misma referencia, que se lee con leer_documento().
+    """
+    try:
+        if MODO == "s3":
+            _cliente().put_object(Bucket=S3_BUCKET, Key=referencia, Body=contenido)
+        else:
+            ruta = os.path.join(LOCAL_BASE_DIR, referencia)
+            os.makedirs(os.path.dirname(ruta), exist_ok=True)
+            with open(ruta, "wb") as salida:
+                salida.write(contenido)
+        return referencia
+    except Exception as e:
+        raise AlmacenamientoError(f"No se pudo guardar el archivo: {e}") from e
+
+
 def leer_documento(referencia: str) -> bytes:
     """Devuelve los bytes del PDF para servirlo por la API. Lanza AlmacenamientoError si no existe o falla la lectura."""
     try:

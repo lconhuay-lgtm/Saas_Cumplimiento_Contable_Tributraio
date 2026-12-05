@@ -1431,3 +1431,81 @@ class EmpresaAcceso(Base):
     )
     usuario_id: Mapped[str] = mapped_column(UUID(as_uuid=False), ForeignKey("usuarios.id"), nullable=False, index=True)
     creado_en: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now, nullable=False)
+
+
+class CpeComprobante(Base):
+    """
+    Un comprobante electronico (factura, boleta, nota, liquidacion de compra)
+    de un RUC, con sus datos completos de la Nueva Consulta de comprobantes
+    de pago de SUNAT (11.38, app/cpe_sunat.py). Se guarda UNA vez por RUC, no
+    por empresa: si la misma empresa esta en dos estudios, los dos ven la
+    misma fila (Fase 0, datos por RUC). La lista sale del SIRE y de las
+    liquidaciones de compra ya leidas (app/cpe.py::sincronizar_lista).
+
+    rol: "emitido" (ruc_emisor == ruc) | "recibido". libro: "RVIE" (ventas) |
+    "RCE" (compras): una liquidacion de compra la emite la propia empresa pero
+    va en compras. numero sin ceros a la izquierda. estado_consulta: de los
+    datos (pendiente | ok | no_existe | antiguo | error | a_pedido); "antiguo": SUNAT lo
+    entrega solo por pedido en "Descarga de Resultados" (codError 112).
+    """
+    __tablename__ = "cpe_comprobantes"
+    __table_args__ = (
+        UniqueConstraint("ruc", "ruc_emisor", "tipo", "serie", "numero", name="uq_cpe_comprobante"),
+    )
+
+    id: Mapped[str] = mapped_column(UUID(as_uuid=False), primary_key=True, default=_uuid)
+    ruc: Mapped[str] = mapped_column(String(11), nullable=False, index=True)
+    rol: Mapped[str] = mapped_column(String(10), nullable=False)
+    libro: Mapped[str] = mapped_column(String(4), nullable=False)
+    ruc_emisor: Mapped[str] = mapped_column(String(11), nullable=False)
+    tipo: Mapped[str] = mapped_column(String(4), nullable=False)
+    serie: Mapped[str] = mapped_column(String(20), nullable=False)
+    numero: Mapped[str] = mapped_column(String(20), nullable=False)
+    periodo: Mapped[str] = mapped_column(String(7), nullable=False, index=True)
+    fecha_emision: Mapped[date | None] = mapped_column(Date, nullable=True)
+    doc_contraparte: Mapped[str] = mapped_column(String(15), nullable=False, default="")
+    nombre_contraparte: Mapped[str] = mapped_column(String(200), nullable=False, default="")
+    moneda: Mapped[str] = mapped_column(String(3), nullable=False, default="PEN")
+    total: Mapped[float] = mapped_column(Float, nullable=False, default=0)
+    origen: Mapped[str] = mapped_column(String(12), nullable=False, default="sire")  # sire | lc
+    estado_sunat: Mapped[str] = mapped_column(String(4), nullable=False, default="")  # 0 activo, 1 baja, 2 anulado
+    procedencia: Mapped[str] = mapped_column(String(4), nullable=False, default="")  # 1 portal, 3 OSE...
+    datos: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
+    estado_consulta: Mapped[str] = mapped_column(String(12), nullable=False, default="pendiente", index=True)
+    intentos: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    error: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    creado_en: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now, nullable=False)
+    consultado_en: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    archivos: Mapped[list["CpeArchivo"]] = relationship(
+        back_populates="comprobante", cascade="all, delete-orphan", order_by="CpeArchivo.tipo"
+    )
+
+
+class CpeArchivo(Base):
+    """
+    Un archivo de un CpeComprobante: "pdf", "xml" (el ZIP de SUNAT con el XML
+    firmado y, casi siempre, el CDR) o "cdr". referencia: donde quedo en el
+    almacenamiento (app/almacenamiento.py, local o S3/R2), tal como lo
+    entrego SUNAT (ZIP). estado: pendiente | ok | no_existe (SUNAT no lo tiene,
+    p. ej. el CDR de lo emitido en su portal) | error | a_pedido (boletas de
+    venta: solo se bajan cuando alguien las pide).
+    """
+    __tablename__ = "cpe_archivos"
+    __table_args__ = (UniqueConstraint("comprobante_id", "tipo", name="uq_cpe_archivo"),)
+
+    id: Mapped[str] = mapped_column(UUID(as_uuid=False), primary_key=True, default=_uuid)
+    comprobante_id: Mapped[str] = mapped_column(
+        UUID(as_uuid=False), ForeignKey("cpe_comprobantes.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    tipo: Mapped[str] = mapped_column(String(4), nullable=False)
+    estado: Mapped[str] = mapped_column(String(12), nullable=False, default="pendiente", index=True)
+    referencia: Mapped[str | None] = mapped_column(String(300), nullable=True)
+    nombre: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    tamano: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    sha256: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    intentos: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    error: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    actualizado_en: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now, nullable=False)
+
+    comprobante: Mapped[CpeComprobante] = relationship(back_populates="archivos")
