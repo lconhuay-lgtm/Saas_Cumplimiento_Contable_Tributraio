@@ -115,12 +115,13 @@ def test_la_lista_sale_del_sire_una_vez_por_ruc(client, db_session):
     _cargar_sire(db_session, a)
     _cargar_sire(db_session, b)
 
-    assert cpe.sincronizar_lista(db_session, RUC) == 5
+    assert cpe.sincronizar_lista(db_session, RUC) == 7
     assert cpe.sincronizar_lista(db_session, RUC) == 0
     db_session.commit()
     filas = {(c.libro, c.tipo, c.serie, c.numero): c for c in db_session.query(CpeComprobante).all()}
     assert set(filas) == {("RVIE", "01", "F001", "303"), ("RVIE", "03", "B001", "5"), ("RVIE", "07", "BC01", "2"),
-                          ("RCE", "01", "F002", "7066"), ("RCE", "04", "E001", "488")}
+                          ("RCE", "01", "F002", "7066"), ("RCE", "04", "E001", "488"),
+                          ("RCE", "01", "E001", "9"), ("RCE", "02", "E001", "1")}
     factura = filas[("RVIE", "01", "F001", "303")]
     assert (factura.rol, factura.ruc_emisor, factura.estado_consulta) == ("emitido", RUC, "pendiente")
     compra = filas[("RCE", "01", "F002", "7066")]
@@ -132,6 +133,10 @@ def test_la_lista_sale_del_sire_una_vez_por_ruc(client, db_session):
         assert filas[k].estado_consulta == "a_pedido"
         assert {a.estado for a in filas[k].archivos} == {"a_pedido"}
     assert sorted(a.tipo for a in factura.archivos) == ["cdr", "pdf", "xml"]
+    # Lo que SUNAT no entrega (emisor sin RUC, recibo por honorarios...) queda para sustento manual.
+    for k in (("RCE", "01", "E001", "9"), ("RCE", "02", "E001", "1")):
+        assert filas[k].estado_consulta == "manual"
+        assert [(a.tipo, a.estado) for a in filas[k].archivos] == [("pdf", "manual")]
 
 
 def test_descarga_datos_y_archivos_con_el_cdr_del_xml(client, db_session, disco):
@@ -262,7 +267,7 @@ def test_pantalla_solo_con_clave_validada_y_boleta_a_pedido(client, db_session, 
     # El otro estudio con el mismo RUC no ve nada hasta que su clave entre bien.
     assert client.get(f"/empresas/{b}/comprobantes?periodo=2026-11", headers=hb).status_code == 403
     _validar(db_session, b)
-    assert len(client.get(f"/empresas/{b}/comprobantes?periodo=2026-11", headers=hb).json()["comprobantes"]) == 5
+    assert len(client.get(f"/empresas/{b}/comprobantes?periodo=2026-11", headers=hb).json()["comprobantes"]) == 7
     # Un estudio sin esa empresa: 404.
     boleta = lista[0]["id"]
     assert client.get(f"/empresas/{a}/comprobantes/{boleta}", headers=hc).status_code == 404
@@ -303,7 +308,7 @@ def test_cadena_nocturna(client, db_session, disco, monkeypatch):
     db_session.commit()
 
     r = cpe.encolar_descargas_nocturnas()
-    assert (r["rucs"], r["nuevos"], r["pendientes"], r["cadena_encolada"]) == (1, 5, 3, True)
+    assert (r["rucs"], r["nuevos"], r["pendientes"], r["cadena_encolada"]) == (1, 7, 3, True)
     assert cola_comprobantes.count == 1
     assert cpe.encolar_descargas_nocturnas()["cadena_encolada"] is False  # ya hay una cadena viva
 
@@ -434,7 +439,7 @@ def test_zip_del_mes_y_bajar_lo_que_falta(client, db_session, disco, monkeypatch
     # Factura emitida (F001) y la LC sin PDF: cada archivo una vez, el CDR del XML no se repite.
     assert nombres == ["Compras/R-c.xml", "Compras/c.xml", "Ventas/R-c.xml", "Ventas/c.pdf", "Ventas/c.xml",
                        "resumen.csv"]
-    assert len(resumen) == 1 + 5 and any(";F002;7066;" in f and f.endswith(";no_existe;no_existe;no_existe")
+    assert len(resumen) == 1 + 7 and any(";F002;7066;" in f and f.endswith(";no_existe;no_existe;no_existe")
                                          for f in resumen)
     r = client.get(f"{base}/zip?periodo=2026-11&libro=RCE", headers=ha)
     assert r.status_code == 200 and "compras" in r.headers["content-disposition"]
@@ -466,9 +471,46 @@ def test_panel_del_modulo_comprobantes(client, db_session, disco, monkeypatch):
     (fila,) = r.json()["empresas"]
     assert fila["empresa_id"] == a and fila["clave_validada"] is True
     # F001 listo; boleta y nota de boleta a pedido; F002 no esta en SUNAT; la LC por bajar.
-    assert (fila["total"], fila["listos"], fila["a_pedido"], fila["sin_sunat"], fila["por_bajar"]) == (5, 1, 2, 1, 1)
+    assert (fila["total"], fila["listos"], fila["a_pedido"], fila["sin_sunat"], fila["por_bajar"]) == (7, 1, 2, 1, 1)
+    assert fila["sin_sustento"] == 2
 
     # Otro estudio con el mismo RUC y la clave sin validar: ve la empresa, pero sin cifras.
     (otra,) = client.get("/comprobantes/resumen?periodo=2026-11", headers=hb).json()["empresas"]
     assert otra["empresa_id"] == b and otra["clave_validada"] is False and otra["total"] == 0
     assert client.get("/comprobantes/resumen?periodo=2026-13x", headers=ha).status_code == 422
+
+
+def test_sustento_manual_adjuntar_y_quitar(client, db_session, disco, monkeypatch):
+    a, ha = _empresa(client, db_session)
+    _cargar_sire(db_session, a)
+    base = f"/empresas/{a}/comprobantes"
+    lista = client.get(f"{base}?periodo=2026-11&libro=RCE", headers=ha).json()["comprobantes"]
+    rh = next(c for c in lista if c["tipo"] == "02")
+    factura = next(c for c in lista if c["serie"] == "F002")
+    assert rh["estado_consulta"] == "manual" and rh["puede_adjuntar"] is True
+    assert factura["puede_adjuntar"] is False  # su PDF lo da SUNAT
+
+    # Un manual no se pide a SUNAT.
+    assert client.post(f"{base}/{rh['id']}/descargar", headers=ha).status_code == 400
+    # Solo PDF, JPG o PNG.
+    r = client.post(f"{base}/{rh['id']}/adjunto", headers=ha, files={"archivo": ("nota.txt", b"hola", "text/plain")})
+    assert r.status_code == 400 and "PDF" in r.json()["detail"]
+    assert client.post(f"{base}/{factura['id']}/adjunto", headers=ha,
+                       files={"archivo": ("f.pdf", b"%PDF-1.4 x", "application/pdf")}).status_code == 400
+
+    r = client.post(f"{base}/{rh['id']}/adjunto", headers=ha, files={"archivo": ("recibo.pdf", b"%PDF-1.4 rh", "application/pdf")})
+    assert r.status_code == 200, r.text
+    (pdf,) = r.json()["archivos"]
+    assert (pdf["estado"], pdf["adjunto"]) == ("ok", True) and r.json()["puede_adjuntar"] is True
+    r = client.get(f"{base}/{rh['id']}/archivos/pdf?suelto=true", headers=ha)
+    assert r.headers["content-type"] == "application/pdf" and r.content == b"%PDF-1.4 rh"
+    # Entra al ZIP del mes y al panel como completo.
+    r = client.get(f"{base}/zip?periodo=2026-11", headers=ha)
+    with zipfile.ZipFile(io.BytesIO(r.content)) as z:
+        assert f"Compras/{PROVEEDOR}-02-E001-1.pdf" in z.namelist()
+    (fila,) = client.get("/comprobantes/resumen?periodo=2026-11", headers=ha).json()["empresas"]
+    assert (fila["listos"], fila["sin_sustento"]) == (1, 1)
+
+    r = client.delete(f"{base}/{rh['id']}/adjunto", headers=ha)
+    assert r.status_code == 200 and r.json()["archivos"][0]["estado"] == "manual"
+    assert client.delete(f"{base}/{rh['id']}/adjunto", headers=ha).status_code == 400

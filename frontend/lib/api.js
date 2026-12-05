@@ -451,6 +451,14 @@ export const api = {
     apiFetch(`/empresas/${empresaId}/comprobantes/${comprobanteId}`),
   descargarComprobanteAhora: (empresaId, comprobanteId) =>
     apiFetch(`/empresas/${empresaId}/comprobantes/${comprobanteId}/descargar`, { method: "POST" }),
+  /** Sustento manual (DAM, tickets, papel...): PDF, JPG o PNG de hasta 10 MB. */
+  adjuntarComprobante: (empresaId, comprobanteId, archivo) => {
+    const formData = new FormData();
+    formData.append("archivo", archivo);
+    return apiFetch(`/empresas/${empresaId}/comprobantes/${comprobanteId}/adjunto`, { method: "POST", body: formData });
+  },
+  quitarAdjuntoComprobante: (empresaId, comprobanteId) =>
+    apiFetch(`/empresas/${empresaId}/comprobantes/${comprobanteId}/adjunto`, { method: "DELETE" }),
   bajarComprobantesQueFaltan: (empresaId, periodo) =>
     apiFetch(`/empresas/${empresaId}/comprobantes/bajar?periodo=${periodo}`, { method: "POST" }),
   /** Blob URL del PDF, XML o CDR suelto (sacado del ZIP de SUNAT). Llamar URL.revokeObjectURL al terminar. */

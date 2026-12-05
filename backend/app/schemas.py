@@ -1543,6 +1543,7 @@ class CpeArchivoItem(BaseModel):
     estado: str  # pendiente | ok | no_existe | antiguo | error | a_pedido
     nombre: str | None = None
     tamano: int | None = None
+    adjunto: bool = False  # lo subio el estudio (sustento manual), no vino de SUNAT
 
 
 class CpeComprobanteItem(BaseModel):
@@ -1566,6 +1567,7 @@ class CpeComprobanteItem(BaseModel):
     error: str | None = None
     archivos: list[CpeArchivoItem]
     detalle: dict | None = None  # solo en el detalle: cpe.detalle_de (emisor, items, totales...)
+    puede_adjuntar: bool = False  # SUNAT no da su PDF: el estudio puede adjuntar el sustento
 
 
 class CpeListaRespuesta(BaseModel):
@@ -1594,6 +1596,7 @@ class CpePanelEmpresa(BaseModel):
     por_bajar: int = 0
     a_pedido: int = 0
     sin_sunat: int = 0
+    sin_sustento: int = 0  # manuales (DAM, tickets, papel...) sin PDF adjunto
     sin_ingreso: bool = False
 
 

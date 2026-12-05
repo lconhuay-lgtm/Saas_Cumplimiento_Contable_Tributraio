@@ -93,14 +93,19 @@ def _descargable(estado: str, intentos: int) -> bool:
 
 def sincronizar_lista(db: Session, ruc: str, desde_periodo: str | None = None) -> int:
     """
-    Crea los CpeComprobante (con sus 3 CpeArchivo) que falten para el RUC a
-    partir del SIRE y las liquidaciones de compra de cualquier empresa con ese
-    RUC. No commitea. Devuelve cuantos creo.
+    Crea los CpeComprobante que falten para el RUC a partir del SIRE y las
+    liquidaciones de compra de cualquier empresa con ese RUC. No commitea.
+    Devuelve cuantos creo.
+
+    Todos los comprobantes del SIRE entran a la lista. Los que SUNAT entrega
+    (TIPOS, con RUC del emisor) llevan sus 3 archivos por bajar; los demas
+    (DAM, tickets, recibos de servicios publicos, papel, emisor sin RUC)
+    quedan "manual": su sustento es un PDF que adjunta el estudio.
     """
     q = (
         db.query(LiquidacionComprobante)
         .join(Empresa, Empresa.id == LiquidacionComprobante.empresa_id)
-        .filter(Empresa.ruc == ruc, LiquidacionComprobante.tipo_comprobante.in_(TIPOS))
+        .filter(Empresa.ruc == ruc)
     )
     if desde_periodo:
         q = q.filter(LiquidacionComprobante.periodo >= desde_periodo)
@@ -112,27 +117,35 @@ def sincronizar_lista(db: Session, ruc: str, desde_periodo: str | None = None) -
     }
     nuevos = 0
     for f in q.all():
-        tipo, serie, numero = f.tipo_comprobante, (f.serie or "").strip().upper(), _numero(f.numero)
+        tipo = (f.tipo_comprobante or "").strip() or "00"
+        serie, numero = (f.serie or "").strip().upper() or "-", _numero(f.numero)
+        doc = (f.doc_contraparte or "").strip()
+        electronico = tipo in TIPOS
         if f.libro == "RVIE" or tipo == "04":  # la liquidacion de compra la emite el comprador
             emisor = ruc
+        elif len(doc) == 11 and doc.isdigit():
+            emisor = doc
         else:
-            emisor = (f.doc_contraparte or "").strip()
-            if len(emisor) != 11 or not emisor.isdigit():
-                continue  # sin RUC no hay comprobante electronico que consultar
+            emisor, electronico = doc[:11], False  # sin RUC no hay comprobante electronico que consultar
         clave = (emisor, tipo, serie, numero)
-        if not serie or not numero or clave in vistos:
+        if not numero or clave in vistos:
             continue
         vistos.add(clave)
-        a_pedido = f.libro == "RVIE" and _es_de_boleta(tipo, serie)
-        estado = "a_pedido" if a_pedido else "pendiente"
+        if not electronico:
+            estado = "manual"
+        elif f.libro == "RVIE" and _es_de_boleta(tipo, serie):
+            estado = "a_pedido"
+        else:
+            estado = "pendiente"
         c = CpeComprobante(
             ruc=ruc, rol="emitido" if emisor == ruc else "recibido", libro=f.libro, ruc_emisor=emisor,
             tipo=tipo, serie=serie, numero=numero, periodo=f.periodo, fecha_emision=f.fecha_emision,
-            doc_contraparte=f.doc_contraparte or "", nombre_contraparte=(f.nombre_contraparte or "")[:200],
+            doc_contraparte=doc, nombre_contraparte=(f.nombre_contraparte or "")[:200],
             moneda=f.moneda or "PEN", total=f.total or 0, origen="lc" if f.fuente == FUENTE_LC else "sire",
             datos={}, estado_consulta=estado,
         )
-        c.archivos = [CpeArchivo(tipo=t, estado=estado, actualizado_en=_ahora()) for t in ARCHIVOS]
+        tipos_archivo = ("pdf",) if estado == "manual" else ARCHIVOS
+        c.archivos = [CpeArchivo(tipo=t, estado=estado, actualizado_en=_ahora()) for t in tipos_archivo]
         db.add(c)
         nuevos += 1
     db.flush()
@@ -638,12 +651,12 @@ def archivo_suelto(contenido: bytes, tipo: str) -> tuple[bytes, str] | None:
 def resumen_por_ruc(db: Session, rucs: list[str], periodo: str) -> dict[str, dict]:
     """
     Panel del modulo Comprobantes: por RUC, cuantos comprobantes del mes hay y
-    en que situacion (las mismas de la pantalla): listos, por_bajar, a_pedido y
-    sin_sunat. Solo lee.
+    en que situacion (las mismas de la pantalla): listos, por_bajar, a_pedido,
+    sin_sunat y sin_sustento (manuales sin PDF adjunto). Solo lee.
     """
     if not rucs:
         return {}
-    vacio = {"total": 0, "listos": 0, "por_bajar": 0, "a_pedido": 0, "sin_sunat": 0}
+    vacio = {"total": 0, "listos": 0, "por_bajar": 0, "a_pedido": 0, "sin_sunat": 0, "sin_sustento": 0}
     resultado = {r: dict(vacio) for r in rucs}
     del_mes = db.query(CpeComprobante).filter(CpeComprobante.ruc.in_(rucs), CpeComprobante.periodo == periodo)
     incompletos = dict(
@@ -666,6 +679,8 @@ def resumen_por_ruc(db: Session, rucs: list[str], periodo: str) -> dict[str, dic
         fila["total"] += n
         if estado == "a_pedido":
             fila["a_pedido"] += n
+        elif estado == "manual":
+            fila["sin_sustento"] += n
         elif estado in ("no_existe", "antiguo"):
             fila["sin_sunat"] += n
         elif estado == "ok":
@@ -675,4 +690,77 @@ def resumen_por_ruc(db: Session, rucs: list[str], periodo: str) -> dict[str, dic
     for ruc, n in incompletos.items():
         resultado[ruc]["listos"] -= n
         resultado[ruc]["por_bajar"] += n
+    con_adjunto = dict(
+        del_mes.filter(
+            CpeComprobante.estado_consulta == "manual",
+            CpeComprobante.id.in_(
+                db.query(CpeArchivo.comprobante_id).filter(CpeArchivo.tipo == "pdf", CpeArchivo.estado == "ok")
+            ),
+        )
+        .with_entities(CpeComprobante.ruc, func.count(CpeComprobante.id))
+        .group_by(CpeComprobante.ruc)
+        .all()
+    )
+    for ruc, n in con_adjunto.items():
+        resultado[ruc]["sin_sustento"] -= n
+        resultado[ruc]["listos"] += n
     return resultado
+
+
+# ---------------------------------------------------------------- sustento manual
+
+TIPOS_ADJUNTO = {b"%PDF": ".pdf", b"\xff\xd8\xff": ".jpg", b"\x89PNG": ".png"}
+MAX_ADJUNTO = 10 * 1024 * 1024
+
+
+class AdjuntoInvalido(ValueError):
+    pass
+
+
+def es_adjunto(a: CpeArchivo) -> bool:
+    """El archivo lo subio el estudio (no vino de SUNAT)."""
+    return bool(a.referencia and "/manual/" in a.referencia)
+
+
+def puede_adjuntar(c: CpeComprobante) -> bool:
+    """Se adjunta el sustento cuando SUNAT no lo da: manuales, "no existe" o antiguos, o para cambiar un adjunto."""
+    pdf = next((a for a in c.archivos if a.tipo == "pdf"), None)
+    if pdf is not None and pdf.estado == "ok":
+        return es_adjunto(pdf)
+    return c.estado_consulta in ("manual", "no_existe", "antiguo") or (pdf is not None and pdf.estado in ("no_existe", "antiguo"))
+
+
+def guardar_adjunto(db: Session, c: CpeComprobante, contenido: bytes) -> CpeArchivo:
+    """Guarda el PDF (o la imagen) que sustenta el comprobante como su archivo "pdf" y commitea."""
+    if not puede_adjuntar(c):
+        raise AdjuntoInvalido("Este comprobante ya tiene el PDF que entrega SUNAT.")
+    if not contenido:
+        raise AdjuntoInvalido("El archivo está vacío.")
+    if len(contenido) > MAX_ADJUNTO:
+        raise AdjuntoInvalido("El archivo pasa de 10 MB.")
+    ext = next((e for firma, e in TIPOS_ADJUNTO.items() if contenido.startswith(firma)), None)
+    if not ext:
+        raise AdjuntoInvalido("Solo se aceptan PDF, JPG o PNG.")
+    pdf = next((a for a in c.archivos if a.tipo == "pdf"), None)
+    if pdf is None:
+        pdf = CpeArchivo(tipo="pdf", estado="manual")
+        c.archivos.append(pdf)
+    base = f"{c.ruc_emisor or c.doc_contraparte or 'sin-doc'}-{c.tipo}-{c.serie}-{c.numero}"
+    pdf.referencia = guardar_bytes(f"cpe/{c.ruc}/{c.periodo}/manual/{base}{ext}", contenido)
+    pdf.nombre = f"{base}{ext}"[:200]
+    pdf.tamano = len(contenido)
+    pdf.sha256 = hashlib.sha256(contenido).hexdigest()
+    pdf.estado, pdf.error, pdf.intentos, pdf.actualizado_en = "ok", None, 0, _ahora()
+    db.commit()
+    return pdf
+
+
+def quitar_adjunto(db: Session, c: CpeComprobante) -> None:
+    """Quita el sustento adjuntado (el archivo queda en el disco; deja de mostrarse)."""
+    pdf = next((a for a in c.archivos if a.tipo == "pdf"), None)
+    if pdf is None or not es_adjunto(pdf):
+        raise AdjuntoInvalido("Este comprobante no tiene un PDF adjuntado por el estudio.")
+    vuelve = c.estado_consulta if c.estado_consulta in ("manual", "no_existe", "antiguo") else "no_existe"
+    pdf.estado, pdf.referencia, pdf.nombre, pdf.tamano, pdf.sha256 = vuelve, None, None, None, None
+    pdf.actualizado_en = _ahora()
+    db.commit()

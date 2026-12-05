@@ -65,18 +65,19 @@ function PanelComprobantes() {
     if (!datos) return [];
     const q = busqueda.trim().toLowerCase();
     return datos.empresas.filter(
-      (e) => (!soloPendientes || e.por_bajar > 0) && (!q || `${e.razon_social} ${e.ruc}`.toLowerCase().includes(q)),
+      (e) => (!soloPendientes || e.por_bajar > 0 || e.sin_sustento > 0) && (!q || `${e.razon_social} ${e.ruc}`.toLowerCase().includes(q)),
     );
   }, [datos, busqueda, soloPendientes]);
 
   const totales = useMemo(() => {
-    const t = { conComprobantes: 0, total: 0, listos: 0, porBajar: 0, sinClave: 0 };
+    const t = { conComprobantes: 0, total: 0, listos: 0, porBajar: 0, sinSustento: 0, sinClave: 0 };
     (datos?.empresas || []).forEach((e) => {
       if (!e.clave_validada) t.sinClave += 1;
       if (e.total) t.conComprobantes += 1;
       t.total += e.total;
       t.listos += e.listos;
       t.porBajar += e.por_bajar;
+      t.sinSustento += e.sin_sustento || 0;
     });
     return t;
   }, [datos]);
@@ -86,6 +87,7 @@ function PanelComprobantes() {
     ["Comprobantes del mes", String(totales.total), "text-ink", "facturas, boletas, notas y liquidaciones"],
     ["Completos", String(totales.listos), "text-emerald-700", "con PDF, XML y CDR bajados"],
     ["Por bajar", String(totales.porBajar), "text-amber-700", datos?.bajando ? "se están bajando ahora" : "se bajan cada madrugada"],
+    ["Sin sustento", String(totales.sinSustento), "text-amber-700", "SUNAT no los entrega: adjuntar PDF"],
     ["Sin Clave SOL validada", String(totales.sinClave), "text-slate-700", "no muestran sus comprobantes"],
   ];
 
@@ -116,7 +118,7 @@ function PanelComprobantes() {
 
         {datos && (
           <>
-            <div className="mt-6 grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
+            <div className="mt-6 grid gap-3 sm:grid-cols-2 lg:grid-cols-6">
               {cifras.map(([titulo, valor, tono, nota]) => (
                 <div key={titulo} className="rounded-xl border border-slate-200 bg-white p-4">
                   <div className="text-xs font-semibold text-slate-500">{titulo}</div>
@@ -136,7 +138,7 @@ function PanelComprobantes() {
               />
               <label className="flex items-center gap-2 text-sm text-slate-600">
                 <input type="checkbox" checked={soloPendientes} onChange={(e) => setSoloPendientes(e.target.checked)} />
-                Solo con comprobantes por bajar
+                Solo con algo pendiente
               </label>
             </div>
 
@@ -150,6 +152,7 @@ function PanelComprobantes() {
                     <th className="px-4 py-3 text-right">Por bajar</th>
                     <th className="px-4 py-3 text-right">Boletas a pedido</th>
                     <th className="px-4 py-3 text-right">No están en SUNAT</th>
+                    <th className="px-4 py-3 text-right">Sin sustento</th>
                     <th className="px-4 py-3" />
                   </tr>
                 </thead>
@@ -167,14 +170,14 @@ function PanelComprobantes() {
                           <div className="text-xs text-slate-500">RUC {e.ruc}</div>
                         </td>
                         {!e.clave_validada ? (
-                          <td colSpan={5} className="px-4 py-2.5">
+                          <td colSpan={6} className="px-4 py-2.5">
                             <span className="inline-flex items-center gap-1 rounded-full bg-slate-100 px-2.5 py-0.5 text-xs font-semibold text-slate-600">
                               <Lock size={11} strokeWidth={2} />
                               Clave SOL sin validar
                             </span>
                           </td>
                         ) : !e.total ? (
-                          <td colSpan={5} className="px-4 py-2.5 text-xs text-slate-500">
+                          <td colSpan={6} className="px-4 py-2.5 text-xs text-slate-500">
                             Sin comprobantes de este mes todavía: se preparan al abrir la empresa o en la descarga de la madrugada.
                           </td>
                         ) : (
@@ -193,6 +196,9 @@ function PanelComprobantes() {
                             </td>
                             <td className="px-4 py-2.5 text-right tabular-nums text-slate-600">{e.a_pedido}</td>
                             <td className="px-4 py-2.5 text-right tabular-nums text-slate-600">{e.sin_sunat}</td>
+                            <td className={`px-4 py-2.5 text-right tabular-nums ${e.sin_sustento ? "font-semibold text-amber-700" : "text-slate-400"}`}>
+                              {e.sin_sustento}
+                            </td>
                           </>
                         )}
                         <td className="px-4 py-2.5 text-right">
@@ -204,7 +210,7 @@ function PanelComprobantes() {
                   })}
                   {!visibles.length && (
                     <tr>
-                      <td colSpan={7} className="px-4 py-6 text-center text-sm text-slate-500">No hay empresas para mostrar.</td>
+                      <td colSpan={8} className="px-4 py-6 text-center text-sm text-slate-500">No hay empresas para mostrar.</td>
                     </tr>
                   )}
                 </tbody>

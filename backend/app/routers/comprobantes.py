@@ -5,11 +5,14 @@ son por RUC (app/cpe.py): una empresa ve los de su RUC solo si su Clave SOL ya
 entro bien a SUNAT (Empresa.clave_sol_validada_en, Fase 0), aunque los haya
 bajado la clave de otro estudio.
 """
+import io
+import mimetypes
 import os
 import re
 import tempfile
+import zipfile
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile, status
 from fastapi.responses import FileResponse, Response
 from sqlalchemy.orm import Session
 from starlette.background import BackgroundTask
@@ -17,8 +20,9 @@ from starlette.background import BackgroundTask
 from app.acceso import filtrar_empresas_visibles, obtener_empresa_visible
 from app.almacenamiento import AlmacenamientoError, leer_documento
 from app.cpe import (
-    CLAVE_CADENA, CLAVE_PAUSA, archivo_suelto, avance_del_mes, descargar_a_pedido, detalle_de, pedir_lo_que_falta,
-    resumen_por_ruc, sincronizar_lista, zip_del_mes,
+    CLAVE_CADENA, CLAVE_PAUSA, MAX_ADJUNTO, AdjuntoInvalido, archivo_suelto, avance_del_mes, descargar_a_pedido,
+    detalle_de, es_adjunto, guardar_adjunto, pedir_lo_que_falta, puede_adjuntar, quitar_adjunto, resumen_por_ruc,
+    sincronizar_lista, zip_del_mes,
 )
 from app.cpe_sunat import ErrorIngreso
 from app.database import get_db
@@ -63,8 +67,10 @@ def _item(c: CpeComprobante, con_detalle: bool = False) -> CpeComprobanteItem:
         fecha_emision=c.fecha_emision, ruc_emisor=c.ruc_emisor, doc_contraparte=c.doc_contraparte,
         nombre_contraparte=c.nombre_contraparte, moneda=c.moneda, total=c.total, origen=c.origen,
         estado_sunat=c.estado_sunat, estado_consulta=c.estado_consulta, error=c.error,
-        archivos=[CpeArchivoItem(tipo=a.tipo, estado=a.estado, nombre=a.nombre, tamano=a.tamano) for a in c.archivos],
+        archivos=[CpeArchivoItem(tipo=a.tipo, estado=a.estado, nombre=a.nombre, tamano=a.tamano, adjunto=es_adjunto(a))
+                  for a in c.archivos],
         detalle=detalle_de(c.datos) if con_detalle else None,
+        puede_adjuntar=puede_adjuntar(c),
     )
 
 
@@ -140,6 +146,9 @@ def descargar(empresa_id: str, comprobante_id: str, usuario: Usuario = Depends(g
     """Baja en el momento lo que le falte (datos, PDF, XML y CDR), tambien una boleta de venta."""
     empresa = _empresa(empresa_id, usuario, db)
     c = _comprobante(empresa, comprobante_id, db)
+    if c.estado_consulta == "manual":
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST,
+                            detail="Este comprobante no se baja de SUNAT: adjunta su PDF.")
     try:
         c = descargar_a_pedido(db, c)
     except ErrorIngreso as e:
@@ -160,6 +169,11 @@ def archivo(empresa_id: str, comprobante_id: str, tipo: str, suelto: bool = Fals
         contenido = leer_documento(a.referencia)
     except AlmacenamientoError as e:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(e))
+    if not zipfile.is_zipfile(io.BytesIO(contenido)):  # adjuntado por el estudio: PDF o imagen tal cual
+        nombre = re.sub(r"[^\w.\-]", "_", a.nombre or f"{c.serie}-{c.numero}.pdf")
+        tipo_mime = mimetypes.guess_type(nombre)[0] or "application/octet-stream"
+        return Response(content=contenido, media_type=tipo_mime,
+                        headers={"Content-Disposition": f'inline; filename="{nombre}"', "Cache-Control": "no-store"})
     adentro = archivo_suelto(contenido, tipo) if suelto else None
     if adentro:
         nombre = re.sub(r"[^\w.\-]", "_", adentro[1])
@@ -175,6 +189,33 @@ def archivo(empresa_id: str, comprobante_id: str, tipo: str, suelto: bool = Fals
         headers={"Content-Disposition": f'attachment; filename="{nombre}"', "Cache-Control": "no-store"},
     )
 
+
+@router.post("/{comprobante_id}/adjunto", response_model=CpeComprobanteItem)
+def adjuntar(empresa_id: str, comprobante_id: str, archivo: UploadFile = File(...),
+             usuario: Usuario = Depends(get_usuario_actual), db: Session = Depends(get_db)):
+    """Sustento manual: el PDF (o JPG/PNG) de un comprobante que SUNAT no entrega (DAM, tickets, papel...)."""
+    empresa = _empresa(empresa_id, usuario, db)
+    c = _comprobante(empresa, comprobante_id, db)
+    contenido = archivo.file.read(MAX_ADJUNTO + 1)
+    try:
+        guardar_adjunto(db, c, contenido)
+    except AdjuntoInvalido as e:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
+    db.refresh(c)
+    return _item(c, con_detalle=True)
+
+
+@router.delete("/{comprobante_id}/adjunto", response_model=CpeComprobanteItem)
+def quitar(empresa_id: str, comprobante_id: str, usuario: Usuario = Depends(get_usuario_actual),
+           db: Session = Depends(get_db)):
+    empresa = _empresa(empresa_id, usuario, db)
+    c = _comprobante(empresa, comprobante_id, db)
+    try:
+        quitar_adjunto(db, c)
+    except AdjuntoInvalido as e:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
+    db.refresh(c)
+    return _item(c, con_detalle=True)
 
 # ---------------------------------------------------------------- modulo Comprobantes (menu)
 

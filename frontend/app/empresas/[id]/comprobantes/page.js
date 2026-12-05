@@ -2,7 +2,9 @@
 import { Suspense, useEffect, useMemo, useState } from "react";
 import Link from "next/link";
 import { useParams, useRouter, useSearchParams } from "next/navigation";
-import { AlertTriangle, ChevronRight, CloudDownload, Download, FileArchive, Loader2, Lock, X } from "lucide-react";
+import {
+  AlertTriangle, ChevronLeft, ChevronRight, CloudDownload, Download, ExternalLink, FileArchive, Loader2, Lock, Upload, X,
+} from "lucide-react";
 import Sidebar from "../../../../components/Sidebar";
 import { api, getToken } from "../../../../lib/api";
 import { mayuscula, ultimosMeses } from "../../../../lib/comprobantes";
@@ -17,7 +19,18 @@ const BOTON =
   "inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-sm font-semibold text-slate-600 shadow-sm transition-colors hover:border-accent hover:text-accent disabled:opacity-50";
 const SELECT = "rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm font-semibold text-ink";
 
-const TIPOS = { "01": "Factura", "03": "Boleta", "04": "Liquidación de compra", "07": "Nota de crédito", "08": "Nota de débito" };
+// Tabla 10 de SUNAT (los del SIRE). SUNAT entrega 01, 03, 04, 07 y 08; los demas se sustentan con un PDF adjunto.
+const TIPOS = {
+  "00": "Otro documento", "01": "Factura", "02": "Recibo por honorarios", "03": "Boleta", "04": "Liquidación de compra",
+  "05": "Boleto aéreo", "06": "Carta de porte aéreo", "07": "Nota de crédito", "08": "Nota de débito", "10": "Recibo de arrendamiento",
+  "11": "Póliza de bolsa", "12": "Ticket", "13": "Documento bancario o de seguros", "14": "Recibo de servicios públicos",
+  "15": "Boleto de transporte", "16": "Boleto de viaje", "18": "Documento de AFP", "21": "Documento de carga", "23": "Póliza de adjudicación",
+  "26": "Recibo de agua de riego", "28": "Etiqueta de TUUA", "29": "Documento de remate", "30": "Documento de tarjeta de crédito",
+  "34": "Documento del operador", "35": "Documento del partícipe", "37": "Documento de revisión técnica", "46": "Formulario de declaración y pago",
+  "48": "Comprobante de operaciones (Ley 29215)", "50": "DAM (importación)", "52": "Despacho simplificado", "53": "Declaración de mensajería",
+  "54": "Liquidación de cobranza", "87": "Nota de crédito especial", "88": "Nota de débito especial", "91": "Comprobante de no domiciliado",
+  "97": "Nota de crédito de no domiciliado", "98": "Nota de débito de no domiciliado",
+};
 const LIBROS = [
   { id: "", texto: "Todos" },
   { id: "RVIE", texto: "Ventas" },
@@ -36,6 +49,7 @@ const ESTADO_ARCHIVO = {
   a_pedido: { chip: "border border-dashed border-slate-300 text-slate-400", ayuda: "Boleta de venta: se baja cuando la pidas" },
   no_existe: { chip: "bg-slate-50 text-slate-300 line-through", ayuda: "SUNAT no lo tiene" },
   antiguo: { chip: "bg-slate-50 text-slate-400", ayuda: "Antiguo: SUNAT lo entrega solo por pedido masivo (próximamente)" },
+  manual: { chip: "border border-dashed border-amber-300 text-amber-600", ayuda: "SUNAT no lo entrega: adjunta su PDF" },
 };
 const SITUACIONES = [
   { id: "todos", texto: "Todos los estados" },
@@ -43,12 +57,14 @@ const SITUACIONES = [
   { id: "por_bajar", texto: "Por bajar" },
   { id: "a_pedido", texto: "Boletas a pedido" },
   { id: "sin_sunat", texto: "No están en SUNAT" },
+  { id: "sin_sustento", texto: "Sin sustento" },
 ];
 // Nota corta bajo los archivos cuando el comprobante no esta completo.
 const NOTA = {
   por_bajar: (c) => (c.estado_consulta === "error" ? "SUNAT no respondió; se reintenta" : "Por bajar"),
   a_pedido: () => "Se baja cuando la pidas",
   sin_sunat: (c) => (c.estado_consulta === "antiguo" ? "Antiguo: por pedido masivo" : "No está en SUNAT"),
+  sin_sustento: () => "Sin sustento: adjunta el PDF",
 };
 const ESTADO_SUNAT = {
   1: { texto: "De baja", chip: "bg-red-50 text-red-700" },
@@ -72,18 +88,19 @@ function tipo(c) {
 }
 
 function situacion(c) {
+  if (c.estado_consulta === "manual") return tienePdf(c) ? "listos" : "sin_sustento";
   if (c.estado_consulta === "a_pedido") return "a_pedido";
   if (c.estado_consulta === "no_existe" || c.estado_consulta === "antiguo") return "sin_sunat";
   if (c.estado_consulta === "ok" && c.archivos.every((a) => a.estado !== "pendiente" && a.estado !== "error")) return "listos";
   return "por_bajar";
 }
 
-function guardarComo(url, nombre) {
+function guardarComo(url, nombre, liberar = true) {
   const a = document.createElement("a");
   a.href = url;
   a.download = nombre;
   a.click();
-  setTimeout(() => URL.revokeObjectURL(url), 10000);
+  if (liberar) setTimeout(() => URL.revokeObjectURL(url), 10000);
 }
 
 /** CSV con ; (Excel en espanol) y BOM para las tildes. */
@@ -105,28 +122,21 @@ function descargarCsv(nombre, filas) {
   guardarComo(URL.createObjectURL(blob), nombre);
 }
 
-/** Abre el PDF en otra pestana o baja el XML/CDR. La pestana se abre antes del fetch para que el navegador no la bloquee. */
-async function abrirArchivo(empresaId, c, archivoTipo) {
-  const pestana = archivoTipo === "pdf" ? window.open("", "_blank") : null;
-  try {
-    const url = await api.archivoComprobanteUrl(empresaId, c.id, archivoTipo);
-    if (pestana) {
-      pestana.location.href = url;
-      setTimeout(() => URL.revokeObjectURL(url), 60000);
-    } else {
-      const base = `${c.ruc_emisor}-${c.tipo}-${c.serie}-${c.numero}.xml`;
-      guardarComo(url, archivoTipo === "cdr" ? `R-${base}` : base);
-    }
-  } catch (err) {
-    if (pestana) pestana.close();
-    throw err;
-  }
+/** Baja el XML o el CDR suelto (el PDF se ve en el visor). */
+async function bajarXml(empresaId, c, archivoTipo) {
+  const url = await api.archivoComprobanteUrl(empresaId, c.id, archivoTipo);
+  const base = `${c.ruc_emisor}-${c.tipo}-${c.serie}-${c.numero}.xml`;
+  guardarComo(url, archivoTipo === "cdr" ? `R-${base}` : base);
 }
 
-function ChipsArchivos({ empresaId, c, onError }) {
+function tienePdf(c) {
+  return c.archivos.some((a) => a.tipo === "pdf" && a.estado === "ok");
+}
+
+function ChipsArchivos({ empresaId, c, onError, onVerPdf }) {
   return (
     <div className="flex gap-1">
-      {ARCHIVOS.map(({ tipo: t, texto }) => {
+      {ARCHIVOS.filter(({ tipo: t }) => c.archivos.some((x) => x.tipo === t)).map(({ tipo: t, texto }) => {
         const a = c.archivos.find((x) => x.tipo === t);
         const estilo = ESTADO_ARCHIVO[a?.estado] || ESTADO_ARCHIVO.pendiente;
         const listo = a?.estado === "ok";
@@ -138,7 +148,8 @@ function ChipsArchivos({ empresaId, c, onError }) {
             disabled={!listo}
             onClick={(e) => {
               e.stopPropagation();
-              abrirArchivo(empresaId, c, t).catch((err) => onError(err.message));
+              if (t === "pdf") onVerPdf(c);
+              else bajarXml(empresaId, c, t).catch((err) => onError(err.message));
             }}
             className={`rounded px-1.5 py-0.5 text-[11px] font-bold transition-colors disabled:cursor-default ${estilo.chip}`}
           >
@@ -179,6 +190,7 @@ function Comprobantes() {
   const [pidiendo, setPidiendo] = useState(false);
   const [armandoZip, setArmandoZip] = useState(false);
   const [abierto, setAbierto] = useState(null);
+  const [visor, setVisor] = useState(null);
 
   function cargar() {
     return api
@@ -257,7 +269,7 @@ function Comprobantes() {
 
   const delLibro = useMemo(() => (datos ? datos.comprobantes.filter((c) => !libro || c.libro === libro) : []), [datos, libro]);
   const cuenta = useMemo(() => {
-    const n = { listos: 0, por_bajar: 0, a_pedido: 0, sin_sunat: 0 };
+    const n = { listos: 0, por_bajar: 0, a_pedido: 0, sin_sunat: 0, sin_sustento: 0 };
     delLibro.forEach((c) => (n[situacion(c)] += 1));
     return n;
   }, [delLibro]);
@@ -391,8 +403,8 @@ function Comprobantes() {
               />
               <select value={tipoFiltro} onChange={(e) => setTipoFiltro(e.target.value)} className={SELECT}>
                 <option value="todos">Todos los tipos</option>
-                {Object.entries(TIPOS).map(([codigo, texto]) => (
-                  <option key={codigo} value={codigo}>{texto}</option>
+                {[...new Set(delLibro.map((c) => c.tipo))].sort().map((codigo) => (
+                  <option key={codigo} value={codigo}>{TIPOS[codigo] || `Tipo ${codigo}`}</option>
                 ))}
               </select>
               <select value={estadoFiltro} onChange={(e) => setEstadoFiltro(e.target.value)} className={SELECT}>
@@ -440,7 +452,7 @@ function Comprobantes() {
                           {monto(c.total)}
                         </td>
                         <td className="px-4 py-2.5">
-                          <ChipsArchivos empresaId={id} c={c} onError={setAviso} />
+                          <ChipsArchivos empresaId={id} c={c} onError={setAviso} onVerPdf={setVisor} />
                           {NOTA[situacion(c)] && <div className="mt-1 text-[11px] text-slate-400">{NOTA[situacion(c)](c)}</div>}
                         </td>
                       </tr>
@@ -472,6 +484,17 @@ function Comprobantes() {
             base={abierto}
             onCerrar={() => setAbierto(null)}
             onActualizado={actualizarFila}
+            onVerPdf={setVisor}
+          />
+        )}
+
+        {visor && (
+          <VisorPdf
+            empresaId={id}
+            lista={visibles.filter(tienePdf).some((c) => c.id === visor.id) ? visibles.filter(tienePdf) : [visor]}
+            actual={visor}
+            onCambiar={setVisor}
+            onCerrar={() => setVisor(null)}
           />
         )}
       </main>
@@ -479,10 +502,11 @@ function Comprobantes() {
   );
 }
 
-function PanelComprobante({ empresaId, base, onCerrar, onActualizado }) {
+function PanelComprobante({ empresaId, base, onCerrar, onActualizado, onVerPdf }) {
   const [c, setC] = useState(null);
   const [error, setError] = useState("");
   const [bajando, setBajando] = useState(false);
+  const [subiendo, setSubiendo] = useState(false);
 
   useEffect(() => {
     const alPresionar = (e) => e.key === "Escape" && onCerrar();
@@ -510,8 +534,36 @@ function PanelComprobante({ empresaId, base, onCerrar, onActualizado }) {
     }
   }
 
+  async function adjuntar(archivo) {
+    if (!archivo) return;
+    setError("");
+    setSubiendo(true);
+    try {
+      const nuevo = await api.adjuntarComprobante(empresaId, base.id, archivo);
+      setC(nuevo);
+      onActualizado(nuevo);
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setSubiendo(false);
+    }
+  }
+
+  async function quitarAdjunto() {
+    if (!window.confirm("¿Quitar el PDF adjuntado a este comprobante?")) return;
+    setError("");
+    try {
+      const nuevo = await api.quitarAdjuntoComprobante(empresaId, base.id);
+      setC(nuevo);
+      onActualizado(nuevo);
+    } catch (err) {
+      setError(err.message);
+    }
+  }
+
   const actual = c || base;
   const d = c?.detalle;
+  const adjunto = actual.archivos.find((a) => a.tipo === "pdf" && a.adjunto);
   const falta =
     ["a_pedido", "error", "pendiente"].includes(actual.estado_consulta) ||
     (actual.estado_consulta === "ok" && actual.archivos.some((a) => ["a_pedido", "error", "pendiente"].includes(a.estado)));
@@ -538,7 +590,28 @@ function PanelComprobante({ empresaId, base, onCerrar, onActualizado }) {
 
         <div className="flex-1 space-y-5 overflow-y-auto px-6 py-5">
           <div className="flex flex-wrap items-center gap-3">
-            <ChipsArchivos empresaId={empresaId} c={actual} onError={setError} />
+            <ChipsArchivos empresaId={empresaId} c={actual} onError={setError} onVerPdf={onVerPdf} />
+            {c?.puede_adjuntar && (
+              <label className={`${BOTON} cursor-pointer`}>
+                {subiendo ? <Loader2 size={15} className="animate-spin" /> : <Upload size={15} strokeWidth={1.5} />}
+                {subiendo ? "Subiendo..." : adjunto ? "Cambiar PDF" : "Adjuntar PDF"}
+                <input
+                  type="file"
+                  accept="application/pdf,image/jpeg,image/png"
+                  className="hidden"
+                  disabled={subiendo}
+                  onChange={(e) => {
+                    adjuntar(e.target.files?.[0]);
+                    e.target.value = "";
+                  }}
+                />
+              </label>
+            )}
+            {adjunto && (
+              <button onClick={quitarAdjunto} className="text-xs font-semibold text-slate-500 hover:text-red-600 hover:underline">
+                Quitar adjunto
+              </button>
+            )}
             {falta && (
               <button onClick={bajarAhora} disabled={bajando} className={BOTON}>
                 {bajando ? <Loader2 size={15} className="animate-spin" /> : <CloudDownload size={15} strokeWidth={1.5} />}
@@ -547,6 +620,13 @@ function PanelComprobante({ empresaId, base, onCerrar, onActualizado }) {
             )}
           </div>
           {error && <div className="rounded-lg border border-red-100 bg-red-50 px-3 py-2.5 text-sm text-red-600">{error}</div>}
+          {actual.estado_consulta === "manual" && (
+            <p className="text-sm text-slate-500">
+              {adjunto
+                ? "Sustento adjuntado por el estudio."
+                : "SUNAT no entrega este comprobante (DAM, ticket, recibo, documento en papel o proveedor sin RUC): adjunta su PDF o una foto como sustento."}
+            </p>
+          )}
           {actual.estado_consulta === "no_existe" && (
             <p className="text-sm text-slate-500">SUNAT no tiene este comprobante en su consulta (puede ser de un emisor no electrónico).</p>
           )}
@@ -555,7 +635,7 @@ function PanelComprobante({ empresaId, base, onCerrar, onActualizado }) {
           )}
           {!c && !error && <p className="text-sm text-slate-500">Cargando...</p>}
 
-          {c && !d && actual.estado_consulta !== "no_existe" && actual.estado_consulta !== "antiguo" && (
+          {c && !d && actual.estado_consulta !== "no_existe" && actual.estado_consulta !== "antiguo" && actual.estado_consulta !== "manual" && (
             <p className="text-sm text-slate-500">
               {actual.estado_consulta === "a_pedido"
                 ? "Las boletas de venta se bajan cuando las pides: usa “Bajar ahora de SUNAT”."
@@ -651,6 +731,100 @@ function PanelComprobante({ empresaId, base, onCerrar, onActualizado }) {
               )}
             </>
           )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/** Ventana con el PDF del comprobante; flechas para pasar al anterior o siguiente de la lista. */
+function VisorPdf({ empresaId, lista, actual, onCambiar, onCerrar }) {
+  const [url, setUrl] = useState(null);
+  const [error, setError] = useState("");
+  const posicion = lista.findIndex((c) => c.id === actual.id);
+  const anterior = posicion > 0 ? lista[posicion - 1] : null;
+  const siguiente = posicion >= 0 && posicion < lista.length - 1 ? lista[posicion + 1] : null;
+
+  useEffect(() => {
+    let vigente = true;
+    let creada = null;
+    setUrl(null);
+    setError("");
+    api
+      .archivoComprobanteUrl(empresaId, actual.id, "pdf")
+      .then((u) => {
+        creada = u;
+        if (vigente) setUrl(u);
+        else URL.revokeObjectURL(u);
+      })
+      .catch((err) => vigente && setError(err.message));
+    return () => {
+      vigente = false;
+      if (creada) URL.revokeObjectURL(creada);
+    };
+  }, [empresaId, actual.id]);
+
+  // Esc cierra solo el visor (en captura, antes que el panel de detalle); las flechas cambian de comprobante.
+  useEffect(() => {
+    const alPresionar = (e) => {
+      if (e.key === "Escape") onCerrar();
+      else if (e.key === "ArrowLeft" && anterior) onCambiar(anterior);
+      else if (e.key === "ArrowRight" && siguiente) onCambiar(siguiente);
+      else return;
+      e.stopPropagation();
+    };
+    window.addEventListener("keydown", alPresionar, true);
+    return () => window.removeEventListener("keydown", alPresionar, true);
+  }, [anterior, siguiente, onCambiar, onCerrar]);
+
+  const flecha = "rounded-lg p-2 text-slate-500 transition-colors hover:bg-slate-100 hover:text-ink disabled:opacity-30 disabled:hover:bg-transparent";
+  return (
+    <div className="fixed inset-0 z-[60] flex items-center justify-center bg-ink/60 p-4 sm:p-6" onClick={onCerrar}>
+      <div className="flex h-full w-full max-w-5xl flex-col overflow-hidden rounded-xl bg-white shadow-soft-lg animate-fade-in-up" onClick={(e) => e.stopPropagation()}>
+        <div className="flex flex-wrap items-center gap-3 border-b border-slate-100 px-5 py-3">
+          <div className="min-w-0 flex-1">
+            <div className="flex items-center gap-2">
+              <span className="font-bold text-ink">{actual.serie}-{actual.numero}</span>
+              <span className="text-xs text-slate-500">{tipo(actual)} · {dia(actual.fecha_emision)}</span>
+            </div>
+            <div className="truncate text-xs text-slate-500">
+              {actual.nombre_contraparte || "Sin nombre"} · {actual.doc_contraparte} ·{" "}
+              <span className="font-semibold text-ink">
+                {actual.moneda && actual.moneda !== "PEN" ? `${actual.moneda} ` : ""}{monto(actual.total)}
+              </span>
+            </div>
+          </div>
+          {lista.length > 1 && (
+            <div className="flex items-center gap-1 text-xs text-slate-500">
+              <button onClick={() => onCambiar(anterior)} disabled={!anterior} className={flecha} aria-label="Anterior" title="Anterior (←)">
+                <ChevronLeft size={18} />
+              </button>
+              <span className="tabular-nums">{posicion + 1} de {lista.length}</span>
+              <button onClick={() => onCambiar(siguiente)} disabled={!siguiente} className={flecha} aria-label="Siguiente" title="Siguiente (→)">
+                <ChevronRight size={18} />
+              </button>
+            </div>
+          )}
+          <button
+            onClick={() => url && guardarComo(url, `${actual.ruc_emisor}-${actual.tipo}-${actual.serie}-${actual.numero}.pdf`, false)}
+            disabled={!url}
+            className={BOTON}
+          >
+            <Download size={15} strokeWidth={1.5} />
+            Descargar
+          </button>
+          <button onClick={() => url && window.open(url, "_blank")} disabled={!url} className={BOTON}>
+            <ExternalLink size={15} strokeWidth={1.5} />
+            Otra pestaña
+          </button>
+          <button onClick={onCerrar} className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-100 hover:text-ink" aria-label="Cerrar">
+            <X size={18} strokeWidth={1.75} />
+          </button>
+        </div>
+        <div className="flex flex-1 items-center justify-center bg-slate-100">
+          {error && <div className="rounded-lg border border-red-100 bg-red-50 px-3 py-2.5 text-sm text-red-600">{error}</div>}
+          {!url && !error && <Loader2 size={24} className="animate-spin text-slate-400" />}
+          {url && <iframe key={url} src={url} title={`PDF ${actual.serie}-${actual.numero}`} className="h-full w-full border-0" />}
         </div>
       </div>
     </div>
