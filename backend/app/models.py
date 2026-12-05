@@ -169,6 +169,10 @@ class Empresa(Base):
     # defecto False (la gran mayoria de contribuyentes usa el cronograma
     # general).
     es_buen_contribuyente: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    # Datos por RUC (app/datos_por_ruc.py): ultima vez que la clave SOL de esta empresa entro
+    # bien a SUNAT. Se borra si SUNAT la rechaza o si se cambia la clave. Solo con esto se
+    # comparte lo leido con la misma empresa (mismo RUC) en otros estudios.
+    clave_sol_validada_en: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     # Responsable: la persona que responde por la empresa (una sola; None =
     # sin responsable). Es la unica que guarda las credenciales de la API
     # del SIRE. Quienes ademas la llevan en su cartera (varias personas)
@@ -326,6 +330,9 @@ class ConsultaJob(Base):
     finalizado_en: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     mensajes_nuevos: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     error: Mapped[str | None] = mapped_column(String(1000), nullable=True)
+    # Datos por RUC (app/datos_por_ruc.py): True si no la hizo un robot propio, sino que se
+    # copio la lectura de la misma empresa (mismo RUC) en otro estudio.
+    compartida: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     notificado: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     # True solo en la consulta automatica que se dispara al crear una
     # empresa (individual o por import de Excel) -- ver
@@ -415,6 +422,9 @@ class ConsultaSireJob(Base):
     iniciado_en: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     finalizado_en: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     error: Mapped[str | None] = mapped_column(String(1000), nullable=True)
+    # Datos por RUC (app/datos_por_ruc.py): True si no la hizo un robot propio, sino que se
+    # copio la lectura de la misma empresa (mismo RUC) en otro estudio.
+    compartida: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
 
     empresa: Mapped["Empresa"] = relationship(back_populates="consulta_sire_jobs")
 
@@ -463,6 +473,9 @@ class ConsultaDeudasJob(Base):
     iniciado_en: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     finalizado_en: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     error: Mapped[str | None] = mapped_column(String(1000), nullable=True)
+    # Datos por RUC (app/datos_por_ruc.py): True si no la hizo un robot propio, sino que se
+    # copio la lectura de la misma empresa (mismo RUC) en otro estudio.
+    compartida: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
 
     empresa: Mapped["Empresa"] = relationship(back_populates="consulta_deudas_jobs")
 
@@ -583,6 +596,9 @@ class ConsultaDeclaracionesJob(Base):
     iniciado_en: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     finalizado_en: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     error: Mapped[str | None] = mapped_column(String(1000), nullable=True)
+    # Datos por RUC (app/datos_por_ruc.py): True si no la hizo un robot propio, sino que se
+    # copio la lectura de la misma empresa (mismo RUC) en otro estudio.
+    compartida: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
 
     empresa: Mapped["Empresa"] = relationship(back_populates="consulta_declaraciones_jobs")
 
@@ -602,6 +618,9 @@ class ConsultaRxhJob(Base):
     iniciado_en: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     finalizado_en: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     error: Mapped[str | None] = mapped_column(String(1000), nullable=True)
+    # Datos por RUC (app/datos_por_ruc.py): True si no la hizo un robot propio, sino que se
+    # copio la lectura de la misma empresa (mismo RUC) en otro estudio.
+    compartida: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
 
 
 class ReciboHonorario(Base):
@@ -683,6 +702,9 @@ class ConsultaDetraccionesJob(Base):
     iniciado_en: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     finalizado_en: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     error: Mapped[str | None] = mapped_column(String(1000), nullable=True)
+    # Datos por RUC (app/datos_por_ruc.py): True si no la hizo un robot propio, sino que se
+    # copio la lectura de la misma empresa (mismo RUC) en otro estudio.
+    compartida: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
 
     empresa: Mapped["Empresa"] = relationship(back_populates="consulta_detracciones_jobs")
 
@@ -1130,6 +1152,9 @@ class LiquidacionLectura(Base):
     iniciado_en: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     finalizado_en: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     error: Mapped[str | None] = mapped_column(String(1000), nullable=True)
+    # Datos por RUC (app/datos_por_ruc.py): True si no la hizo un robot propio, sino que se
+    # copio la lectura de la misma empresa (mismo RUC) en otro estudio.
+    compartida: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
 
 
 class LiquidacionDeclaracion(Base):

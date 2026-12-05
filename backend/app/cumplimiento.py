@@ -40,6 +40,23 @@ def empresas_de_tenants_activos(db: Session) -> Query:
     )
 
 
+def _cubre(lectora: dict, otra: dict) -> bool:
+    """Si una lectura con los criterios `lectora` trae todo lo que pediria `otra` (p. ej. Detracciones: fechas y cuentas)."""
+    for campo, valor in otra.items():
+        suyo = lectora.get(campo)
+        if campo == "fecha_desde":
+            ok = suyo is not None and valor is not None and suyo <= valor
+        elif campo == "fecha_hasta":
+            ok = suyo is not None and valor is not None and suyo >= valor
+        elif campo in ("tipos_cuenta", "tipos_pago"):
+            ok = set(str(valor).split(",")) <= set(str(suyo or "").split(","))
+        else:
+            ok = suyo == valor
+        if not ok:
+            return False
+    return True
+
+
 def encolar_lecturas(
     db: Session, empresas, modelo_job, funcion_job, solicitado_por: str | None = None, datos_job=None,
     job_timeout: str = "10m",
@@ -49,11 +66,15 @@ def encolar_lecturas(
     cola espaciado igual que la consulta masiva del buzon. Salta las que no
     tienen credenciales SOL o ya tienen una lectura de este tipo en curso.
     `datos_job`: campos extra del job (p. ej. los criterios de Detracciones),
-    un dict igual para todas o una funcion empresa -> dict.
+    un dict igual para todas o una funcion empresa -> dict. Un solo robot por
+    RUC entre estudios (app/datos_por_ruc.py): las demas se cuentan en
+    "cubiertas_por_otro_estudio".
     """
     espaciado_seg = espaciado_consultas_seg()
     encoladas = 0
     saltadas = 0
+    cubiertas = 0
+    lectoras: dict[str, list[dict]] = {}
     for empresa in empresas:
         tiene_credencial = db.query(CredencialSol.id).filter(CredencialSol.empresa_id == empresa.id).first()
         ya_en_curso = (
@@ -65,6 +86,15 @@ def encolar_lecturas(
             saltadas += 1
             continue
         extra = datos_job(empresa) if callable(datos_job) else (datos_job or {})
+        # Datos por RUC: si la misma empresa de otro estudio ya se encolo con criterios que
+        # incluyen los de esta, no se manda otro robot: le llega la copia (app/datos_por_ruc.py).
+        if empresa.clave_sol_validada_en is not None and any(
+            _cubre(otro, extra) for otro in lectoras.get(empresa.ruc, [])
+        ):
+            cubiertas += 1
+            continue
+        if empresa.clave_sol_validada_en is not None:
+            lectoras.setdefault(empresa.ruc, []).append(extra)
         job = modelo_job(empresa_id=empresa.id, solicitado_por=solicitado_por, estado="pendiente", **extra)
         db.add(job)
         db.commit()
@@ -75,4 +105,7 @@ def encolar_lecturas(
             job_timeout=job_timeout,
         )
         encoladas += 1
-    return {"empresas_encoladas": encoladas, "saltadas": saltadas, "espaciado_seg": espaciado_seg}
+    return {
+        "empresas_encoladas": encoladas, "saltadas": saltadas, "cubiertas_por_otro_estudio": cubiertas,
+        "espaciado_seg": espaciado_seg,
+    }

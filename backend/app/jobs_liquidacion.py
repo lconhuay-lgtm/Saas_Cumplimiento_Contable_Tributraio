@@ -17,6 +17,8 @@ import logging
 import time
 from datetime import date, datetime, timedelta, timezone
 
+from sqlalchemy import func
+
 from app.aduanas_lc import ErrorAduanas, leer_percepciones_importacion
 from app.database import SessionLocal
 from app.hora_peru import ZONA_PERU, hoy_peru
@@ -24,7 +26,8 @@ from app.models import (
     CredencialSol, Empresa, LiquidacionComprobante, LiquidacionCuentaControl, LiquidacionDeclaracion,
     LiquidacionEmpresa, LiquidacionLectura, LiquidacionRetencionPercepcion,
 )
-from app.comprobantes_vigentes import FUENTE_LC
+from app.comprobantes_vigentes import FUENTE_LC, FUENTE_PRELIMINAR, FUENTE_PROPUESTA
+from app.datos_por_ruc import copiar_filas, hermanas, registrar_ingreso, una_por_ruc
 from app.liquidaciones_compra import normalizar_liquidacion_compra
 from app.rate_limit import adquirir_slot_global, liberar_slot_global
 from app.security import descifrar_clave_sol
@@ -240,6 +243,141 @@ def aplicar_cuenta_control(
     return len(filas)
 
 
+# --- Datos por RUC: la misma empresa en otros estudios (app/datos_por_ruc.py) ---
+
+def _tablas_de_la_fuente(fuente: str, desde: str | None, hasta: str | None) -> list[tuple]:
+    """(modelo, condiciones) de lo que guarda cada fuente en el rango de periodos (sin rango: todo)."""
+    C, R, D, K = LiquidacionComprobante, LiquidacionRetencionPercepcion, LiquidacionDeclaracion, LiquidacionCuentaControl
+
+    def rango(M):
+        return [M.periodo >= desde, M.periodo <= hasta] if desde and hasta else []
+
+    return {
+        "declaraciones": [(D, rango(D))],
+        "retenciones": [(R, [R.tipo == "retencion", R.origen == "comprobante", *rango(R)])],
+        "percepciones": [(R, [R.tipo == "percepcion", R.origen == "comprobante", *rango(R)])],
+        "aduanas": [(R, [R.tipo == "percepcion", R.origen == "aduanas", *rango(R)])],
+        "cuenta_control": [(K, rango(K))],
+        "liquidaciones_compra": [(C, [C.fuente == FUENTE_LC, *rango(C)])],
+        "sire": [(C, [C.fuente.in_((FUENTE_PRELIMINAR, FUENTE_PROPUESTA)), *rango(C)])],
+    }.get(fuente, [])
+
+
+def _con_liquidacion(db, empresas: list[Empresa]) -> list[Empresa]:
+    activas = {
+        eid for (eid,) in db.query(LiquidacionEmpresa.empresa_id).filter(
+            LiquidacionEmpresa.empresa_id.in_([e.id for e in empresas] or [""]), LiquidacionEmpresa.activa.is_(True),
+        )
+    }
+    return [e for e in empresas if e.id in activas]
+
+
+def _foto(db, empresa: Empresa, periodo: str) -> None:
+    from app.calculo_liquidacion import calcular_periodo, guardar_foto
+
+    guardar_foto(db, empresa.id, periodo, calcular_periodo(db, empresa, periodo), hoy_peru())
+
+
+def compartir_liquidacion(db, empresa: Empresa, lecturas: list[LiquidacionLectura]) -> int:
+    """
+    Lo que se leyo bien para la Liquidacion en vivo de una empresa pasa a la
+    misma empresa en los otros estudios que la tienen activada: sus datos en
+    el rango de cada lectura, la lectura (compartida=True) y la foto del calculo.
+    """
+    completas = [l for l in lecturas if l.estado == "completado"]
+    if not completas:
+        return 0
+    copiadas = 0
+    for otra in _con_liquidacion(db, hermanas(db, empresa)):
+        try:
+            for l in completas:
+                for modelo, condiciones in _tablas_de_la_fuente(l.fuente, l.periodo_desde, l.periodo_hasta):
+                    copiar_filas(db, modelo, empresa.id, otra.id, *condiciones)
+                db.add(LiquidacionLectura(
+                    empresa_id=otra.id, solicitado_por=None, fuente=l.fuente, periodo_desde=l.periodo_desde,
+                    periodo_hasta=l.periodo_hasta, estado="completado", registros_leidos=l.registros_leidos,
+                    iniciado_en=l.iniciado_en, finalizado_en=l.finalizado_en, compartida=True,
+                ))
+            db.commit()
+            copiadas += 1
+        except Exception:
+            logger.exception(f"No se pudo copiar la liquidacion de {empresa.ruc} a la empresa {otra.id}")
+            db.rollback()
+            continue
+        try:
+            _foto(db, otra, max(l.periodo_hasta for l in completas))
+            db.commit()
+        except Exception:
+            logger.exception(f"Calculo de liquidacion de la empresa {otra.id} (copia de {empresa.ruc})")
+            db.rollback()
+    return copiadas
+
+
+def origen_de_liquidacion(db, empresa: Empresa) -> Empresa | None:
+    """La misma empresa en otro estudio con la Liquidacion en vivo activada y lo leido mas reciente (o None)."""
+    candidatas = _con_liquidacion(db, hermanas(db, empresa))
+    if not candidatas:
+        return None
+    ultima = dict(
+        db.query(LiquidacionLectura.empresa_id, func.max(LiquidacionLectura.finalizado_en))
+        .filter(LiquidacionLectura.empresa_id.in_([e.id for e in candidatas]), LiquidacionLectura.estado == "completado")
+        .group_by(LiquidacionLectura.empresa_id)
+        .all()
+    )
+    con_datos = [e for e in candidatas if ultima.get(e.id)]
+    return max(con_datos, key=lambda e: ultima[e.id]) if con_datos else None
+
+
+def copiar_datos_liquidacion(db, origen: Empresa, destino: Empresa) -> int:
+    """
+    Al activar la Liquidacion en vivo de una empresa que otro estudio ya tiene:
+    todo lo leido de SUNAT para ella y sus lecturas (compartida=True). No hace
+    commit. Devuelve cuantas lecturas se copiaron.
+    """
+    for fuente in FUENTES:
+        for modelo, condiciones in _tablas_de_la_fuente(fuente, None, None):
+            copiar_filas(db, modelo, origen.id, destino.id, *condiciones)
+    lecturas = db.query(LiquidacionLectura).filter(
+        LiquidacionLectura.empresa_id == origen.id, LiquidacionLectura.estado == "completado",
+    ).all()
+    for l in lecturas:
+        db.add(LiquidacionLectura(
+            empresa_id=destino.id, solicitado_por=None, fuente=l.fuente, periodo_desde=l.periodo_desde,
+            periodo_hasta=l.periodo_hasta, estado="completado", registros_leidos=l.registros_leidos,
+            iniciado_en=l.iniciado_en, finalizado_en=l.finalizado_en, compartida=True,
+        ))
+    return len(lecturas)
+
+
+def api_sire_del_ruc(db, empresa: Empresa, config: LiquidacionEmpresa | None, credencial: CredencialSol | None):
+    """
+    Credenciales para la API del SIRE: las de la empresa o, si no las tiene,
+    las de la misma empresa en otro estudio (con su usuario y clave SOL, que
+    son con los que se crearon). (client_id, client_secret, usuario_sol, clave_sol) o None.
+    """
+    if config is not None and config.api_client_id and config.api_secret_cifrado and credencial is not None:
+        return (config.api_client_id, descifrar_clave_sol(config.api_secret_cifrado, config.api_dek_cifrada),
+                credencial.usuario_sol, descifrar_clave_sol(credencial.clave_cifrada, credencial.dek_cifrada))
+    for otra in hermanas(db, empresa):
+        suya = db.get(LiquidacionEmpresa, otra.id)
+        cred = db.query(CredencialSol).filter(CredencialSol.empresa_id == otra.id).first()
+        if suya is not None and suya.api_client_id and suya.api_secret_cifrado and suya.api_estado == "ok" and cred:
+            return (suya.api_client_id, descifrar_clave_sol(suya.api_secret_cifrado, suya.api_dek_cifrada),
+                    cred.usuario_sol, descifrar_clave_sol(cred.clave_cifrada, cred.dek_cifrada))
+    return None
+
+
+def tiene_api_sire(db, empresa: Empresa, config: LiquidacionEmpresa | None) -> bool:
+    """Si el SIRE de la empresa se puede leer: con su API o con la de la misma empresa en otro estudio."""
+    if config is not None and config.api_client_id and config.api_secret_cifrado:
+        return True
+    for otra in hermanas(db, empresa):
+        suya = db.get(LiquidacionEmpresa, otra.id)
+        if suya is not None and suya.api_client_id and suya.api_secret_cifrado and suya.api_estado == "ok":
+            return True
+    return False
+
+
 # --- Crear y ejecutar ---
 
 def lecturas_en_curso(db, empresa_id: str, ahora: datetime) -> list[LiquidacionLectura]:
@@ -332,7 +470,7 @@ def plan_automatico(db, empresa: Empresa, config: LiquidacionEmpresa, hoy: date)
 
     periodo = periodo_a_seguir(db, empresa.id, hoy)
     fuentes = {"aduanas": (periodo, periodo)}
-    if config.api_client_id and config.api_secret_cifrado:
+    if tiene_api_sire(db, empresa, config):
         fuentes["sire"] = (periodo, periodo)
     vence = vencimiento(db, empresa, periodo)
     if hoy.weekday() in DIAS_SOL or (vence and dias_habiles_hasta(hoy, vence) <= DIAS_HABILES_ANTES_DEL_VENCIMIENTO):
@@ -367,6 +505,15 @@ def encolar_liquidacion_automatica(hoy: date | None = None) -> dict:
             .all()
         )
         con_clave = {eid for (eid,) in db.query(CredencialSol.empresa_id)}
+        # Datos por RUC: un solo trabajo por RUC (de preferencia el estudio con API del SIRE
+        # propia); los demas estudios reciben la copia (compartir_liquidacion).
+        con_api = {
+            eid for (eid,) in db.query(LiquidacionEmpresa.empresa_id).filter(
+                LiquidacionEmpresa.api_client_id.isnot(None), LiquidacionEmpresa.api_secret_cifrado.isnot(None),
+            )
+        }
+        a_leer, cubiertas = una_por_ruc(sorted(empresas, key=lambda e: e.id not in con_api))
+        empresas = [e for e in empresas if e in a_leer]
         actual = hoy.strftime("%Y-%m")
         encoladas, saltadas, trabajos = [], 0, 0
         for empresa in empresas:
@@ -386,8 +533,14 @@ def encolar_liquidacion_automatica(hoy: date | None = None) -> dict:
                 encolar_lecturas(lecturas, espera=timedelta(seconds=trabajos * ESPACIADO_AUTOMATICO_SEG))
                 trabajos += 1
             encoladas.append(f"{empresa.ruc} " + " + ".join(f"{p} {','.join(sorted(f))}" for p, f in del_dia))
-        logger.info(f"Lectura automatica de liquidacion: {len(encoladas)} empresa(s), {trabajos} trabajo(s), {saltadas} saltada(s)")
-        return {"empresas_encoladas": len(encoladas), "trabajos": trabajos, "saltadas": saltadas, "detalle": encoladas}
+        logger.info(
+            f"Lectura automatica de liquidacion: {len(encoladas)} empresa(s), {trabajos} trabajo(s), "
+            f"{saltadas} saltada(s), {len(cubiertas)} cubierta(s) por otro estudio"
+        )
+        return {
+            "empresas_encoladas": len(encoladas), "trabajos": trabajos, "saltadas": saltadas,
+            "cubiertas_por_otro_estudio": len(cubiertas), "detalle": encoladas,
+        }
     finally:
         db.close()
 
@@ -618,6 +771,7 @@ def ejecutar_lecturas_liquidacion(lectura_ids: list[str]) -> None:
                     )
                 finally:
                     liberar_slot_global(token_slot)
+                registrar_ingreso(empresa, r)
                 if r["ok"]:
                     _terminar(lectura, aplicar_declaraciones(db, empresa.id, r["declaraciones"], datetime.now(timezone.utc)))
                 else:
@@ -659,6 +813,7 @@ def ejecutar_lecturas_liquidacion(lectura_ids: list[str]) -> None:
                     )
                 finally:
                     liberar_slot_global(token_slot)
+                registrar_ingreso(empresa, r)
                 if not r["ok"]:
                     if r.get("credenciales_rechazadas"):
                         clave_rechazada = r["error"]
@@ -729,12 +884,12 @@ def ejecutar_lecturas_liquidacion(lectura_ids: list[str]) -> None:
             config = db.get(LiquidacionEmpresa, empresa.id)
             leidos = 0
             try:
-                if config is None or not config.api_client_id or not config.api_secret_cifrado:
+                # Sin API propia vale la de la misma empresa en otro estudio (datos por RUC).
+                api = api_sire_del_ruc(db, empresa, config, credencial)
+                if api is None:
                     raise ErrorApiSire("Faltan las credenciales de la API del SIRE.", reintentable=False)
-                token = obtener_token(
-                    config.api_client_id, descifrar_clave_sol(config.api_secret_cifrado, config.api_dek_cifrada),
-                    empresa.ruc, credencial.usuario_sol, clave,
-                )
+                cliente, secreto, usuario_api, clave_api = api
+                token = obtener_token(cliente, secreto, empresa.ruc, usuario_api, clave_api)
                 # Varios meses: el historial de compras de la revision de compras (Fase 5), un mes a la vez.
                 # Mes presentado: vale el preliminar (lo que la empresa registro, con sus
                 # liquidaciones de compra); si no hay preliminar, o el mes no se presento, la propuesta.
@@ -768,6 +923,13 @@ def ejecutar_lecturas_liquidacion(lectura_ids: list[str]) -> None:
                 para_reintentar.append(lectura)
 
         logger.info(f"Lecturas de liquidacion de {empresa.ruc}: " + ", ".join(f"{l.fuente}={l.estado}" for l in lecturas.values()))
+
+        # Datos por RUC: lo leido pasa a la misma empresa en otros estudios con la liquidacion activada.
+        try:
+            compartir_liquidacion(db, empresa, list(lecturas.values()))
+        except Exception:
+            logger.exception(f"Copia de la liquidacion de {empresa.ruc} a otros estudios")
+            db.rollback()
 
         # 5. Foto del calculo con los datos nuevos (Bloque 2). Una falla aca no ensucia las lecturas.
         try:

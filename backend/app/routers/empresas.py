@@ -636,6 +636,8 @@ def actualizar_credenciales_empresa(
     credencial.usuario_sol = data.usuario_sol
     credencial.clave_cifrada = clave_cifrada
     credencial.dek_cifrada = dek_cifrada
+    # Datos por RUC: la clave nueva todavia no entro a SUNAT; hasta que entre, no se comparte nada.
+    empresa.clave_sol_validada_en = None
     db.commit()
     db.refresh(empresa)
     return _con_estadisticas([empresa], db)[0]

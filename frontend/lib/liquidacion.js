@@ -62,7 +62,12 @@ export const ACCIONES_EVENTO = {
   regimen_cambiado: "Cambió el régimen",
   lectura_solicitada: "Pidió leer los datos de SUNAT del periodo",
   revisado: "Marcó como revisada la liquidación de",
+  datos_compartidos: "Se copiaron los datos de SUNAT que ya leía otro estudio con esta empresa",
 };
+
+// Datos por RUC (backend: app/datos_por_ruc.py): la misma empresa en otro estudio.
+export const AVISO_DATOS_EN_OTRO_ESTUDIO =
+  "Ya contamos con los datos de liquidación en vivo de esta empresa. Puedes activarla directamente.";
 
 // Estado del mes de cada empresa (parametro 4.8; backend: calculo_liquidacion._estado_mes).
 export const ESTADOS_MES = {

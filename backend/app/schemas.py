@@ -686,6 +686,7 @@ class ActividadRecienteItem(BaseModel):
     mensajes_nuevos: int
     finalizado_en: datetime | None
     error: str | None
+    compartida: bool = False  # copiada de la misma empresa en otro estudio (app/datos_por_ruc.py)
 
 
 class CambioDomicilioItem(BaseModel):
@@ -1085,6 +1086,10 @@ class LiquidacionEmpresaItem(BaseModel):
     activa: bool
     activa_en_sunat: bool = True  # False: de baja o suspendida en SUNAT ("Activar todas" la salta)
     estado: str  # no_activada | falta_responsable | falta_api | sin_probar | api_error | no_afiliada | lista
+    # Datos por RUC (app/datos_por_ruc.py): otro estudio ya tiene la Liquidacion en vivo de esta
+    # empresa (se puede activar directamente) / su SIRE se lee con la API de ese otro estudio.
+    datos_en_otro_estudio: bool = False
+    api_compartida: bool = False
     api_estado: str
     api_mensaje: str | None
     api_probado_en: datetime | None
@@ -1174,6 +1179,7 @@ class LiquidacionLecturaItem(BaseModel):
     creado_en: datetime
     finalizado_en: datetime | None
     error: str | None
+    compartida: bool = False  # copiada de la misma empresa en otro estudio (app/datos_por_ruc.py)
 
     class Config:
         from_attributes = True

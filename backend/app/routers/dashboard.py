@@ -102,6 +102,7 @@ def resumen(
             mensajes_nuevos=job.mensajes_nuevos,
             finalizado_en=job.finalizado_en,
             error=job.error,
+            compartida=job.compartida,
         )
         for job in jobs_recientes
         if job.empresa_id in empresas_por_id

@@ -40,7 +40,8 @@ from app.database import get_db
 from app.deps import get_usuario_actual
 from app.hora_peru import hoy_peru
 from app.jobs_liquidacion import (
-    ESPACIADO_AUTOMATICO_SEG, FUENTES, crear_lecturas, encolar_lecturas, lecturas_en_curso, rango_fuente, sumar_meses,
+    ESPACIADO_AUTOMATICO_SEG, FUENTES, copiar_datos_liquidacion, crear_lecturas, encolar_lecturas, lecturas_en_curso,
+    origen_de_liquidacion, rango_fuente, sumar_meses, tiene_api_sire,
 )
 from app.models import (
     CredencialSol, DeclaracionSunat, Empresa, LiquidacionComprobante, LiquidacionCompraDecision, LiquidacionCuentaControl,
@@ -93,11 +94,14 @@ def _sire_periodos(db: Session, config: LiquidacionEmpresa | None, empresa_id: s
     return n or None
 
 
-def _estado(empresa: Empresa, config: LiquidacionEmpresa | None, periodos: int | None) -> str:
+def _estado(empresa: Empresa, config: LiquidacionEmpresa | None, periodos: int | None, api_compartida: bool = False) -> str:
     if config is None or not config.activa:
         return "no_activada"
     if not empresa.asignado_a_usuario_id:
         return "falta_responsable"
+    # Datos por RUC: sin API propia, el SIRE se lee con la de la misma empresa en otro estudio.
+    if config.api_estado == "sin_configurar" and api_compartida:
+        return "no_afiliada" if periodos == 0 else "lista"
     if config.api_estado == "sin_configurar":
         return "falta_api"
     if config.api_estado == "error":
@@ -111,6 +115,9 @@ def _estado(empresa: Empresa, config: LiquidacionEmpresa | None, periodos: int |
 
 def _item(db: Session, empresa: Empresa, config: LiquidacionEmpresa | None) -> dict:
     periodos = _sire_periodos(db, config, empresa.id)
+    activa = bool(config and config.activa)
+    api_propia = bool(config and config.api_client_id and config.api_secret_cifrado)
+    api_compartida = activa and not api_propia and tiene_api_sire(db, empresa, config)
     return {
         "empresa_id": empresa.id,
         "ruc": empresa.ruc,
@@ -120,7 +127,11 @@ def _item(db: Session, empresa: Empresa, config: LiquidacionEmpresa | None) -> d
         "activa": bool(config and config.activa),
         # Como filtrar_activas_en_sunat: sin estado leido cuenta como activa.
         "activa_en_sunat": (empresa.estado_contribuyente or "ACTIVO").strip().upper() == "ACTIVO",
-        "estado": _estado(empresa, config, periodos),
+        "estado": _estado(empresa, config, periodos, api_compartida),
+        # Datos por RUC: otro estudio ya tiene la Liquidacion en vivo de esta empresa (aviso
+        # "puedes activarla directamente"; al activarla se copian sus datos).
+        "datos_en_otro_estudio": not activa and origen_de_liquidacion(db, empresa) is not None,
+        "api_compartida": api_compartida,
         "api_estado": config.api_estado if config else "sin_configurar",
         "api_mensaje": config.api_mensaje if config else None,
         "api_probado_en": config.api_probado_en if config else None,
@@ -210,6 +221,11 @@ def _cambiar_activacion(db: Session, empresa: Empresa, usuario: Usuario, activa:
                 if sugerido:
                     config.regimen, config.regimen_origen = sugerido, "pagos"
         _evento(db, empresa.id, usuario, "activada" if activa else "desactivada")
+        # Datos por RUC: si otro estudio ya la tiene, se copia lo que ya leyo de SUNAT.
+        origen = origen_de_liquidacion(db, empresa) if activa else None
+        if origen is not None:
+            copiar_datos_liquidacion(db, origen, empresa)
+            _evento(db, empresa.id, None, "datos_compartidos")
     return config
 
 

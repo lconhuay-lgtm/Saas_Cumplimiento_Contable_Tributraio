@@ -4,7 +4,7 @@ import Link from "next/link";
 import { BookOpen, Loader2, Search, Settings2 } from "lucide-react";
 import { api } from "../../lib/api";
 import ConfirmDialog from "../../components/ConfirmDialog";
-import { ESTADOS_LIQUIDACION, textoRegimen } from "../../lib/liquidacion";
+import { AVISO_DATOS_EN_OTRO_ESTUDIO, ESTADOS_LIQUIDACION, textoRegimen } from "../../lib/liquidacion";
 import FiltroDigitoRuc, { coincideDigitoRuc } from "./FiltroDigitoRuc";
 import LiquidacionDelMes from "./LiquidacionDelMes";
 
@@ -238,6 +238,9 @@ export default function PanelLiquidacion() {
                       <td className="px-4 py-3">
                         <span className={`rounded-full px-2 py-0.5 text-xs font-semibold ${estado.chip}`}>{estado.texto}</span>
                         {e.activa && e.estado !== "lista" && <div className="mt-1 max-w-xs text-xs text-slate-500">{estado.siguiente}</div>}
+                        {!e.activa && e.datos_en_otro_estudio && (
+                          <div className="mt-1 max-w-xs text-xs font-semibold text-emerald-700">{AVISO_DATOS_EN_OTRO_ESTUDIO}</div>
+                        )}
                       </td>
                       <td className="px-4 py-3">
                         <div className="flex items-center justify-end gap-2">

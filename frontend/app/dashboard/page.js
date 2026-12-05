@@ -677,7 +677,7 @@ function SeccionActividadReciente({ actividad }) {
                   <div className="text-xs text-slate-500">
                     {a.estado === "error"
                       ? a.error || "Error desconocido"
-                      : `${a.mensajes_nuevos} mensaje(s) nuevo(s)`}
+                      : `${a.mensajes_nuevos} mensaje(s) nuevo(s)${a.compartida ? " · leído por otro estudio" : ""}`}
                   </div>
                 </div>
               </div>

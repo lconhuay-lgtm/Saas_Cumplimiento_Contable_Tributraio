@@ -84,6 +84,11 @@ export default function DatosSunatLiquidacion({ periodo, lecturas }) {
                     {lectura?.finalizado_en && (
                       <div className="mt-0.5 text-xs text-slate-400">{fechaHoraPeru(lectura.finalizado_en)}</div>
                     )}
+                    {lectura?.compartida && (
+                      <div className="text-xs text-slate-400" title="La misma empresa la lleva otro estudio: SUNAT se lee una sola vez y se comparte.">
+                        Leído por otro estudio
+                      </div>
+                    )}
                   </div>
                 </div>
                 <div className="mt-1 text-sm text-slate-700">{textoResumen(f.id, datos.resumen)}</div>

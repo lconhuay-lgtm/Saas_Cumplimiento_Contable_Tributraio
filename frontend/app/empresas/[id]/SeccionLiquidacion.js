@@ -4,7 +4,7 @@ import Link from "next/link";
 import { BookOpen, Calculator, CheckCircle2, KeyRound, Loader2, PlugZap, Trash2 } from "lucide-react";
 import { api } from "../../../lib/api";
 import { fechaHoraPeru } from "../../../lib/fechas";
-import { ACCIONES_EVENTO, ESTADOS_LIQUIDACION, REGIMENES, textoPeriodo, textoRegimen } from "../../../lib/liquidacion";
+import { ACCIONES_EVENTO, AVISO_DATOS_EN_OTRO_ESTUDIO, ESTADOS_LIQUIDACION, REGIMENES, textoPeriodo, textoRegimen } from "../../../lib/liquidacion";
 import ConfirmDialog from "../../../components/ConfirmDialog";
 
 // Pestana "Liquidacion en vivo" de cada empresa: la configuracion (Etapa 1):
@@ -119,6 +119,15 @@ export default function SeccionLiquidacion({ empresaId }) {
             )}
           </div>
           <p className="mt-3 text-sm text-slate-600">{estado.siguiente}</p>
+          {!datos.activa && datos.datos_en_otro_estudio && (
+            <div className="mt-3 flex items-start gap-2 rounded-lg border border-emerald-100 bg-emerald-50 px-3 py-2.5 text-sm text-emerald-800">
+              <CheckCircle2 size={15} className="mt-0.5 shrink-0" />
+              <span>
+                {AVISO_DATOS_EN_OTRO_ESTUDIO} Al activarla se copia lo que ya se leyó de SUNAT y desde ahí se actualiza junto con
+                la del otro estudio.
+              </span>
+            </div>
+          )}
           {datos.responsable_nombre && (
             <p className="mt-1 text-xs text-slate-500">Responsable: {datos.responsable_nombre}</p>
           )}
@@ -151,6 +160,14 @@ export default function SeccionLiquidacion({ empresaId }) {
                 </p>
               )}
             </div>
+          )}
+
+          {datos.api_compartida && !tieneApi && (
+            <p className="mt-3 flex items-start gap-1.5 text-sm text-emerald-700">
+              <CheckCircle2 size={14} className="mt-0.5 shrink-0" />
+              El SIRE de esta empresa se lee con la API que ya configuró otro estudio que la lleva. No hace falta guardar
+              credenciales aquí, aunque puedes hacerlo.
+            </p>
           )}
 
           {!datos.puede_editar_api && (

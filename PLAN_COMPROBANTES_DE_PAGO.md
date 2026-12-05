@@ -222,3 +222,34 @@ Fase 1 completa.
 
 Scripts de las pruebas: `~/exploracion/` en el servidor (`explorar_cpe_*.py`, `explorar_lc_sol.py`,
 `probar_sire_fuentes.py`), resultados en `~/exploracion/cpe_misky/` y `~/exploracion/cpe_khasp/`.
+
+### Estado de la Fase 0 (05/12/2026)
+
+Hecho y probado (209 pruebas automáticas, 6 nuevas en `tests/test_datos_por_ruc.py`; build del frontend
+correcto; migración 0048 revisada en SQL). Código en `app/datos_por_ruc.py`.
+
+**Cómo quedó (cambio respecto a la sección 3):** en vez de mover 34 tablas a "por RUC", cada estudio
+conserva sus propias filas y **el robot lee SUNAT una sola vez por RUC**. Al terminar bien, el mismo código
+que guarda la lectura la aplica a las "hermanas" (la misma empresa en otros estudios) y deja un trabajo
+espejo marcado `compartida`. Así lo que decide cada estudio (revisado, leído, decisiones de compras,
+notas) sigue igual que hoy, sin migrar datos. Los PDF del buzón no se copian: se reutiliza el mismo archivo.
+
+- **Clave validada:** `empresas.clave_sol_validada_en` se marca cuando la Clave SOL entra bien a SUNAT y se
+  borra si SUNAT la rechaza o si el estudio la cambia. La migración la llena con la última lectura correcta
+  hecha después del último cambio de clave. Solo se comparte entre empresas con la clave validada.
+- **Robots:** el chequeo nocturno, las lecturas de Cumplimiento y la liquidación automática mandan un robot
+  por RUC (en la liquidación, de preferencia el de la empresa con API del SIRE propia). Si el buzón de un
+  estudio falla, se encola la lectura de las hermanas (`origen="relevo"`).
+- **Qué se comparte:** buzón (mensajes y documentos; lo ya leído en SUNAT entra como leído y la historia
+  antigua no dispara avisos), estados del SIRE, deudas, declaraciones, detracciones (por tramo) y RxH.
+  En liquidación en vivo: los datos leídos de cada fuente para las hermanas que la tienen activada.
+- **Liquidación en vivo:** si otro estudio ya tiene los datos, en el panel y en la ficha de la empresa sale
+  *"Ya contamos con los datos de liquidación en vivo de esta empresa. Puedes activarla directamente."* Al
+  activarla se copian sus datos (evento "datos compartidos"). Si no tiene API del SIRE propia, usa la de la
+  hermana mientras esa API funcione.
+- **En pantalla:** "Leído por otro estudio" en Datos de SUNAT del tablero y en la actividad del Inicio.
+
+Pendiente o fuera de esta fase:
+- Ficha RUC y reporte tributario siguen leyéndose por estudio (son a pedido).
+- Las pantallas de deudas, SIRE y declaraciones aún no dicen que la lectura vino de otro estudio.
+- "Comprobantes de pago visible si otro estudio tiene la liquidación" se hace con la pantalla (Fase 3).

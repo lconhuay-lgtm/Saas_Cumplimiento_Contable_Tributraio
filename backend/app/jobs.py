@@ -15,7 +15,7 @@ from app.models import (
     ConsultaJob, FichaRucJob, ReporteTributarioJob, Empresa, CredencialSol, MensajeBuzon, Usuario,
     TareaObligacion, ConsultaSireJob, SireEstadoPeriodo, ConsultaDeudasJob, ValorDeuda,
     ConsultaDeclaracionesJob, DeclaracionSunat, EmbargoNotificado, RecCoactiva, ConsultaDetraccionesJob, DetraccionPago,
-    DetraccionCobertura, ConsultaRxhJob,
+    DetraccionCobertura, ConsultaRxhJob, Tenant,
 )
 from app.security import descifrar_clave_sol, crear_token_ingreso_directo
 from app.rate_limit import adquirir_slot_global, liberar_slot_global, limite_mensajes_por_consulta
@@ -25,6 +25,7 @@ from app.email_utils import enviar_aviso_deudas_nuevas, enviar_notificacion_mens
 from app.cronograma_sunat import _PATRONES_SIN_OBLIGACIONES
 from app.tareas import revisar_obligacion_plame, sincronizar_tareas_con_sunat
 from app.hora_peru import ZONA_PERU, etiqueta_de_dia, hoy_peru
+from app.datos_por_ruc import compartir, hermanas, registrar_ingreso
 
 MAX_INTENTOS = 2
 ESPERA_ENTRE_INTENTOS_SEG = 15
@@ -197,6 +198,172 @@ def _reintentar_buzon_sin_lista(db, empresa_id: str) -> str:
     return reintento.id
 
 
+def copiar_mensajes_buzon(
+    db, origen: Empresa, destino: Empresa, de_esta_corrida: set[str], bandeja_leida: dict[str, bool],
+) -> list[MensajeBuzon]:
+    """
+    Datos por RUC: pasa a la misma empresa de otro estudio los mensajes del
+    buzon que le faltan (y el PDF o el texto que le falte a los que ya tiene).
+    El PDF no se copia: se reusa la referencia. "Leido" es de cada estudio:
+    llegan sin leer, salvo los de Buzon Mensajes que SUNAT ya da por leidos.
+    Los que no salieron en esta corrida (historial que el otro estudio no
+    tenia) entran sin aviso. Devuelve los nuevos de esta corrida, para avisar.
+    """
+    propios = {m.mensaje_externo_id: m for m in db.query(MensajeBuzon).filter(MensajeBuzon.empresa_id == destino.id)}
+    nuevos = []
+    for m in db.query(MensajeBuzon).filter(MensajeBuzon.empresa_id == origen.id):
+        tiene = propios.get(m.mensaje_externo_id)
+        if tiene is not None:
+            if tiene.documento_ref is None and m.documento_ref:
+                tiene.documento_ref = m.documento_ref
+            if tiene.contenido_texto is None and m.contenido_texto:
+                tiene.contenido_texto = m.contenido_texto
+            continue
+        de_ahora = m.mensaje_externo_id in de_esta_corrida
+        copia = MensajeBuzon(
+            empresa_id=destino.id, mensaje_externo_id=m.mensaje_externo_id, fecha_publicacion=m.fecha_publicacion,
+            asunto=m.asunto, tipo=m.tipo, leido=bandeja_leida.get(m.mensaje_externo_id, False),
+            documento_ref=m.documento_ref, origen=m.origen, contenido_texto=m.contenido_texto, notificado_popup=not de_ahora,
+        )
+        db.add(copia)
+        if de_ahora:
+            nuevos.append(copia)
+    return nuevos
+
+
+def _relevar_hermanas_buzon(db, empresa: Empresa, job: ConsultaJob) -> None:
+    """
+    Si fallo la consulta masiva de una empresa que leia por todo su RUC, la
+    misma empresa en los otros estudios (que se saltaron por eso) se consulta
+    con su propia clave, para no quedarse sin revisar el buzon ese dia.
+    """
+    from app.queue_conn import cola_consultas
+
+    otras = (
+        db.query(Empresa)
+        .join(Tenant, Tenant.id == Empresa.tenant_id)
+        .join(CredencialSol, CredencialSol.empresa_id == Empresa.id)
+        .filter(
+            Empresa.ruc == empresa.ruc, Empresa.id != empresa.id, Empresa.activo.is_(True), Tenant.activo.is_(True),
+            Empresa.clave_sol_validada_en.isnot(None),
+        )
+        .all()
+    )
+    for otra in otras:
+        ya = db.query(ConsultaJob.id).filter(ConsultaJob.empresa_id == otra.id, ConsultaJob.creado_en >= job.creado_en).first()
+        if ya:
+            continue
+        relevo = ConsultaJob(empresa_id=otra.id, solicitado_por=None, estado="pendiente", origen="relevo")
+        db.add(relevo)
+        db.commit()
+        cola_consultas.enqueue(ejecutar_consulta_buzon, relevo.id, job_timeout="10m")
+        logger.info(f"Consulta del buzon de {otra.ruc} (otro estudio) en relevo de {job.id}")
+
+
+def _actualizar_contribuyente(db, empresa: Empresa, resultado: dict) -> None:
+    """Razon social, condicion de domicilio y estado del contribuyente leidos al entrar (tambien para la misma empresa en otros estudios)."""
+    # SUNAT es la fuente de verdad del nombre de la empresa -- lo que
+    # haya en la base (tipeado a mano o traido de un Excel importado) se
+    # corrige con el nombre real apenas se detecta, SIN esperar a que
+    # el resto de la consulta termine bien. Se hace ANTES de revisar
+    # resultado["ok"] a proposito: el nombre se lee del banner de
+    # bienvenida justo despues del login, que puede tener exito aunque
+    # un paso posterior (navegar al Buzon Electronico) falle -- perder
+    # ese dato ya verificado solo porque el resto de la consulta no
+    # llego a buen puerto seria tirar informacion valida a la basura.
+    # Comparacion insensible a mayusculas/espacios/punto final, y con
+    # una heuristica aparte para ignorar probables truncamientos del
+    # propio banner de SUNAT (ver _es_probable_truncamiento).
+    razon_social_sunat = (resultado.get("razon_social_sunat") or "").strip()
+    nombre_actual = (empresa.razon_social or "").strip()
+    if razon_social_sunat and _normalizar_nombre(razon_social_sunat) != _normalizar_nombre(nombre_actual):
+        if _es_probable_truncamiento(nombre_actual, razon_social_sunat):
+            logger.info(
+                f"Se ignora un probable recorte del banner de SUNAT para {empresa.ruc}: "
+                f"SUNAT mostro '{razon_social_sunat}' pero se mantiene '{nombre_actual}' (mas completo)"
+            )
+        else:
+            logger.info(
+                f"Actualizando razon social de {empresa.ruc} segun SUNAT: "
+                f"'{nombre_actual}' -> '{razon_social_sunat}'"
+            )
+            empresa.razon_social = razon_social_sunat
+
+    # Condicion del domicilio fiscal -- mismo razonamiento que la razon
+    # social (se guarda apenas se detecta, no solo si toda la consulta
+    # termina bien). A diferencia de la razon social no hay heuristica
+    # de truncamiento: son 2-3 palabras fijas (Habido/No Habido/No
+    # Hallado), sin riesgo de recorte por ancho de pantalla.
+    condicion_domicilio = (resultado.get("condicion_domicilio") or "").strip()
+    if condicion_domicilio and condicion_domicilio != (empresa.condicion_domicilio or ""):
+        logger.info(
+            f"Actualizando condicion de domicilio de {empresa.ruc}: "
+            f"'{empresa.condicion_domicilio}' -> '{condicion_domicilio}'"
+        )
+        # Solo se registra como "cambio" (para el aviso del Dashboard) si
+        # ya habia un valor previo conocido -- la primera vez que se
+        # detecta para una empresa no es un cambio, es el punto de
+        # partida.
+        if empresa.condicion_domicilio is not None:
+            empresa.condicion_domicilio_anterior = empresa.condicion_domicilio
+            empresa.condicion_domicilio_actualizada_en = datetime.now(timezone.utc)
+        empresa.condicion_domicilio = condicion_domicilio
+
+    # Estado del contribuyente (Activo/Baja de Oficio/etc.) -- mismo
+    # razonamiento que la condicion de domicilio (se guarda apenas se
+    # detecta, y solo cuenta como "cambio" para el aviso del Dashboard
+    # si ya habia un valor previo conocido). A diferencia de la
+    # condicion de domicilio, este dato se lee entrando a la Ficha RUC
+    # (ver core_scraper.web_navigation._leer_estado_contribuyente), no
+    # del navbar normal -- confirmado que no aparece ahi con un
+    # diagnostico real.
+    estado_contribuyente = (resultado.get("estado_contribuyente") or "").strip()
+    if estado_contribuyente and estado_contribuyente != (empresa.estado_contribuyente or ""):
+        logger.info(
+            f"Actualizando estado del contribuyente de {empresa.ruc}: "
+            f"'{empresa.estado_contribuyente}' -> '{estado_contribuyente}'"
+        )
+        if empresa.estado_contribuyente is not None:
+            empresa.estado_contribuyente_anterior = empresa.estado_contribuyente
+            empresa.estado_contribuyente_actualizado_en = datetime.now(timezone.utc)
+        empresa.estado_contribuyente = estado_contribuyente
+
+        # La empresa paso a baja/suspension recien ahora: ya no tiene
+        # obligaciones corrientes (mismo criterio que
+        # cronograma_sunat._empresas_para_cronograma, que ya evita
+        # generarle tareas NUEVAS de aqui en adelante). Pero las tareas
+        # automaticas (IGV-Renta/Planilla/etc., proceso="automatica")
+        # que ya se habian creado ANTES de este cambio -- de un mes en
+        # que la empresa todavia estaba activa -- se quedaban pendientes
+        # para siempre y terminaban marcadas como "vencidas" sin que la
+        # empresa deba declarar nada. Las tareas manuales (creadas a
+        # mano por el usuario, ej. "tramite de cierre") no se tocan.
+        if any(patron.strip("%") in estado_contribuyente.upper() for patron in _PATRONES_SIN_OBLIGACIONES):
+            tareas_obsoletas = (
+                db.query(TareaObligacion)
+                .filter(
+                    TareaObligacion.empresa_id == empresa.id,
+                    TareaObligacion.estado == "pendiente",
+                    TareaObligacion.proceso == "automatica",
+                )
+                .all()
+            )
+            if tareas_obsoletas:
+                logger.info(
+                    f"{empresa.ruc} paso a '{estado_contribuyente}': se marcan "
+                    f"{len(tareas_obsoletas)} tarea(s) automatica(s) pendiente(s) como 'no_aplica'."
+                )
+                for t in tareas_obsoletas:
+                    t.estado = "no_aplica"
+
+    # Se actualiza SIEMPRE que esta corrida haya intentado leerlo (haya
+    # cambiado el valor o no) -- es lo que decide si la PROXIMA consulta
+    # se salta este paso. Distinto de estado_contribuyente_actualizado_en,
+    # que solo se toca cuando el valor cambia.
+    if resultado.get("estado_contribuyente_verificado"):
+        empresa.estado_contribuyente_verificado_en = datetime.now(timezone.utc)
+
+
 def ejecutar_consulta_buzon(job_id: str):
     db = SessionLocal()
 
@@ -325,106 +492,8 @@ def ejecutar_consulta_buzon(job_id: str):
         finally:
             liberar_slot_global(token_slot)
 
-        # SUNAT es la fuente de verdad del nombre de la empresa -- lo que
-        # haya en la base (tipeado a mano o traido de un Excel importado) se
-        # corrige con el nombre real apenas se detecta, SIN esperar a que
-        # el resto de la consulta termine bien. Se hace ANTES de revisar
-        # resultado["ok"] a proposito: el nombre se lee del banner de
-        # bienvenida justo despues del login, que puede tener exito aunque
-        # un paso posterior (navegar al Buzon Electronico) falle -- perder
-        # ese dato ya verificado solo porque el resto de la consulta no
-        # llego a buen puerto seria tirar informacion valida a la basura.
-        # Comparacion insensible a mayusculas/espacios/punto final, y con
-        # una heuristica aparte para ignorar probables truncamientos del
-        # propio banner de SUNAT (ver _es_probable_truncamiento).
-        razon_social_sunat = (resultado.get("razon_social_sunat") or "").strip()
-        nombre_actual = (empresa.razon_social or "").strip()
-        if razon_social_sunat and _normalizar_nombre(razon_social_sunat) != _normalizar_nombre(nombre_actual):
-            if _es_probable_truncamiento(nombre_actual, razon_social_sunat):
-                logger.info(
-                    f"Se ignora un probable recorte del banner de SUNAT para {empresa.ruc}: "
-                    f"SUNAT mostro '{razon_social_sunat}' pero se mantiene '{nombre_actual}' (mas completo)"
-                )
-            else:
-                logger.info(
-                    f"Actualizando razon social de {empresa.ruc} segun SUNAT: "
-                    f"'{nombre_actual}' -> '{razon_social_sunat}'"
-                )
-                empresa.razon_social = razon_social_sunat
-
-        # Condicion del domicilio fiscal -- mismo razonamiento que la razon
-        # social (se guarda apenas se detecta, no solo si toda la consulta
-        # termina bien). A diferencia de la razon social no hay heuristica
-        # de truncamiento: son 2-3 palabras fijas (Habido/No Habido/No
-        # Hallado), sin riesgo de recorte por ancho de pantalla.
-        condicion_domicilio = (resultado.get("condicion_domicilio") or "").strip()
-        if condicion_domicilio and condicion_domicilio != (empresa.condicion_domicilio or ""):
-            logger.info(
-                f"Actualizando condicion de domicilio de {empresa.ruc}: "
-                f"'{empresa.condicion_domicilio}' -> '{condicion_domicilio}'"
-            )
-            # Solo se registra como "cambio" (para el aviso del Dashboard) si
-            # ya habia un valor previo conocido -- la primera vez que se
-            # detecta para una empresa no es un cambio, es el punto de
-            # partida.
-            if empresa.condicion_domicilio is not None:
-                empresa.condicion_domicilio_anterior = empresa.condicion_domicilio
-                empresa.condicion_domicilio_actualizada_en = datetime.now(timezone.utc)
-            empresa.condicion_domicilio = condicion_domicilio
-
-        # Estado del contribuyente (Activo/Baja de Oficio/etc.) -- mismo
-        # razonamiento que la condicion de domicilio (se guarda apenas se
-        # detecta, y solo cuenta como "cambio" para el aviso del Dashboard
-        # si ya habia un valor previo conocido). A diferencia de la
-        # condicion de domicilio, este dato se lee entrando a la Ficha RUC
-        # (ver core_scraper.web_navigation._leer_estado_contribuyente), no
-        # del navbar normal -- confirmado que no aparece ahi con un
-        # diagnostico real.
-        estado_contribuyente = (resultado.get("estado_contribuyente") or "").strip()
-        if estado_contribuyente and estado_contribuyente != (empresa.estado_contribuyente or ""):
-            logger.info(
-                f"Actualizando estado del contribuyente de {empresa.ruc}: "
-                f"'{empresa.estado_contribuyente}' -> '{estado_contribuyente}'"
-            )
-            if empresa.estado_contribuyente is not None:
-                empresa.estado_contribuyente_anterior = empresa.estado_contribuyente
-                empresa.estado_contribuyente_actualizado_en = datetime.now(timezone.utc)
-            empresa.estado_contribuyente = estado_contribuyente
-
-            # La empresa paso a baja/suspension recien ahora: ya no tiene
-            # obligaciones corrientes (mismo criterio que
-            # cronograma_sunat._empresas_para_cronograma, que ya evita
-            # generarle tareas NUEVAS de aqui en adelante). Pero las tareas
-            # automaticas (IGV-Renta/Planilla/etc., proceso="automatica")
-            # que ya se habian creado ANTES de este cambio -- de un mes en
-            # que la empresa todavia estaba activa -- se quedaban pendientes
-            # para siempre y terminaban marcadas como "vencidas" sin que la
-            # empresa deba declarar nada. Las tareas manuales (creadas a
-            # mano por el usuario, ej. "tramite de cierre") no se tocan.
-            if any(patron.strip("%") in estado_contribuyente.upper() for patron in _PATRONES_SIN_OBLIGACIONES):
-                tareas_obsoletas = (
-                    db.query(TareaObligacion)
-                    .filter(
-                        TareaObligacion.empresa_id == empresa.id,
-                        TareaObligacion.estado == "pendiente",
-                        TareaObligacion.proceso == "automatica",
-                    )
-                    .all()
-                )
-                if tareas_obsoletas:
-                    logger.info(
-                        f"{empresa.ruc} paso a '{estado_contribuyente}': se marcan "
-                        f"{len(tareas_obsoletas)} tarea(s) automatica(s) pendiente(s) como 'no_aplica'."
-                    )
-                    for t in tareas_obsoletas:
-                        t.estado = "no_aplica"
-
-        # Se actualiza SIEMPRE que esta corrida haya intentado leerlo (haya
-        # cambiado el valor o no) -- es lo que decide si la PROXIMA consulta
-        # se salta este paso. Distinto de estado_contribuyente_actualizado_en,
-        # que solo se toca cuando el valor cambia.
-        if resultado.get("estado_contribuyente_verificado"):
-            empresa.estado_contribuyente_verificado_en = datetime.now(timezone.utc)
+        _actualizar_contribuyente(db, empresa, resultado)
+        registrar_ingreso(empresa, resultado)
 
         if not resultado["ok"]:
             job.estado = "error"
@@ -435,6 +504,8 @@ def ejecutar_consulta_buzon(job_id: str):
             logger.warning(f"Job {job_id} fallo para {empresa.ruc}: {job.error}")
             if job.origen == "masiva" and job.error.startswith(PREFIJO_ERROR_BUZON_SIN_LISTA):
                 _reintentar_buzon_sin_lista(db, empresa.id)
+            elif job.origen == "masiva":
+                _relevar_hermanas_buzon(db, empresa, job)
             return
 
         nuevos = 0
@@ -559,6 +630,22 @@ def ejecutar_consulta_buzon(job_id: str):
                 for m in mensajes_nuevos_objs
             ]
             _notificar_mensajes_nuevos(db, empresa, info_mensajes_nuevos)
+
+        # La misma empresa en otros estudios recibe esta lectura (app/datos_por_ruc.py).
+        bandeja_leida = {_mensaje_id_buzon_mensajes(m["id_sunat"]): bool(m.get("leido")) for m in resultado.get("mensajes_bandeja", [])}
+
+        def _copiar(hermana: Empresa, espejo: ConsultaJob):
+            _actualizar_contribuyente(db, hermana, resultado)
+            hermana.ultima_consulta_en = datetime.now(timezone.utc)
+            copiados = copiar_mensajes_buzon(db, empresa, hermana, vistos_en_esta_corrida, bandeja_leida)
+            espejo.mensajes_nuevos = len(copiados)
+            if not copiados:
+                return None
+            db.flush()
+            info = [{"asunto": m.asunto, "mensaje_id": m.id, "tiene_documento": m.documento_ref is not None} for m in copiados]
+            return lambda: _notificar_mensajes_nuevos(db, hermana, info)
+
+        compartir(db, empresa, ConsultaJob, job, _copiar, campos=("origen",))
 
     except Exception as e:
         logger.exception(f"Error ejecutando job {job_id}")
@@ -826,6 +913,28 @@ def _sire_presentado(cod_estado: str, des_estado: str) -> bool:
     return cod_estado in ("01", "02")
 
 
+def aplicar_estados_sire(db, empresa_id: str, libros: dict[str, list[dict]], ahora: datetime) -> int:
+    """Alta o actualizacion del estado de cada periodo SIRE leido ({"RVIE": [...], "RCE": [...]})."""
+    existentes = {
+        (e.libro, e.periodo): e
+        for e in db.query(SireEstadoPeriodo).filter(SireEstadoPeriodo.empresa_id == empresa_id)
+    }
+    actualizados = 0
+    for libro, periodos in libros.items():
+        for p in periodos:
+            fila = existentes.get((libro, p["periodo"]))
+            if fila is None:
+                fila = SireEstadoPeriodo(empresa_id=empresa_id, libro=libro, periodo=p["periodo"])
+                db.add(fila)
+                existentes[(libro, p["periodo"])] = fila
+            fila.cod_estado = p["cod_estado"][:5]
+            fila.des_estado = p["des_estado"][:60]
+            fila.presentado = _sire_presentado(p["cod_estado"], p["des_estado"])
+            fila.actualizado_en = ahora
+            actualizados += 1
+    return actualizados
+
+
 def ejecutar_consulta_sire(job_id: str):
     """Lee de SUNAT el estado de presentacion de todos los periodos SIRE (RVIE y RCE) de una empresa y los guarda."""
     db = SessionLocal()
@@ -888,6 +997,7 @@ def ejecutar_consulta_sire(job_id: str):
         finally:
             liberar_slot_global(token_slot)
 
+        registrar_ingreso(empresa, resultado)
         if not resultado["ok"]:
             job.estado = "error"
             job.error = (resultado["error"] or "Error desconocido")[:1000]
@@ -897,31 +1007,19 @@ def ejecutar_consulta_sire(job_id: str):
             return
 
         ahora = datetime.now(timezone.utc)
-        existentes = {
-            (e.libro, e.periodo): e
-            for e in db.query(SireEstadoPeriodo).filter(SireEstadoPeriodo.empresa_id == empresa.id)
-        }
-        actualizados = 0
-        for libro, periodos in resultado["libros"].items():
-            for p in periodos:
-                fila = existentes.get((libro, p["periodo"]))
-                if fila is None:
-                    fila = SireEstadoPeriodo(empresa_id=empresa.id, libro=libro, periodo=p["periodo"])
-                    db.add(fila)
-                fila.cod_estado = p["cod_estado"][:5]
-                fila.des_estado = p["des_estado"][:60]
-                fila.presentado = _sire_presentado(p["cod_estado"], p["des_estado"])
-                fila.actualizado_en = ahora
-                actualizados += 1
 
-        db.flush()
-        sincronizar_tareas_con_sunat(db, empresa.id)
+        def _aplicar(destino: Empresa, j: ConsultaSireJob) -> None:
+            j.periodos_actualizados = aplicar_estados_sire(db, destino.id, resultado["libros"], ahora)
+            db.flush()
+            sincronizar_tareas_con_sunat(db, destino.id)
+
+        _aplicar(empresa, job)
         job.estado = "completado"
-        job.periodos_actualizados = actualizados
         job.finalizado_en = ahora
         db.commit()
         _reportar_etapa(None)
-        logger.info(f"ConsultaSireJob {job_id} completado para {empresa.ruc}: {actualizados} periodo(s)")
+        logger.info(f"ConsultaSireJob {job_id} completado para {empresa.ruc}: {job.periodos_actualizados} periodo(s)")
+        compartir(db, empresa, ConsultaSireJob, job, _aplicar)
 
     except Exception as e:
         logger.exception(f"Error ejecutando ConsultaSireJob {job_id}")
@@ -1266,6 +1364,7 @@ def ejecutar_consulta_deudas(job_id: str):
         finally:
             liberar_slot_global(token_slot)
 
+        registrar_ingreso(empresa, resultado)
         if not resultado["ok"]:
             job.estado = "error"
             job.error = (resultado["error"] or "Error desconocido")[:1000]
@@ -1275,53 +1374,58 @@ def ejecutar_consulta_deudas(job_id: str):
             return
 
         ahora = datetime.now(timezone.utc)
-        ya_tenia_lectura = (
-            db.query(ConsultaDeudasJob.id)
-            .filter(
-                ConsultaDeudasJob.empresa_id == empresa.id,
-                ConsultaDeudasJob.estado == "completado",
-                ConsultaDeudasJob.id != job.id,
-            )
-            .first()
-        ) is not None
-        cuenta = aplicar_lectura_valores(db, empresa.id, resultado["valores"], ahora, avisar_nuevos=ya_tenia_lectura)
-        completar_tareas_por_referencia(
-            db, empresa.id, [f"valor:{n}" for n in cuenta["desaparecidos"]],
-            "el valor ya no figura como pendiente en SUNAT (pagado, fraccionado o anulado)",
-        )
-        embargos_nuevos = []
-        if resultado.get("embargos") is not None:
-            # La primera lectura de embargos tambien es linea base aunque los
-            # valores ya se leyeran antes (los embargos se agregaron despues).
-            ya_tenia_embargos = (
+
+        def _aplicar(destino: Empresa, j: ConsultaDeudasJob) -> None:
+            ya_tenia_lectura = (
                 db.query(ConsultaDeudasJob.id)
                 .filter(
-                    ConsultaDeudasJob.empresa_id == empresa.id,
-                    ConsultaDeudasJob.embargos_leidos.is_(True),
-                    ConsultaDeudasJob.id != job.id,
+                    ConsultaDeudasJob.empresa_id == destino.id,
+                    ConsultaDeudasJob.estado == "completado",
+                    ConsultaDeudasJob.id != j.id,
                 )
                 .first()
             ) is not None
-            novedades = aplicar_lectura_embargos(db, empresa.id, resultado["embargos"], ahora, avisar_nuevos=ya_tenia_embargos)
-            job.embargos_leidos = True
-            embargos_nuevos = novedades["nuevos_activos"]
+            cuenta = aplicar_lectura_valores(db, destino.id, resultado["valores"], ahora, avisar_nuevos=ya_tenia_lectura)
             completar_tareas_por_referencia(
-                db, empresa.id, [f"embargo:{rc}" for rc in novedades["levantados"]], "SUNAT muestra el embargo como Levantado",
+                db, destino.id, [f"valor:{n}" for n in cuenta["desaparecidos"]],
+                "el valor ya no figura como pendiente en SUNAT (pagado, fraccionado o anulado)",
             )
-        if resultado.get("recs") is not None:
-            aplicar_lectura_recs(db, empresa.id, resultado["recs"], ahora)
-        db.flush()
-        avisar_novedades_deuda(db, empresa, cuenta["para_avisar"], embargos_nuevos)
+            embargos_nuevos = []
+            if resultado.get("embargos") is not None:
+                # La primera lectura de embargos tambien es linea base aunque los
+                # valores ya se leyeran antes (los embargos se agregaron despues).
+                ya_tenia_embargos = (
+                    db.query(ConsultaDeudasJob.id)
+                    .filter(
+                        ConsultaDeudasJob.empresa_id == destino.id,
+                        ConsultaDeudasJob.embargos_leidos.is_(True),
+                        ConsultaDeudasJob.id != j.id,
+                    )
+                    .first()
+                ) is not None
+                novedades = aplicar_lectura_embargos(db, destino.id, resultado["embargos"], ahora, avisar_nuevos=ya_tenia_embargos)
+                j.embargos_leidos = True
+                embargos_nuevos = novedades["nuevos_activos"]
+                completar_tareas_por_referencia(
+                    db, destino.id, [f"embargo:{rc}" for rc in novedades["levantados"]], "SUNAT muestra el embargo como Levantado",
+                )
+            if resultado.get("recs") is not None:
+                aplicar_lectura_recs(db, destino.id, resultado["recs"], ahora)
+            db.flush()
+            avisar_novedades_deuda(db, destino, cuenta["para_avisar"], embargos_nuevos)
+            j.valores_vigentes = cuenta["vigentes"]
+            j.valores_nuevos = cuenta["nuevos"]
+
+        _aplicar(empresa, job)
         job.estado = "completado"
-        job.valores_vigentes = cuenta["vigentes"]
-        job.valores_nuevos = cuenta["nuevos"]
         job.finalizado_en = ahora
         db.commit()
         _reportar_etapa(None)
         logger.info(
             f"ConsultaDeudasJob {job_id} completado para {empresa.ruc}: "
-            f"{cuenta['vigentes']} vigente(s), {cuenta['nuevos']} nuevo(s)"
+            f"{job.valores_vigentes} vigente(s), {job.valores_nuevos} nuevo(s)"
         )
+        compartir(db, empresa, ConsultaDeudasJob, job, _aplicar)
 
     except Exception as e:
         logger.exception(f"Error ejecutando ConsultaDeudasJob {job_id}")
@@ -1436,6 +1540,7 @@ def ejecutar_consulta_declaraciones(job_id: str):
         finally:
             liberar_slot_global(token_slot)
 
+        registrar_ingreso(empresa, resultado)
         if not resultado["ok"]:
             job.estado = "error"
             job.error = (resultado["error"] or "Error desconocido")[:1000]
@@ -1445,18 +1550,22 @@ def ejecutar_consulta_declaraciones(job_id: str):
             return
 
         ahora = datetime.now(timezone.utc)
-        leidos = aplicar_lectura_declaraciones(
-            db, empresa.id, resultado["declaraciones"], resultado["desde"], resultado["hasta"], ahora
-        )
-        db.flush()
-        sincronizar_tareas_con_sunat(db, empresa.id)
-        revisar_obligacion_plame(db, empresa.id)
+
+        def _aplicar(destino: Empresa, j: ConsultaDeclaracionesJob) -> None:
+            j.formularios_leidos = aplicar_lectura_declaraciones(
+                db, destino.id, resultado["declaraciones"], resultado["desde"], resultado["hasta"], ahora
+            )
+            db.flush()
+            sincronizar_tareas_con_sunat(db, destino.id)
+            revisar_obligacion_plame(db, destino.id)
+
+        _aplicar(empresa, job)
         job.estado = "completado"
-        job.formularios_leidos = leidos
         job.finalizado_en = ahora
         db.commit()
         _reportar_etapa(None)
-        logger.info(f"ConsultaDeclaracionesJob {job_id} completado para {empresa.ruc}: {leidos} formulario(s)")
+        logger.info(f"ConsultaDeclaracionesJob {job_id} completado para {empresa.ruc}: {job.formularios_leidos} formulario(s)")
+        compartir(db, empresa, ConsultaDeclaracionesJob, job, _aplicar)
 
     except Exception as e:
         logger.exception(f"Error ejecutando ConsultaDeclaracionesJob {job_id}")
@@ -1610,12 +1719,24 @@ def _ejecutar_consulta_detracciones(job_id: str):
         from adapter import consultar_detracciones
 
         automatica = job.modo in ("carga_inicial", "semanal")
+        otras = hermanas(db, empresa)  # la misma empresa en otros estudios (app/datos_por_ruc.py)
 
         def _guardar_tramo(desde, hasta, depositos):
-            registrar_tramo_detracciones(
-                db, empresa.id, desde, hasta, depositos, datetime.now(timezone.utc),
-                completa_hasta=job.fecha_hasta if job.modo == "carga_inicial" else None,
-            )
+            ahora_tramo = datetime.now(timezone.utc)
+            completa_hasta = job.fecha_hasta if job.modo == "carga_inicial" else None
+            registrar_tramo_detracciones(db, empresa.id, desde, hasta, depositos, ahora_tramo, completa_hasta=completa_hasta)
+            for otra in otras:
+                try:
+                    # Sin historial propio, el tramo solo cuenta como cubierto si es el inicio de lo pedido:
+                    # si no, quedaria marcada como completa con un hueco al principio.
+                    if db.get(DetraccionCobertura, otra.id) is None and desde > job.fecha_desde:
+                        aplicar_lectura_detracciones(db, otra.id, depositos, ahora_tramo)
+                        db.commit()
+                    else:
+                        registrar_tramo_detracciones(db, otra.id, desde, hasta, depositos, ahora_tramo, completa_hasta=completa_hasta)
+                except Exception:
+                    logger.exception(f"No se pudo copiar el tramo de detracciones de {empresa.ruc} a la empresa {otra.id}")
+                    db.rollback()
 
         token_slot = adquirir_slot_global()
         try:
@@ -1648,22 +1769,30 @@ def _ejecutar_consulta_detracciones(job_id: str):
         finally:
             liberar_slot_global(token_slot)
 
+        registrar_ingreso(empresa, resultado)
         if not resultado["ok"]:
             _fallar(job, resultado["error"])
             return
 
         ahora = datetime.now(timezone.utc)
-        # Las automaticas ya guardaron cada tramo al leerlo (registrar_tramo_detracciones).
-        leidos = (
-            len(resultado["detracciones"]) if automatica
-            else aplicar_lectura_detracciones(db, empresa.id, resultado["detracciones"], ahora)
-        )
+
+        def _aplicar(destino: Empresa, j: ConsultaDetraccionesJob) -> None:
+            # Las automaticas ya guardaron cada tramo al leerlo (registrar_tramo_detracciones).
+            j.depositos_leidos = (
+                len(resultado["detracciones"]) if automatica
+                else aplicar_lectura_detracciones(db, destino.id, resultado["detracciones"], ahora)
+            )
+
+        _aplicar(empresa, job)
         job.estado = "completado"
-        job.depositos_leidos = leidos
         job.finalizado_en = ahora
         db.commit()
         _reportar_etapa(None)
-        logger.info(f"ConsultaDetraccionesJob {job_id} completado para {empresa.ruc}: {leidos} deposito(s)")
+        logger.info(f"ConsultaDetraccionesJob {job_id} completado para {empresa.ruc}: {job.depositos_leidos} deposito(s)")
+        compartir(
+            db, empresa, ConsultaDetraccionesJob, job, _aplicar,
+            campos=("fecha_desde", "fecha_hasta", "periodo", "tipos_cuenta", "tipos_pago", "modo"),
+        )
 
     except Exception as e:
         logger.exception(f"Error ejecutando ConsultaDetraccionesJob {job_id}")
@@ -1746,20 +1875,25 @@ def ejecutar_consulta_rxh(job_id: str):
         finally:
             liberar_slot_global(token_slot)
 
+        registrar_ingreso(empresa, resultado)
         if not resultado["ok"]:
             _fallar(job, resultado["error"] or "Error desconocido")
             return
 
         ahora = datetime.now(timezone.utc)
-        leidos = aplicar_lectura_rxh(db, empresa.id, job.periodo, resultado["recibos"], ahora)
-        db.flush()
-        revisar_obligacion_plame(db, empresa.id)
+
+        def _aplicar(destino: Empresa, j: ConsultaRxhJob) -> None:
+            j.recibos_leidos = aplicar_lectura_rxh(db, destino.id, job.periodo, resultado["recibos"], ahora)
+            db.flush()
+            revisar_obligacion_plame(db, destino.id)
+
+        _aplicar(empresa, job)
         job.estado = "completado"
-        job.recibos_leidos = leidos
         job.finalizado_en = ahora
         db.commit()
         _reportar_etapa(None)
-        logger.info(f"ConsultaRxhJob {job_id} completado para {empresa.ruc} {job.periodo}: {leidos} recibo(s)")
+        logger.info(f"ConsultaRxhJob {job_id} completado para {empresa.ruc} {job.periodo}: {job.recibos_leidos} recibo(s)")
+        compartir(db, empresa, ConsultaRxhJob, job, _aplicar, campos=("periodo",))
 
     except Exception as e:
         logger.exception(f"Error ejecutando ConsultaRxhJob {job_id}")
