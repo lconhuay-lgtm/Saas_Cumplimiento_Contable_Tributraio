@@ -1,10 +1,10 @@
 "use client";
-import { Suspense, useEffect, useMemo, useState } from "react";
+import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { useParams, useRouter, useSearchParams } from "next/navigation";
 import {
-  AlertTriangle, CheckCircle2, ChevronLeft, ChevronRight, Circle, CloudDownload, Download, ExternalLink, FileArchive, FileSpreadsheet,
-  Loader2, Lock, Upload, X,
+  AlertTriangle, ArrowLeft, CalendarDays, CalendarRange, Check, CheckCircle2, ChevronLeft, ChevronRight, Circle, CloudDownload, Download,
+  ExternalLink, FileArchive, FileCode2, FileSpreadsheet, FileText, Loader2, Lock, ShieldCheck, Upload, X,
 } from "lucide-react";
 import Sidebar from "../../../../components/Sidebar";
 import { api, getToken } from "../../../../lib/api";
@@ -240,26 +240,73 @@ function Opciones({ valor, onCambiar, opciones }) {
   );
 }
 
-const CONTENIDOS = [
-  { id: "pdf", texto: "Solo PDF", ayuda: "Para imprimir o archivar. Las boletas que llegaron por pedido masivo no tienen PDF hasta que lo pidas." },
-  { id: "pdf_xml", texto: "PDF y XML", ayuda: "El XML trae los importes exactos de cada comprobante: es el que sirve para cruzar con la contabilidad." },
-  { id: "todo", texto: "PDF, XML y CDR", ayuda: "Además la constancia de SUNAT (CDR) de que aceptó cada comprobante." },
-  { id: "resumen", texto: "Solo resumen (Excel)", ayuda: "Una fila por comprobante: fecha, número, RUC, nombre, total y qué archivos tiene. Sin PDF ni XML." },
+// Ventana "Descargar": que archivos guardar en la PC, de que periodo y de que libro.
+const ARCHIVOS_DESCARGA = [
+  { id: "pdf", texto: "PDF", ayuda: "Para ver e imprimir", Icono: FileText },
+  { id: "xml", texto: "XML", ayuda: "Importes exactos, para cruzar con tu contabilidad", Icono: FileCode2 },
+  { id: "cdr", texto: "CDR", ayuda: "Constancia de que SUNAT lo aceptó", Icono: ShieldCheck },
 ];
+const NOMBRE_LIBRO = { "": "ventas y compras", RVIE: "ventas", RCE: "compras" };
 
 function megas(bytes) {
+  if (bytes < 1024 * 1024) return `${Math.max(1, Math.round(bytes / 1024))} KB`;
   return `${(bytes / (1024 * 1024)).toLocaleString("es-PE", { maximumFractionDigits: 1 })} MB`;
 }
 
-/** Ventana "Descargar": mes o año, ventas/compras, y que archivos. El año se arma en segundo plano. */
-function VentanaDescarga({ empresaId, ruc, periodo, libroInicial, onCerrar }) {
+/** ["PDF", "XML", "CDR"] -> "PDF, XML y CDR" */
+function listaHumana(partes) {
+  return partes.length < 2 ? partes.join("") : `${partes.slice(0, -1).join(", ")} y ${partes[partes.length - 1]}`;
+}
+
+function TarjetaOpcion({ activa, onClick, Icono, titulo, detalle, casilla = false }) {
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      aria-pressed={activa}
+      className={`flex w-full items-start gap-3 rounded-xl border p-3 text-left transition-all ${
+        activa ? "border-accent bg-accent-light ring-2 ring-accent/20" : "border-slate-200 bg-white hover:border-slate-300 hover:bg-slate-50"
+      }`}
+    >
+      <span className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-lg transition-colors ${activa ? "bg-accent text-white" : "bg-slate-100 text-slate-500"}`}>
+        <Icono size={18} strokeWidth={1.75} />
+      </span>
+      <span className="min-w-0 flex-1">
+        <span className="block text-sm font-semibold text-ink">{titulo}</span>
+        {detalle && <span className="mt-0.5 block text-xs leading-snug text-slate-500">{detalle}</span>}
+      </span>
+      <span
+        className={`mt-0.5 flex h-5 w-5 shrink-0 items-center justify-center border transition-colors ${casilla ? "rounded-md" : "rounded-full"} ${
+          activa ? "border-accent bg-accent text-white" : "border-slate-300 bg-white"
+        }`}
+      >
+        {activa && <Check size={13} strokeWidth={3} />}
+      </span>
+    </button>
+  );
+}
+
+function Circulo({ color, children }) {
+  return <div className={`flex h-16 w-16 items-center justify-center rounded-full animate-fade-in-up ${color}`}>{children}</div>;
+}
+
+function Dato({ children }) {
+  return <span className="rounded-full bg-slate-100 px-2.5 py-1 font-semibold text-slate-600">{children}</span>;
+}
+
+function VentanaDescarga({ empresaId, ruc, periodo, libroInicial, comprobantes, onCerrar, onDescargado }) {
   const anio = Number(periodo.slice(0, 4));
   const [alcance, setAlcance] = useState("mes");
   const [libro, setLibro] = useState(libroInicial);
-  const [contenido, setContenido] = useState("pdf_xml");
-  const [trabajando, setTrabajando] = useState(false);
+  const [tipos, setTipos] = useState({ pdf: true, xml: true, cdr: false });
+  const [resumen, setResumen] = useState(true);
+  // elegir -> bajando -> listo | error; el año pasa por "anual" mientras se prepara en el servidor.
+  const [fase, setFase] = useState("elegir");
+  const [avance, setAvance] = useState({ recibidos: 0, total: null });
+  const [resultado, setResultado] = useState(null);
   const [error, setError] = useState("");
   const [anual, setAnual] = useState(null);
+  const urlGuardada = useRef(null);
 
   useEffect(() => {
     const alPresionar = (e) => e.key === "Escape" && onCerrar();
@@ -267,141 +314,371 @@ function VentanaDescarga({ empresaId, ruc, periodo, libroInicial, onCerrar }) {
     return () => window.removeEventListener("keydown", alPresionar);
   }, [onCerrar]);
 
+  // El archivo bajado queda en memoria mientras la ventana esta abierta, por si hay que guardarlo otra vez.
+  useEffect(() => () => urlGuardada.current && URL.revokeObjectURL(urlGuardada.current), []);
+
   useEffect(() => {
     api.estadoZipAnualComprobantes(empresaId).then(setAnual).catch(() => {});
   }, [empresaId]);
 
-  const armandoAnual = ["en_cola", "armando"].includes(anual?.estado);
+  const preparandoAnual = ["en_cola", "armando"].includes(anual?.estado);
   useEffect(() => {
-    if (!armandoAnual) return undefined;
+    if (!preparandoAnual) return undefined;
     const t = setInterval(() => api.estadoZipAnualComprobantes(empresaId).then(setAnual).catch(() => {}), 3000);
     return () => clearInterval(t);
-  }, [armandoAnual, empresaId]);
+  }, [preparandoAnual, empresaId]);
 
+  const elegidos = ARCHIVOS_DESCARGA.filter((a) => tipos[a.id]).map((a) => a.id);
+  const soloResumen = !elegidos.length && resumen;
+  const nada = !elegidos.length && !resumen;
+  const delLibro = comprobantes.filter((c) => !libro || c.libro === libro);
+  const disponibles = (t) => delLibro.filter((c) => c.archivos.some((a) => a.tipo === t && a.estado === "ok")).length;
+  const sinArchivosDelMes = alcance === "mes" && elegidos.length > 0 && elegidos.every((t) => !disponibles(t));
+  const cuando = alcance === "mes" ? textoPeriodo(periodo) : `todo ${anio}`;
   const parte = PARTE_LIBRO[libro] || "";
+  const porcentajeAnual = anual?.total ? Math.min(100, Math.floor((anual.hechos * 100) / anual.total)) : 0;
+
+  async function bajar(pedir, nombre) {
+    setError("");
+    setFase("bajando");
+    setAvance({ recibidos: 0, total: null });
+    try {
+      const r = await pedir((recibidos, total) => setAvance({ recibidos, total }));
+      if (urlGuardada.current) URL.revokeObjectURL(urlGuardada.current);
+      urlGuardada.current = r.url;
+      guardarComo(r.url, nombre, false);
+      setResultado({ ...r, nombre });
+      setFase("listo");
+      onDescargado?.(nombre);
+    } catch (err) {
+      setError(err.message);
+      setFase("error");
+    }
+  }
+
   async function descargar() {
-    setError("");
-    setTrabajando(true);
-    try {
-      if (contenido === "resumen") {
-        const url = await api.resumenComprobantesUrl(empresaId, alcance === "mes" ? { periodo } : { anio }, libro);
-        guardarComo(url, `Resumen comprobantes ${ruc} ${alcance === "mes" ? periodo : anio}${parte}.csv`);
-      } else if (alcance === "mes") {
-        const url = await api.zipComprobantesUrl(empresaId, periodo, libro, contenido);
-        guardarComo(url, `Comprobantes ${ruc} ${periodo}${parte}.zip`);
-      } else {
-        setAnual(await api.pedirZipAnualComprobantes(empresaId, anio, libro, contenido));
-      }
-    } catch (err) {
-      setError(err.message);
-    } finally {
-      setTrabajando(false);
+    if (soloResumen) {
+      return bajar(
+        (p) => api.resumenExcelComprobantes(empresaId, alcance === "mes" ? { periodo } : { anio }, libro, p),
+        `Resumen comprobantes ${ruc} ${alcance === "mes" ? periodo : anio}${parte}.csv`,
+      );
     }
-  }
-
-  async function bajarAnual() {
+    if (alcance === "mes") {
+      return bajar(
+        (p) => api.zipComprobantes(empresaId, periodo, libro, elegidos.join(","), resumen, p),
+        `Comprobantes ${ruc} ${periodo}${parte}.zip`,
+      );
+    }
     setError("");
     try {
-      guardarComo(await api.zipAnualComprobantesUrl(empresaId), anual.nombre || `Comprobantes ${ruc} ${anual.anio}.zip`);
+      setAnual(await api.pedirZipAnualComprobantes(empresaId, anio, libro, elegidos.join(","), resumen));
+      setFase("anual");
     } catch (err) {
       setError(err.message);
+      setFase("error");
     }
+    return undefined;
   }
 
-  const ayuda = CONTENIDOS.find((c) => c.id === contenido)?.ayuda;
-  const textoBoton = contenido === "resumen" ? "Descargar resumen" : alcance === "mes" ? "Descargar ZIP" : "Armar ZIP del año";
   const descripcionAnual = anual
-    ? `${anual.anio} · ${{ RVIE: "Ventas", RCE: "Compras" }[anual.libro] || "Ventas y compras"} · ${CONTENIDOS.find((c) => c.id === anual.contenido)?.texto || ""}`
+    ? `${listaHumana((anual.tipos || "").split(",").filter(Boolean).map((t) => t.toUpperCase()))} de ${NOMBRE_LIBRO[anual.libro || ""]} de ${anual.anio}`
     : "";
-  const etiqueta = "mb-1.5 text-xs font-semibold uppercase tracking-wide text-slate-500";
+  const etiqueta = "mb-2 text-xs font-semibold uppercase tracking-wide text-slate-500";
+  let pie;
+  let cuerpo;
+
+  if (fase === "bajando") {
+    const { recibidos, total } = avance;
+    cuerpo = (
+      <div className="flex flex-col items-center px-8 py-12 text-center">
+        <Circulo color="bg-accent-light">
+          <Loader2 size={30} className="animate-spin text-accent" />
+        </Circulo>
+        <h3 className="mt-4 text-lg font-bold text-ink">{recibidos ? "Descargando..." : "Preparando tu descarga..."}</h3>
+        <p className="mt-1 text-sm text-slate-500">
+          {recibidos
+            ? total
+              ? `${megas(recibidos)} de ${megas(total)}`
+              : `${megas(recibidos)} recibidos`
+            : "Estamos juntando los archivos. Puede tardar unos segundos."}
+        </p>
+        <div className="mt-5 h-2 w-full max-w-sm overflow-hidden rounded-full bg-slate-100">
+          {total ? (
+            <div className="h-full rounded-full bg-accent transition-all duration-300" style={{ width: `${Math.min(100, (recibidos * 100) / total)}%` }} />
+          ) : (
+            <div className="h-full w-full animate-pulse rounded-full bg-accent/40" />
+          )}
+        </div>
+      </div>
+    );
+  } else if (fase === "listo" && resultado) {
+    cuerpo = (
+      <div className="flex flex-col items-center px-8 py-10 text-center">
+        <Circulo color="bg-emerald-50">
+          <CheckCircle2 size={36} strokeWidth={1.75} className="text-emerald-600" />
+        </Circulo>
+        <h3 className="mt-4 text-xl font-bold text-ink">¡Descarga lista!</h3>
+        <p className="mt-1 text-sm text-slate-600">
+          Se guardó en tu carpeta de <span className="font-semibold">Descargas</span>:
+        </p>
+        <p className="mt-3 flex max-w-full items-center gap-2 break-all rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-sm font-semibold text-ink">
+          {resultado.nombre.endsWith(".csv") ? <FileSpreadsheet size={16} className="shrink-0 text-emerald-600" /> : <FileArchive size={16} className="shrink-0 text-accent" />}
+          {resultado.nombre}
+        </p>
+        <div className="mt-3 flex flex-wrap justify-center gap-2 text-xs">
+          {resultado.archivos != null && <Dato>{CANTIDAD.format(resultado.archivos)} archivos</Dato>}
+          <Dato>{megas(resultado.bytes)}</Dato>
+        </div>
+        <p className="mt-5 text-xs text-slate-500">
+          ¿No aparece?{" "}
+          <button onClick={() => guardarComo(resultado.url, resultado.nombre, false)} className="font-semibold text-accent hover:underline">
+            Guárdalo otra vez
+          </button>
+        </p>
+      </div>
+    );
+    pie = (
+      <>
+        <button onClick={() => setFase(anual && alcance === "anio" ? "anual" : "elegir")} className={BOTON}>
+          Descargar otra cosa
+        </button>
+        <button onClick={onCerrar} className={PRIMARIO}>
+          <Check size={15} strokeWidth={2.25} />
+          Listo
+        </button>
+      </>
+    );
+  } else if (fase === "error") {
+    cuerpo = (
+      <div className="flex flex-col items-center px-8 py-10 text-center">
+        <Circulo color="bg-red-50">
+          <AlertTriangle size={30} strokeWidth={1.75} className="text-red-600" />
+        </Circulo>
+        <h3 className="mt-4 text-lg font-bold text-ink">No se pudo descargar</h3>
+        <p className="mt-1 max-w-md text-sm text-slate-600">{error}</p>
+      </div>
+    );
+    pie = (
+      <>
+        <button onClick={onCerrar} className={BOTON}>Cerrar</button>
+        <button onClick={() => setFase("elegir")} className={PRIMARIO}>
+          <ArrowLeft size={15} strokeWidth={1.75} />
+          Volver a las opciones
+        </button>
+      </>
+    );
+  } else if (fase === "anual" && anual) {
+    const listo = anual.estado === "listo";
+    cuerpo = (
+      <div className="flex flex-col items-center px-8 py-10 text-center">
+        {listo ? (
+          <Circulo color="bg-emerald-50">
+            <CheckCircle2 size={36} strokeWidth={1.75} className="text-emerald-600" />
+          </Circulo>
+        ) : ["vacio", "error"].includes(anual.estado) ? (
+          <Circulo color="bg-amber-50">
+            <AlertTriangle size={30} strokeWidth={1.75} className="text-amber-600" />
+          </Circulo>
+        ) : (
+          <Circulo color="bg-accent-light">
+            <Loader2 size={30} className="animate-spin text-accent" />
+          </Circulo>
+        )}
+        <h3 className="mt-4 text-lg font-bold text-ink">
+          {{
+            en_cola: "En cola",
+            armando: `Preparando el ZIP del año ${anual.anio}`,
+            listo: `Tu ZIP del año ${anual.anio} está listo`,
+            vacio: "No hay archivos para ese pedido",
+            error: "No se pudo preparar el ZIP",
+          }[anual.estado] || "ZIP del año"}
+        </h3>
+        <p className="mt-1 text-sm text-slate-500">{descripcionAnual}</p>
+        {anual.estado === "armando" && (
+          <>
+            <div className="mt-5 h-2.5 w-full max-w-sm overflow-hidden rounded-full bg-slate-100">
+              <div className="h-full rounded-full bg-accent transition-all duration-500" style={{ width: `${porcentajeAnual}%` }} />
+            </div>
+            <p className="mt-2 text-xs text-slate-500">
+              {porcentajeAnual} % · {CANTIDAD.format(anual.hechos)} de {CANTIDAD.format(anual.total)} comprobantes
+            </p>
+          </>
+        )}
+        {listo && (
+          <div className="mt-3 flex flex-wrap justify-center gap-2 text-xs">
+            <Dato>{CANTIDAD.format(anual.archivos || 0)} archivos</Dato>
+            <Dato>{megas(anual.tamano || 0)}</Dato>
+          </div>
+        )}
+        {preparandoAnual && (
+          <p className="mt-5 max-w-sm text-xs text-slate-500">
+            {anual.estado === "en_cola" ? "Empieza en cuanto se libere un robot. " : ""}Puedes cerrar esta ventana: sigue preparándose y
+            lo encontrarás aquí al volver a “Descargar”.
+          </p>
+        )}
+        {anual.estado === "vacio" && <p className="mt-3 max-w-sm text-sm text-slate-600">Todavía no hay archivos de ese tipo traídos de SUNAT en {anual.anio}.</p>}
+      </div>
+    );
+    pie = (
+      <>
+        <button onClick={() => setFase("elegir")} className={BOTON}>
+          <ArrowLeft size={15} strokeWidth={1.75} />
+          Otras opciones
+        </button>
+        {listo ? (
+          <button onClick={() => bajar((p) => api.zipAnualComprobantes(empresaId, p), anual.nombre || `Comprobantes ${ruc} ${anual.anio}.zip`)} className={PRIMARIO}>
+            <Download size={15} strokeWidth={1.75} />
+            Descargar ZIP del año
+          </button>
+        ) : (
+          <button onClick={onCerrar} className={PRIMARIO}>Cerrar</button>
+        )}
+      </>
+    );
+  } else {
+    const ventas = comprobantes.filter((c) => c.libro === "RVIE").length;
+    const compras = comprobantes.filter((c) => c.libro === "RCE").length;
+    cuerpo = (
+      <div className="space-y-5 px-6 py-5">
+        {anual && ["en_cola", "armando", "listo"].includes(anual.estado) && (
+          <button
+            onClick={() => setFase("anual")}
+            className="flex w-full items-center gap-3 rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-left text-sm transition-colors hover:bg-emerald-100"
+          >
+            {anual.estado === "listo" ? (
+              <CheckCircle2 size={18} className="shrink-0 text-emerald-600" />
+            ) : (
+              <Loader2 size={18} className="shrink-0 animate-spin text-emerald-600" />
+            )}
+            <span className="flex-1 text-emerald-800">
+              ZIP del año {anual.anio}: {anual.estado === "listo" ? "listo para descargar" : `preparándose (${porcentajeAnual} %)`}
+            </span>
+            <span className="text-xs font-semibold text-emerald-700">Ver</span>
+          </button>
+        )}
+
+        <div>
+          <p className={etiqueta}>1. ¿Qué periodo?</p>
+          <div className="grid gap-2 sm:grid-cols-2">
+            <TarjetaOpcion
+              activa={alcance === "mes"}
+              onClick={() => setAlcance("mes")}
+              Icono={CalendarDays}
+              titulo={mayuscula(textoPeriodo(periodo))}
+              detalle={`${CANTIDAD.format(comprobantes.length)} comprobantes · se descarga al momento`}
+            />
+            <TarjetaOpcion
+              activa={alcance === "anio"}
+              onClick={() => setAlcance("anio")}
+              Icono={CalendarRange}
+              titulo={`Todo el año ${anio}`}
+              detalle="Se prepara en segundo plano y te avisamos aquí"
+            />
+          </div>
+        </div>
+
+        <div>
+          <p className={etiqueta}>2. ¿De qué libro?</p>
+          <Opciones
+            valor={libro}
+            onCambiar={setLibro}
+            opciones={[
+              { id: "", texto: "Ventas y compras" },
+              { id: "RVIE", texto: alcance === "mes" ? `Solo ventas (${CANTIDAD.format(ventas)})` : "Solo ventas" },
+              { id: "RCE", texto: alcance === "mes" ? `Solo compras (${CANTIDAD.format(compras)})` : "Solo compras" },
+            ]}
+          />
+        </div>
+
+        <div>
+          <p className={etiqueta}>
+            3. ¿Qué archivos? <span className="font-normal normal-case tracking-normal text-slate-400">Marca uno o varios</span>
+          </p>
+          <div className="grid gap-2 sm:grid-cols-2">
+            {ARCHIVOS_DESCARGA.map((a) => (
+              <TarjetaOpcion
+                key={a.id}
+                casilla
+                activa={tipos[a.id]}
+                onClick={() => setTipos((t) => ({ ...t, [a.id]: !t[a.id] }))}
+                Icono={a.Icono}
+                titulo={alcance === "mes" ? `${a.texto} · ${CANTIDAD.format(disponibles(a.id))} disponibles` : a.texto}
+                detalle={a.ayuda}
+              />
+            ))}
+            <TarjetaOpcion
+              casilla
+              activa={resumen}
+              onClick={() => setResumen((r) => !r)}
+              Icono={FileSpreadsheet}
+              titulo="Resumen para Excel"
+              detalle="Una fila por comprobante: fecha, número, RUC, total y qué archivos tiene"
+            />
+          </div>
+        </div>
+
+        <div className={`rounded-xl px-4 py-3 text-sm ${nada || sinArchivosDelMes ? "bg-amber-50 text-amber-800" : "bg-slate-50 text-slate-700"}`}>
+          {nada
+            ? "Marca al menos una opción para descargar."
+            : soloResumen
+              ? `Vas a descargar un archivo Excel con el resumen de ${NOMBRE_LIBRO[libro]} de ${cuando}.`
+              : sinArchivosDelMes
+                ? `Todavía no hay ${listaHumana(elegidos.map((t) => t.toUpperCase()))} traídos de SUNAT en ${cuando}. Usa “Traer de SUNAT” o marca otro tipo.`
+                : `Vas a descargar un ZIP con los ${listaHumana(elegidos.map((t) => t.toUpperCase()))} de ${NOMBRE_LIBRO[libro]} de ${cuando}${
+                    resumen ? ", más el resumen para Excel" : ""
+                  }.`}
+        </div>
+      </div>
+    );
+    pie = (
+      <>
+        <button onClick={onCerrar} className={BOTON}>Cancelar</button>
+        <button onClick={descargar} disabled={nada || sinArchivosDelMes} className={PRIMARIO}>
+          {soloResumen ? <FileSpreadsheet size={15} strokeWidth={1.75} /> : <Download size={15} strokeWidth={1.75} />}
+          {soloResumen ? "Descargar Excel" : alcance === "mes" ? "Descargar ZIP" : "Preparar ZIP del año"}
+        </button>
+      </>
+    );
+  }
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-ink/40 p-4" onClick={onCerrar}>
-      <div className="w-full max-w-xl rounded-xl bg-white shadow-soft-lg animate-fade-in-up" onClick={(e) => e.stopPropagation()}>
-        <div className="flex items-start justify-between gap-3 border-b border-slate-100 px-6 py-4">
-          <div>
+      <div className="flex max-h-full w-full max-w-2xl flex-col rounded-2xl bg-white shadow-soft-lg animate-fade-in-up" onClick={(e) => e.stopPropagation()}>
+        <div className="flex items-center gap-3 border-b border-slate-100 px-6 py-4">
+          <span className="flex h-10 w-10 items-center justify-center rounded-xl bg-accent-light text-accent">
+            <Download size={20} strokeWidth={1.75} />
+          </span>
+          <div className="flex-1">
             <h2 className="text-lg font-bold text-ink">Descargar comprobantes</h2>
-            <p className="text-xs text-slate-500">Lo que ya se trajo de SUNAT, para guardarlo en tu PC.</p>
+            <p className="text-xs text-slate-500">Guarda en tu computadora lo que ya se trajo de SUNAT.</p>
           </div>
           <button onClick={onCerrar} className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-100 hover:text-ink" aria-label="Cerrar">
             <X size={18} strokeWidth={1.75} />
           </button>
         </div>
-
-        <div className="space-y-4 px-6 py-5">
-          <div>
-            <p className={etiqueta}>Periodo</p>
-            <Opciones
-              valor={alcance}
-              onCambiar={setAlcance}
-              opciones={[
-                { id: "mes", texto: mayuscula(textoPeriodo(periodo)) },
-                { id: "anio", texto: `Año completo ${anio}` },
-              ]}
-            />
-          </div>
-          <div>
-            <p className={etiqueta}>Libro</p>
-            <Opciones valor={libro} onCambiar={setLibro} opciones={[{ id: "", texto: "Ventas y compras" }, { id: "RVIE", texto: "Solo ventas" }, { id: "RCE", texto: "Solo compras" }]} />
-          </div>
-          <div>
-            <p className={etiqueta}>Contenido</p>
-            <Opciones valor={contenido} onCambiar={setContenido} opciones={CONTENIDOS} />
-            <p className="mt-1.5 text-xs text-slate-500">{ayuda}</p>
-          </div>
-          <p className="text-xs text-slate-500">
-            {contenido === "resumen"
-              ? "Se abre en Excel."
-              : alcance === "mes"
-                ? "Un ZIP con carpetas Ventas y Compras y un resumen para Excel."
-                : "Un ZIP con una carpeta por mes. Puede tener miles de archivos: se arma en segundo plano y puedes cerrar esta ventana y volver."}
-          </p>
-
-          {alcance === "anio" && anual && (
-            <div className="rounded-lg border border-slate-200 bg-slate-50 px-4 py-3 text-sm">
-              <p className="text-xs font-semibold text-slate-500">ZIP del año pedido: {descripcionAnual}</p>
-              {anual.estado === "en_cola" && (
-                <p className="mt-1 flex items-center gap-2 text-slate-700">
-                  <Loader2 size={14} className="animate-spin text-accent" /> En cola: empieza en cuanto se libere un robot.
-                </p>
-              )}
-              {anual.estado === "armando" && (
-                <>
-                  <p className="mt-1 flex items-center gap-2 text-slate-700">
-                    <Loader2 size={14} className="animate-spin text-accent" /> Armando: {CANTIDAD.format(anual.hechos)} de{" "}
-                    {CANTIDAD.format(anual.total)} comprobantes
-                  </p>
-                  <div className="mt-2 h-2 overflow-hidden rounded-full bg-slate-200">
-                    <div className="h-full bg-accent transition-all duration-500" style={{ width: `${anual.total ? (anual.hechos * 100) / anual.total : 0}%` }} />
-                  </div>
-                </>
-              )}
-              {anual.estado === "listo" && (
-                <div className="mt-1 flex flex-wrap items-center justify-between gap-2">
-                  <p className="text-slate-700">
-                    Listo: {CANTIDAD.format(anual.archivos || 0)} archivos · {megas(anual.tamano || 0)}
-                  </p>
-                  <button onClick={bajarAnual} className={BOTON}>
-                    <FileArchive size={15} strokeWidth={1.5} />
-                    Descargar ZIP del año
-                  </button>
-                </div>
-              )}
-              {anual.estado === "vacio" && <p className="mt-1 text-slate-700">No hay archivos traídos de SUNAT en ese año con esas opciones.</p>}
-              {anual.estado === "error" && <p className="mt-1 text-red-600">No se pudo armar el ZIP del año. Vuelve a pedirlo.</p>}
-            </div>
-          )}
-          {error && <div className="rounded-lg border border-red-100 bg-red-50 px-3 py-2.5 text-sm text-red-600">{error}</div>}
-        </div>
-
-        <div className="flex justify-end gap-3 border-t border-slate-100 px-6 py-4">
-          <button onClick={onCerrar} className={BOTON}>Cerrar</button>
-          <button onClick={descargar} disabled={trabajando || (alcance === "anio" && contenido !== "resumen" && armandoAnual)} className={PRIMARIO}>
-            {trabajando ? <Loader2 size={15} className="animate-spin" /> : contenido === "resumen" ? <FileSpreadsheet size={15} strokeWidth={1.75} /> : <Download size={15} strokeWidth={1.75} />}
-            {textoBoton}
-          </button>
-        </div>
+        <div className="overflow-y-auto">{cuerpo}</div>
+        {pie && <div className="flex justify-end gap-3 border-t border-slate-100 px-6 py-4">{pie}</div>}
       </div>
+    </div>
+  );
+}
+
+/** Aviso abajo a la derecha cuando termina una descarga. */
+function AvisoDescarga({ nombre, onCerrar }) {
+  useEffect(() => {
+    const t = setTimeout(onCerrar, 7000);
+    return () => clearTimeout(t);
+  }, [nombre, onCerrar]);
+  return (
+    <div className="fixed bottom-6 right-6 z-[70] flex max-w-sm items-start gap-3 rounded-xl border border-emerald-200 bg-white px-4 py-3 shadow-soft-lg animate-fade-in-up">
+      <CheckCircle2 size={20} className="mt-0.5 shrink-0 text-emerald-600" />
+      <div className="min-w-0 text-sm">
+        <p className="font-semibold text-ink">Descarga lista</p>
+        <p className="break-all text-xs text-slate-500">{nombre} · en tu carpeta de Descargas</p>
+      </div>
+      <button onClick={onCerrar} className="rounded p-0.5 text-slate-400 hover:text-ink" aria-label="Cerrar aviso">
+        <X size={14} />
+      </button>
     </div>
   );
 }
@@ -485,6 +762,8 @@ function Comprobantes() {
   const [aviso, setAviso] = useState("");
   const [pidiendo, setPidiendo] = useState(false);
   const [descarga, setDescarga] = useState(false);
+  const [descargado, setDescargado] = useState("");
+  const cerrarAviso = useCallback(() => setDescargado(""), []);
   const [abierto, setAbierto] = useState(null);
   const [visor, setVisor] = useState(null);
 
@@ -764,7 +1043,18 @@ function Comprobantes() {
         )}
 
         {descarga && datos && (
-          <VentanaDescarga empresaId={id} ruc={datos.ruc} periodo={periodo} libroInicial={libro} onCerrar={() => setDescarga(false)} />
+          <VentanaDescarga
+            empresaId={id}
+            ruc={datos.ruc}
+            periodo={periodo}
+            libroInicial={libro}
+            comprobantes={datos.comprobantes}
+            onCerrar={() => setDescarga(false)}
+            onDescargado={setDescargado}
+          />
+        )}
+        {descargado && !descarga && (
+          <AvisoDescarga nombre={descargado} onCerrar={cerrarAviso} />
         )}
 
         {visor && (

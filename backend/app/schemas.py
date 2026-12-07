@@ -1594,7 +1594,8 @@ class CpeZipAnual(BaseModel):
     """Estado del ZIP del año que se arma en segundo plano (cpe.armar_zip_anual)."""
     anio: int
     libro: str = ""
-    contenido: str
+    tipos: str = ""  # pdf,xml,cdr
+    resumen: bool = True
     estado: str  # en_cola | armando | listo | vacio | error
     hechos: int = 0
     total: int = 0

@@ -1076,8 +1076,8 @@ def pedir_lo_que_falta(db: Session, ruc: str, periodo: str) -> dict:
 CARPETAS = {"RVIE": "Ventas", "RCE": "Compras"}
 
 
-# Que archivos lleva la descarga (ventana "Descargar" de la pantalla).
-CONTENIDOS = {"pdf": ("pdf",), "pdf_xml": ("pdf", "xml"), "todo": ARCHIVOS}
+# Lo que pedia la primera version de la ventana "Descargar" (por si queda un trabajo encolado).
+_CONTENIDOS_VIEJOS = {"pdf_xml": "pdf,xml", "todo": "pdf,xml,cdr"}
 CABECERA_RESUMEN = "Periodo;Libro;Fecha;Tipo;Serie;Numero;RUC emisor;Contraparte;Nombre;Moneda;Total;PDF;XML;CDR"
 
 
@@ -1125,24 +1125,34 @@ def resumen_csv(db: Session, ruc: str, periodos: list[str], libro: str | None) -
     return _csv(lineas), len(lineas) - 1
 
 
-def zip_del_mes(db: Session, ruc: str, periodo: str, libro: str | None, destino, contenido: str = "todo") -> int:
+def tipos_de_archivo(texto: str | None) -> tuple[str, ...]:
+    """'xml,pdf' -> ('pdf', 'xml'), en el orden de ARCHIVOS. ValueError si viene vacio o con otro tipo."""
+    texto = _CONTENIDOS_VIEJOS.get(texto or "", texto or "")
+    pedidos = {t.strip().lower() for t in texto.split(",") if t.strip()}
+    if not pedidos or pedidos - set(ARCHIVOS):
+        raise ValueError("Elige PDF, XML o CDR")
+    return tuple(t for t in ARCHIVOS if t in pedidos)
+
+
+def zip_del_mes(db: Session, ruc: str, periodo: str, libro: str | None, destino, tipos: tuple[str, ...] = ARCHIVOS,
+                resumen: bool = True) -> int:
     """El ZIP de un mes (ver zip_de_periodos)."""
-    return zip_de_periodos(db, ruc, [periodo], libro, destino, contenido)
+    return zip_de_periodos(db, ruc, [periodo], libro, destino, tipos, resumen)
 
 
-def zip_de_periodos(db: Session, ruc: str, periodos: list[str], libro: str | None, destino, contenido: str = "todo",
-                    avance=None) -> int:
+def zip_de_periodos(db: Session, ruc: str, periodos: list[str], libro: str | None, destino,
+                    tipos: tuple[str, ...] = ARCHIVOS, resumen: bool = True, avance=None) -> int:
     """
     Escribe en `destino` (archivo abierto en binario) un ZIP con lo ya bajado
     de esos meses: Ventas/ y Compras/ (dentro de una carpeta por mes si son
-    varios) con los archivos que pide `contenido` (CONTENIDOS) de cada
-    comprobante, sacados de los ZIP de SUNAT, y un resumen.csv. avance(hechos)
-    se llama cada tanto. Devuelve cuantos archivos puso.
+    varios) con los `tipos` de archivo pedidos (pdf, xml, cdr) de cada
+    comprobante, sacados de los ZIP de SUNAT, y si `resumen` un resumen.csv.
+    avance(hechos) se llama cada tanto. Devuelve cuantos archivos de
+    comprobantes puso (sin contar el resumen).
     """
-    tipos = CONTENIDOS[contenido]
     por_mes = len(periodos) > 1
     puestos: dict[str, str] = {}  # ruta -> sha256
-    resumen = [CABECERA_RESUMEN]
+    filas = [CABECERA_RESUMEN]
     hechos = 0
 
     def poner(z, ruta: str, contenido: bytes):
@@ -1181,15 +1191,15 @@ def zip_de_periodos(db: Session, ruc: str, periodos: list[str], libro: str | Non
                                 poner(z, f"{carpeta}/{os.path.basename(nombre)}", interno.read(nombre))
                     except zipfile.BadZipFile:
                         poner(z, f"{carpeta}/{os.path.basename(a.nombre or a.referencia)}", datos)
-                resumen.append(_fila_resumen(c, estados))
+                filas.append(_fila_resumen(c, estados))
                 hechos += 1
                 if avance and hechos % 200 == 0:
                     avance(hechos)
             if por_mes:
                 db.expunge_all()  # un año de QORI son decenas de miles de filas: no se guardan en la sesion
         archivos = len(puestos)
-        if archivos:
-            z.writestr("resumen.csv", _csv(resumen))
+        if archivos and resumen:
+            z.writestr("resumen.csv", _csv(filas))
     if avance:
         avance(hechos)
     return archivos
@@ -1238,12 +1248,13 @@ def _anotar_zip_anual(empresa_id: str, estado: dict) -> None:
     redis_conn.set(CLAVE_ZIP_ANUAL.format(empresa_id=empresa_id), json.dumps(estado), ex=VIDA_ZIP_ANUAL_SEG)
 
 
-def pedir_zip_anual(db: Session, empresa_id: str, ruc: str, anio: int, libro: str | None, contenido: str) -> dict:
+def pedir_zip_anual(db: Session, empresa_id: str, ruc: str, anio: int, libro: str | None, tipos: tuple[str, ...],
+                    resumen: bool = True) -> dict:
     """Encola el armado del ZIP del año (puede tardar minutos). Si ya hay uno igual armandose o listo, lo devuelve."""
     from app.queue_conn import cola_comprobantes
 
     actual = estado_zip_anual(empresa_id)
-    pedido = {"anio": anio, "libro": libro or "", "contenido": contenido}
+    pedido = {"anio": anio, "libro": libro or "", "tipos": ",".join(tipos), "resumen": resumen}
     if actual and {k: actual.get(k) for k in pedido} == pedido and actual["estado"] in ("en_cola", "armando", "listo"):
         if actual["estado"] != "listo" or os.path.exists(actual.get("ruta") or ""):
             return actual
@@ -1254,16 +1265,18 @@ def pedir_zip_anual(db: Session, empresa_id: str, ruc: str, anio: int, libro: st
     estado = {**pedido, "estado": "en_cola", "hechos": 0, "total": total.count(), "creado": _ahora().isoformat()}
     _anotar_zip_anual(empresa_id, estado)
     # Adelante en la cola de comprobantes: no espera a la descarga de la madrugada.
-    cola_comprobantes.enqueue(armar_zip_anual, empresa_id, ruc, anio, libro, contenido,
+    cola_comprobantes.enqueue(armar_zip_anual, empresa_id, ruc, anio, libro, pedido["tipos"], resumen,
                               job_timeout=60 * 60, at_front=True)
     return estado
 
 
-def armar_zip_anual(empresa_id: str, ruc: str, anio: int, libro: str | None, contenido: str) -> dict:
+def armar_zip_anual(empresa_id: str, ruc: str, anio: int, libro: str | None, tipos: str, resumen: bool = True) -> dict:
     """Trabajo en segundo plano: arma el ZIP del año en exportaciones/ y anota su estado."""
     import uuid
 
-    estado = estado_zip_anual(empresa_id) or {"anio": anio, "libro": libro or "", "contenido": contenido, "total": 0}
+    elegidos = tipos_de_archivo(tipos)
+    estado = estado_zip_anual(empresa_id) or {"anio": anio, "libro": libro or "", "tipos": ",".join(elegidos),
+                                              "resumen": resumen, "total": 0}
     carpeta = carpeta_exportaciones()
     _limpiar_exportaciones(carpeta)
     ruta = os.path.join(carpeta, f"cpe-{ruc}-{anio}-{uuid.uuid4().hex}.zip")
@@ -1277,7 +1290,7 @@ def armar_zip_anual(empresa_id: str, ruc: str, anio: int, libro: str | None, con
     db = SessionLocal()
     try:
         with open(ruta, "wb") as destino:
-            archivos = zip_de_periodos(db, ruc, periodos_del_anio(anio), libro, destino, contenido, avance)
+            archivos = zip_de_periodos(db, ruc, periodos_del_anio(anio), libro, destino, elegidos, resumen, avance)
     except Exception as e:
         logger.exception(f"ZIP del año {anio} de {ruc}: falló")
         if os.path.exists(ruta):

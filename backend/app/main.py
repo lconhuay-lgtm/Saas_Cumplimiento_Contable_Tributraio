@@ -29,6 +29,8 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
+    # La pantalla de comprobantes muestra cuantos archivos trae el ZIP que se descargo.
+    expose_headers=["X-Archivos"],
 )
 
 app.include_router(auth.router)

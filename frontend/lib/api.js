@@ -81,6 +81,49 @@ async function blobUrl(path, mensaje) {
   return URL.createObjectURL(await res.blob());
 }
 
+/**
+ * Como blobUrl, pero avisa el avance de la descarga: onProgreso(recibidos, total o null).
+ * Devuelve { url, bytes, archivos } (archivos: cuantos trae el ZIP, si el backend lo dice).
+ */
+async function blobConAvance(path, mensaje, onProgreso) {
+  const token = getToken();
+  const res = await fetch(`${API_URL}${path}`, { headers: token ? { Authorization: `Bearer ${token}` } : {} });
+  if (res.status === 401) {
+    clearToken();
+    if (typeof window !== "undefined") window.location.href = "/login";
+    throw new Error("Sesion expirada, inicia sesion de nuevo.");
+  }
+  if (!res.ok) {
+    let detalle = `${mensaje} (${res.status})`;
+    try {
+      const data = await res.json();
+      detalle = data.detail || detalle;
+    } catch (e) {
+      // sin cuerpo JSON, se usa el detalle generico
+    }
+    throw new Error(detalle);
+  }
+  const total = Number(res.headers.get("Content-Length")) || null;
+  const archivos = res.headers.get("X-Archivos");
+  let blob;
+  if (res.body && onProgreso) {
+    const lector = res.body.getReader();
+    const partes = [];
+    let recibidos = 0;
+    for (;;) {
+      const { done, value } = await lector.read();
+      if (done) break;
+      partes.push(value);
+      recibidos += value.length;
+      onProgreso(recibidos, total);
+    }
+    blob = new Blob(partes, { type: res.headers.get("Content-Type") || "application/octet-stream" });
+  } else {
+    blob = await res.blob();
+  }
+  return { url: URL.createObjectURL(blob), bytes: blob.size, archivos: archivos === null ? null : Number(archivos) };
+}
+
 export const api = {
   // CCI Unico de SUNAT por empresa (ultima lectura) y pedir una nueva.
   listarCci: () => apiFetch("/cci"),
@@ -464,27 +507,32 @@ export const api = {
   /** Blob URL del PDF, XML o CDR suelto (sacado del ZIP de SUNAT). Llamar URL.revokeObjectURL al terminar. */
   archivoComprobanteUrl: (empresaId, comprobanteId, tipo) =>
     blobUrl(`/empresas/${empresaId}/comprobantes/${comprobanteId}/archivos/${tipo}?suelto=true`, "No se pudo bajar el archivo"),
-  /** Blob URL del ZIP del mes (libro: RVIE, RCE o vacio para los dos; contenido: pdf, pdf_xml o todo). */
-  zipComprobantesUrl: (empresaId, periodo, libro, contenido = "todo") =>
-    blobUrl(
-      `/empresas/${empresaId}/comprobantes/zip?periodo=${periodo}&contenido=${contenido}${libro ? `&libro=${libro}` : ""}`,
+  /**
+   * ZIP del mes con avance: { url, bytes, archivos }. libro: RVIE, RCE o vacio para los dos;
+   * archivos: "pdf,xml,cdr" o una parte; resumen: con el resumen.csv para Excel.
+   */
+  zipComprobantes: (empresaId, periodo, libro, archivos, resumen, onProgreso) =>
+    blobConAvance(
+      `/empresas/${empresaId}/comprobantes/zip?periodo=${periodo}&archivos=${archivos}&resumen=${resumen}${libro ? `&libro=${libro}` : ""}`,
       "No se pudo armar el ZIP",
+      onProgreso,
     ),
-  /** Blob URL del resumen para Excel (CSV) del mes (periodo AAAA-MM) o del año (AAAA). */
-  resumenComprobantesUrl: (empresaId, { periodo, anio }, libro) =>
-    blobUrl(
+  /** Solo el resumen para Excel (CSV) del mes (periodo AAAA-MM) o del año (AAAA), con avance. */
+  resumenExcelComprobantes: (empresaId, { periodo, anio }, libro, onProgreso) =>
+    blobConAvance(
       `/empresas/${empresaId}/comprobantes/resumen?${periodo ? `periodo=${periodo}` : `anio=${anio}`}${libro ? `&libro=${libro}` : ""}`,
       "No se pudo armar el resumen",
+      onProgreso,
     ),
   /** El ZIP del año se arma en segundo plano: se pide, se consulta su estado y se baja cuando esta listo. */
-  pedirZipAnualComprobantes: (empresaId, anio, libro, contenido) =>
+  pedirZipAnualComprobantes: (empresaId, anio, libro, archivos, resumen) =>
     apiFetch(
-      `/empresas/${empresaId}/comprobantes/zip-anual?anio=${anio}&contenido=${contenido}${libro ? `&libro=${libro}` : ""}`,
+      `/empresas/${empresaId}/comprobantes/zip-anual?anio=${anio}&archivos=${archivos}&resumen=${resumen}${libro ? `&libro=${libro}` : ""}`,
       { method: "POST" },
     ),
   estadoZipAnualComprobantes: (empresaId) => apiFetch(`/empresas/${empresaId}/comprobantes/zip-anual`),
-  zipAnualComprobantesUrl: (empresaId) =>
-    blobUrl(`/empresas/${empresaId}/comprobantes/zip-anual/archivo`, "No se pudo bajar el ZIP del año"),
+  zipAnualComprobantes: (empresaId, onProgreso) =>
+    blobConAvance(`/empresas/${empresaId}/comprobantes/zip-anual/archivo`, "No se pudo bajar el ZIP del año", onProgreso),
 
   importarEmpresas: (archivo) => {
     const formData = new FormData();

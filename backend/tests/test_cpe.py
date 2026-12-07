@@ -933,13 +933,23 @@ def test_descarga_con_opciones_resumen_y_zip_del_anio(client, db_session, disco,
         with zipfile.ZipFile(io.BytesIO(r.content)) as z:
             return sorted(z.namelist())
 
-    # Solo PDF; PDF y XML (sin el CDR que viene dentro del ZIP del XML); todo.
-    solo_pdf = nombres(client.get(f"{base}/zip?periodo=2026-11&libro=RVIE&contenido=pdf", headers=ha))
-    assert solo_pdf and all(n.endswith(".pdf") for n in solo_pdf if n != "resumen.csv")
-    pdf_xml = nombres(client.get(f"{base}/zip?periodo=2026-11&libro=RVIE&contenido=pdf_xml", headers=ha))
-    assert "Ventas/c.xml" in pdf_xml and not any("R-" in n for n in pdf_xml)
+    # Cualquier combinacion de PDF, XML y CDR, con o sin el resumen.
+    r = client.get(f"{base}/zip?periodo=2026-11&libro=RVIE&archivos=pdf", headers=ha)
+    assert r.headers["x-archivos"] == "1"
+    assert nombres(r) == ["Ventas/c.pdf", "resumen.csv"]
+    # Solo XML: sin el CDR que viene dentro del ZIP del XML.
+    assert nombres(client.get(f"{base}/zip?periodo=2026-11&libro=RVIE&archivos=xml&resumen=false", headers=ha)) == ["Ventas/c.xml"]
+    assert nombres(client.get(f"{base}/zip?periodo=2026-11&libro=RVIE&archivos=cdr", headers=ha)) == ["Ventas/R-c.xml", "resumen.csv"]
+    assert nombres(client.get(f"{base}/zip?periodo=2026-11&libro=RVIE&archivos=cdr,pdf", headers=ha)) == [
+        "Ventas/R-c.xml", "Ventas/c.pdf", "resumen.csv"]
     assert "Ventas/R-c.xml" in nombres(client.get(f"{base}/zip?periodo=2026-11&libro=RVIE", headers=ha))
-    assert client.get(f"{base}/zip?periodo=2026-11&contenido=otro", headers=ha).status_code == 422
+    assert client.get(f"{base}/zip?periodo=2026-11&archivos=otro", headers=ha).status_code == 422
+    assert client.get(f"{base}/zip?periodo=2026-11&archivos=", headers=ha).status_code == 422
+    # Un ZIP del año encolado con la version anterior (contenido=pdf_xml/todo) sigue funcionando.
+    assert cpe.tipos_de_archivo("pdf_xml") == ("pdf", "xml") and cpe.tipos_de_archivo("todo") == cpe.ARCHIVOS
+    # Nada de ese tipo: el aviso dice que falta.
+    r = client.get(f"{base}/zip?periodo=2026-10&libro=RCE&archivos=pdf", headers=ha)
+    assert r.status_code == 404 and "PDF" in r.json()["detail"]
 
     # Solo el resumen para Excel: del mes o del año.
     r = client.get(f"{base}/resumen?periodo=2026-11", headers=ha)
@@ -957,17 +967,18 @@ def test_descarga_con_opciones_resumen_y_zip_del_anio(client, db_session, disco,
     assert client.get(f"{base}/zip-anual", headers=ha).json() is None
     assert client.get(f"{base}/zip-anual/archivo", headers=ha).status_code == 404
     antes = cola_comprobantes.count
-    r = client.post(f"{base}/zip-anual?anio=2026&libro=RVIE&contenido=pdf_xml", headers=ha)
+    r = client.post(f"{base}/zip-anual?anio=2026&libro=RVIE&archivos=xml,pdf", headers=ha)
     assert r.status_code == 200, r.text
     assert (r.json()["estado"], r.json()["total"]) == ("en_cola", 4)
     assert cola_comprobantes.count == antes + 1
     assert cola_comprobantes.jobs[0].func_name == "app.cpe.armar_zip_anual"  # adelante en la cola
     # Pedir lo mismo otra vez no encola otro.
-    client.post(f"{base}/zip-anual?anio=2026&libro=RVIE&contenido=pdf_xml", headers=ha)
+    client.post(f"{base}/zip-anual?anio=2026&libro=RVIE&archivos=xml,pdf", headers=ha)
     assert cola_comprobantes.count == antes + 1
 
     monkeypatch.setattr(cpe, "SessionLocal", sessionmaker(bind=db_session.get_bind(), autoflush=False))
-    hecho = cpe.armar_zip_anual(a, RUC, 2026, "RVIE", "pdf_xml")
+    assert r.json()["tipos"] == "pdf,xml" and r.json()["resumen"] is True
+    hecho = cpe.armar_zip_anual(a, RUC, 2026, "RVIE", "pdf,xml")
     assert hecho["estado"] == "listo" and hecho["hechos"] == 4 and "ruta" not in hecho
     estado = client.get(f"{base}/zip-anual", headers=ha).json()
     assert estado["estado"] == "listo" and estado["nombre"] == f"Comprobantes {RUC} 2026 ventas.zip"

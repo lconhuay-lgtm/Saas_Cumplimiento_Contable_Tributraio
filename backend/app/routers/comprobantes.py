@@ -22,7 +22,7 @@ from app.almacenamiento import AlmacenamientoError, leer_documento
 from app.cpe import (
     CLAVE_CADENA, CLAVE_PAUSA, MAX_ADJUNTO, AdjuntoInvalido, archivo_suelto, avance_del_mes, descargar_a_pedido,
     detalle_de, es_adjunto, es_reporte, estado_zip_anual, guardar_adjunto, pedir_lo_que_falta, pedir_zip_anual,
-    periodos_del_anio, puede_adjuntar, quitar_adjunto, resumen_csv, resumen_por_ruc, sincronizar_lista, zip_del_mes,
+    periodos_del_anio, puede_adjuntar, quitar_adjunto, resumen_csv, resumen_por_ruc, sincronizar_lista, zip_del_mes, tipos_de_archivo,
 )
 from app.cpe_sunat import ErrorIngreso
 from app.database import get_db
@@ -106,8 +106,14 @@ def bajar_lo_que_falta(empresa_id: str, periodo: str = Query(..., description="A
     return CpeAvance(**pedir_lo_que_falta(db, empresa.ruc, periodo))
 
 
-CONTENIDO = "^(pdf|pdf_xml|todo)$"
 LIBRO = "^(RVIE|RCE)$"
+
+
+def _tipos(archivos: str) -> tuple[str, ...]:
+    try:
+        return tipos_de_archivo(archivos)
+    except ValueError as e:
+        raise HTTPException(status_code=422, detail=str(e))
 
 
 def _anio(anio: int) -> int:
@@ -144,13 +150,14 @@ def pedir_zip_del_anio(
     empresa_id: str,
     anio: int = Query(..., description="AAAA"),
     libro: str | None = Query(None, pattern=LIBRO),
-    contenido: str = Query("pdf_xml", pattern=CONTENIDO),
+    archivos: str = Query("pdf,xml", description="pdf, xml y/o cdr separados por coma"),
+    resumen: bool = Query(True, description="con el resumen.csv para Excel"),
     usuario: Usuario = Depends(get_usuario_actual),
     db: Session = Depends(get_db),
 ):
     """El ZIP del año se arma en segundo plano (pueden ser miles de archivos); la pantalla consulta su estado."""
     empresa = _empresa(empresa_id, usuario, db)
-    return CpeZipAnual(**pedir_zip_anual(db, empresa.id, empresa.ruc, _anio(anio), libro, contenido))
+    return CpeZipAnual(**pedir_zip_anual(db, empresa.id, empresa.ruc, _anio(anio), libro, _tipos(archivos), resumen))
 
 
 @router.get("/zip-anual", response_model=CpeZipAnual | None)
@@ -178,28 +185,31 @@ def zip_del_periodo(
     empresa_id: str,
     periodo: str = Query(..., description="AAAA-MM"),
     libro: str | None = Query(None, pattern=LIBRO),
-    contenido: str = Query("todo", pattern=CONTENIDO),
+    archivos: str = Query("pdf,xml,cdr", description="pdf, xml y/o cdr separados por coma"),
+    resumen: bool = Query(True, description="con el resumen.csv para Excel"),
     usuario: Usuario = Depends(get_usuario_actual),
     db: Session = Depends(get_db),
 ):
-    """Un ZIP con lo ya bajado del mes (solo PDF, PDF y XML, o todo), en Ventas/ y Compras/, y un resumen.csv."""
+    """Un ZIP con lo ya bajado del mes (PDF, XML y/o CDR), en Ventas/ y Compras/, y un resumen.csv."""
     _periodo(periodo)
+    tipos = _tipos(archivos)
     empresa = _empresa(empresa_id, usuario, db)
     tmp = tempfile.NamedTemporaryFile(prefix="cpe-", suffix=".zip", delete=False)
     try:
         with tmp:
-            archivos = zip_del_mes(db, empresa.ruc, periodo, libro, tmp, contenido)
+            puestos = zip_del_mes(db, empresa.ruc, periodo, libro, tmp, tipos, resumen)
     except Exception:
         os.remove(tmp.name)
         raise
-    if not archivos:
+    if not puestos:
         os.remove(tmp.name)
+        nombres = " ni ".join(t.upper() for t in tipos)
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND,
-                            detail="Todavía no hay archivos descargados de este mes")
+                            detail=f"Todavía no hay {nombres} traídos de SUNAT en este mes con esas opciones")
     parte = {"RVIE": " ventas", "RCE": " compras"}.get(libro or "", "")
     return FileResponse(
         tmp.name, media_type="application/zip", filename=f"Comprobantes {empresa.ruc} {periodo}{parte}.zip",
-        headers={"Cache-Control": "no-store"}, background=BackgroundTask(os.remove, tmp.name),
+        headers={"Cache-Control": "no-store", "X-Archivos": str(puestos)}, background=BackgroundTask(os.remove, tmp.name),
     )
 
 
