@@ -1078,6 +1078,63 @@ def pedir_lo_que_falta(db: Session, ruc: str, periodo: str) -> dict:
     return avance
 
 
+# ---------------------------------------------------------------- "Traer de SUNAT" de todas las empresas (panel)
+
+CLAVE_TRAER_TODAS = "cpe:traer_todas"  # mientras se prepara la lista de "Traer de SUNAT" del panel
+MAX_MESES_TRAER = 24
+
+
+def pedir_traer_de_sunat(rucs: list[str], desde_periodo: str) -> dict:
+    """
+    Boton "Traer de SUNAT" del panel: encola (adelante) la preparacion de lo
+    que falta de esos RUC desde ese mes; el robot lo trae en la cadena.
+    """
+    from app.queue_conn import cola_comprobantes, redis_conn
+
+    unicos = sorted(set(rucs))
+    redis_conn.set(CLAVE_TRAER_TODAS, desde_periodo, ex=60 * 60)
+    cola_comprobantes.enqueue(traer_de_sunat, unicos, desde_periodo, job_timeout=60 * 60, at_front=True)
+    return {"empresas": len(unicos), "desde": desde_periodo}
+
+
+def traer_de_sunat(rucs: list[str], desde_periodo: str) -> dict:
+    """
+    Trabajo en segundo plano: lo mismo que "Traer de SUNAT" de cada empresa
+    pero para varios RUC y desde un mes hasta hoy. Completa la lista, vuelve a
+    intentar lo que quedo en error (aunque haya agotado sus intentos), anota
+    los pedidos masivos de boletas y arranca la cadena.
+    """
+    from app.queue_conn import redis_conn
+
+    db = SessionLocal()
+    nuevos, reintentos, masivos = 0, 0, []
+    try:
+        for ruc in rucs:
+            nuevos += sincronizar_lista(db, ruc, desde_periodo)
+            del_rango = db.query(CpeComprobante).filter(CpeComprobante.ruc == ruc, CpeComprobante.periodo >= desde_periodo)
+            for c in del_rango.filter(CpeComprobante.estado_consulta == "error"):
+                c.estado_consulta, c.intentos = "pendiente", 0
+                reintentos += 1
+            ids = del_rango.filter(CpeComprobante.estado_consulta.in_(("ok", "pendiente"))).with_entities(CpeComprobante.id)
+            for a in db.query(CpeArchivo).filter(CpeArchivo.comprobante_id.in_(ids), CpeArchivo.estado == "error"):
+                a.estado, a.intentos = "pendiente", 0
+                reintentos += 1
+            db.commit()
+            meses = _meses_para_masivo(db, ruc, desde_periodo)
+            for p in meses:
+                redis_conn.delete(CLAVE_SIN_MAS.format(ruc=ruc, periodo=p))  # pedido a mano: se intenta igual
+            masivos += [f"{ruc}:{p}" for p in anotar_masivos(ruc, meses)]
+        pendientes = _pendientes(db).filter(CpeComprobante.ruc.in_(rucs)).count() if rucs else 0
+    finally:
+        db.close()
+        redis_conn.delete(CLAVE_TRAER_TODAS)
+    encolada = iniciar_cadena() if (pendientes or masivos) else False
+    logger.info(f"Traer de SUNAT de {len(rucs)} RUC desde {desde_periodo}: {nuevos} nuevos, {reintentos} reintentos, "
+                f"{pendientes} pendientes, {len(masivos)} meses de boletas por pedido masivo")
+    return {"rucs": len(rucs), "desde": desde_periodo, "nuevos": nuevos, "reintentos": reintentos,
+            "pendientes": pendientes, "masivos": len(masivos), "cadena_encolada": encolada}
+
+
 CARPETAS = {"RVIE": "Ventas", "RCE": "Compras"}
 
 

@@ -559,7 +559,7 @@ export function VentanaDescarga({
             <Download size={20} strokeWidth={1.75} />
           </span>
           <div className="flex-1">
-            <h2 className="text-lg font-bold text-ink">{masivo ? "Descarga masiva de comprobantes" : "Descargar comprobantes"}</h2>
+            <h2 className="text-lg font-bold text-ink">{masivo ? "Descargar ZIP de todas las empresas" : "Descargar comprobantes"}</h2>
             <p className="text-xs text-slate-500">
               {masivo
                 ? `Todas las empresas del panel con Clave SOL validada (${CANTIDAD.format(empresas)}): lo que ya se trajo de SUNAT.`

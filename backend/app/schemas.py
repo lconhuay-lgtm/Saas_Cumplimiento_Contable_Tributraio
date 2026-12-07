@@ -1634,4 +1634,11 @@ class CpePanelEmpresa(BaseModel):
 class CpePanelRespuesta(BaseModel):
     periodo: str
     bajando: bool  # la cadena de descargas esta trabajando
+    preparando: bool = False  # "Traer de SUNAT" del panel esta armando la lista
     empresas: list[CpePanelEmpresa]
+
+
+class CpeTraerTodas(BaseModel):
+    """Respuesta de "Traer de SUNAT" del panel (cpe.pedir_traer_de_sunat)."""
+    empresas: int
+    desde: str

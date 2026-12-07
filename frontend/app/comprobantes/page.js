@@ -2,11 +2,11 @@
 import { Suspense, useEffect, useMemo, useState } from "react";
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
-import { CheckCircle2, ChevronLeft, ChevronRight, Clock, Download, Loader2, Lock, Moon, Search, AlertTriangle } from "lucide-react";
+import { AlertTriangle, CheckCircle2, ChevronLeft, ChevronRight, Clock, CloudDownload, Download, Loader2, Lock, Moon, Search, X } from "lucide-react";
 import Sidebar from "../../components/Sidebar";
 import { VentanaDescarga } from "../../components/VentanaDescarga";
 import { api, getToken } from "../../lib/api";
-import { CANTIDAD, PRIMARIO, SELECT, mayuscula, ultimosMeses } from "../../lib/comprobantes";
+import { BOTON, CANTIDAD, PRIMARIO, SELECT, mayuscula, ultimosMeses } from "../../lib/comprobantes";
 import { textoPeriodo } from "../../lib/liquidacion";
 
 // Modulo Comprobantes de pago (menu): las empresas que ve el usuario con la
@@ -42,6 +42,100 @@ const FILTROS = [
   { id: "sin_clave", texto: "Sin Clave SOL" },
 ];
 
+/** "Traer de SUNAT" de todas las empresas: desde que mes, y confirmacion de que el robot empezo. */
+function VentanaTraer({ periodo, meses, empresas, onCerrar, onPedido }) {
+  const [desde, setDesde] = useState(periodo);
+  const [fase, setFase] = useState("elegir"); // elegir -> enviando -> listo | error
+  const [error, setError] = useState("");
+
+  useEffect(() => {
+    const alPresionar = (e) => e.key === "Escape" && onCerrar();
+    window.addEventListener("keydown", alPresionar);
+    return () => window.removeEventListener("keydown", alPresionar);
+  }, [onCerrar]);
+
+  async function traer() {
+    setFase("enviando");
+    setError("");
+    try {
+      await api.traerDeSunatTodas(desde);
+      setFase("listo");
+      onPedido();
+    } catch (err) {
+      setError(err.message);
+      setFase("error");
+    }
+  }
+
+  const actual = meses[0];
+  const tramo = desde === actual ? mayuscula(textoPeriodo(actual)) : `de ${textoPeriodo(desde)} a ${textoPeriodo(actual)}`;
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-ink/40 p-4" onClick={onCerrar}>
+      <div className="flex max-h-full w-full max-w-lg flex-col rounded-2xl bg-white shadow-soft-lg animate-fade-in-up" onClick={(e) => e.stopPropagation()}>
+        <div className="flex items-center gap-3 border-b border-slate-100 px-6 py-4">
+          <span className="flex h-10 w-10 items-center justify-center rounded-xl bg-accent-light text-accent">
+            <CloudDownload size={20} strokeWidth={1.75} />
+          </span>
+          <div className="flex-1">
+            <h2 className="text-lg font-bold text-ink">Traer de SUNAT · todas las empresas</h2>
+            <p className="text-xs text-slate-500">{CANTIDAD.format(empresas)} empresas con Clave SOL validada</p>
+          </div>
+          <button onClick={onCerrar} className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-100 hover:text-ink" aria-label="Cerrar">
+            <X size={18} strokeWidth={1.75} />
+          </button>
+        </div>
+        {fase === "listo" ? (
+          <div className="flex flex-col items-center px-8 py-8 text-center">
+            <div className="flex h-16 w-16 items-center justify-center rounded-full bg-emerald-50 animate-fade-in-up">
+              <CheckCircle2 size={36} strokeWidth={1.75} className="text-emerald-600" />
+            </div>
+            <h3 className="mt-4 text-lg font-bold text-ink">¡Listo, el robot empezó!</h3>
+            <p className="mt-1 max-w-sm text-sm text-slate-600">
+              Trae lo que falta de {CANTIDAD.format(empresas)} empresas ({tramo}). Trabaja en segundo plano: puedes cerrar esta ventana y
+              seguir el avance en la columna “Ahora”.
+            </p>
+          </div>
+        ) : (
+          <div className="space-y-4 px-6 py-5 text-sm text-slate-700">
+            <label className="flex flex-wrap items-center gap-2">
+              <span className="font-semibold text-slate-600">Desde</span>
+              <select value={desde} onChange={(e) => setDesde(e.target.value)} className={SELECT} disabled={fase === "enviando"}>
+                {meses.map((m) => (
+                  <option key={m} value={m}>{mayuscula(textoPeriodo(m))}</option>
+                ))}
+              </select>
+              <span className="text-slate-500">hasta {textoPeriodo(actual)}</span>
+            </label>
+            <ul className="list-disc space-y-1 rounded-xl bg-slate-50 py-3 pl-8 pr-4 text-xs text-slate-600">
+              <li>Trae de SUNAT lo que falta de cada comprobante: sus datos, PDF, XML y CDR.</li>
+              <li>Vuelve a intentar lo que quedó con error.</li>
+              <li>Pide en masivo las boletas de venta (SUNAT las da solo de los últimos 6 meses).</li>
+              <li>Entran los comprobantes del SIRE ya leído en la Liquidación en vivo.</li>
+            </ul>
+            <p className="text-xs text-slate-500">
+              El robot trabaja en segundo plano, una empresa a la vez. Con muchos meses o muchas empresas puede tardar varias horas.
+            </p>
+            {fase === "error" && <p className="rounded-lg bg-red-50 px-3 py-2 text-xs text-red-600">{error}</p>}
+          </div>
+        )}
+        <div className="flex justify-end gap-3 border-t border-slate-100 px-6 py-4">
+          {fase === "listo" ? (
+            <button onClick={onCerrar} className={PRIMARIO}>Listo</button>
+          ) : (
+            <>
+              <button onClick={onCerrar} className={BOTON}>Cancelar</button>
+              <button onClick={traer} disabled={fase === "enviando"} className={PRIMARIO}>
+                {fase === "enviando" ? <Loader2 size={15} className="animate-spin" /> : <CloudDownload size={15} strokeWidth={1.75} />}
+                Traer de SUNAT
+              </button>
+            </>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
 function horaCorta(fecha) {
   return fecha.toLocaleTimeString("es-PE", { hour: "2-digit", minute: "2-digit" });
 }
@@ -67,6 +161,7 @@ function PanelComprobantes() {
   const [filtro, setFiltro] = useState("todas");
   const [actualizado, setActualizado] = useState(null);
   const [masiva, setMasiva] = useState(false);
+  const [traer, setTraer] = useState(false);
 
   function cargar() {
     return api
@@ -91,7 +186,7 @@ function PanelComprobantes() {
 
   const filas = useMemo(() => (datos?.empresas || []).map((e) => ({ ...e, ahora: estadoAhora(e) })), [datos]);
   const enMarcha = filas.find((e) => e.ahora.grupo === "trabajando");
-  const hayMovimiento = Boolean(datos?.bajando || enMarcha);
+  const hayMovimiento = Boolean(datos?.bajando || datos?.preparando || enMarcha);
 
   // Se actualiza solo: cada 15 s mientras el robot trabaja, cada minuto si no.
   useEffect(() => {
@@ -186,6 +281,11 @@ function PanelComprobantes() {
                   <Loader2 size={13} className="shrink-0 animate-spin" />
                   <span className="truncate">Trayendo de SUNAT ahora: {enMarcha.razon_social}</span>
                 </span>
+              ) : datos.preparando ? (
+                <span className="inline-flex items-center gap-2 rounded-full bg-accent-light px-3 py-1.5 text-xs font-semibold text-accent">
+                  <Loader2 size={13} className="animate-spin" />
+                  Preparando la lista para traer de SUNAT
+                </span>
               ) : datos.bajando ? (
                 <span className="inline-flex items-center gap-2 rounded-full bg-accent-light px-3 py-1.5 text-xs font-semibold text-accent">
                   <Loader2 size={13} className="animate-spin" />
@@ -209,9 +309,13 @@ function PanelComprobantes() {
                   className="w-60 rounded-lg border border-slate-200 bg-white py-2 pl-9 pr-3 text-sm"
                 />
               </label>
-              <button onClick={() => setMasiva(true)} disabled={!totales.validadas} className={PRIMARIO}>
+              <button onClick={() => setMasiva(true)} disabled={!totales.validadas} className={BOTON} title="Guardar en la PC lo ya traído de todas las empresas">
                 <Download size={15} strokeWidth={1.75} />
-                Descarga masiva
+                Descargar ZIP
+              </button>
+              <button onClick={() => setTraer(true)} disabled={!totales.validadas} className={PRIMARIO} title="Pedir a SUNAT lo que falta de todas las empresas">
+                <CloudDownload size={15} strokeWidth={1.75} />
+                Traer de SUNAT
               </button>
             </div>
           </div>
@@ -340,12 +444,15 @@ function PanelComprobantes() {
             </div>
             <p className="mt-2 text-xs text-slate-500">
               Cada estudio ve los comprobantes de una empresa cuando su propia Clave SOL entra bien a SUNAT. Cada madrugada el robot
-              trae lo nuevo de los últimos 2 meses; para otro mes usa “Traer de SUNAT” dentro de la empresa.{" "}
+              trae lo nuevo de los últimos 2 meses; para meses anteriores usa “Traer de SUNAT”.{" "}
               <Link href="/empresas" className="font-semibold text-accent hover:underline">Ir a Empresas</Link>
             </p>
           </>
         )}
 
+        {traer && (
+          <VentanaTraer periodo={periodo} meses={meses} empresas={totales.validadas} onCerrar={() => setTraer(false)} onPedido={cargar} />
+        )}
         {masiva && (
           <VentanaDescarga masivo empresas={totales.validadas} periodo={periodo} onCerrar={() => setMasiva(false)} />
         )}

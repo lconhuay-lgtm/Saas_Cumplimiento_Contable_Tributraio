@@ -1135,3 +1135,41 @@ def test_zip_de_todas_las_empresas(client, db_session, disco, monkeypatch):
     _, hb = _empresa(client, db_session, "b@example.com", "Estudio B", validar=False)
     assert client.get("/comprobantes/zip-masivo", headers=hb).json() is None
     assert cpe.carpeta_de_empresa("20100000001", "A/B: C*D?  S.A.C.") == "20100000001 A B C D S.A.C"
+
+
+def test_traer_de_sunat_de_todas_las_empresas(client, db_session, disco, monkeypatch):
+    a, ha = _empresa(client, db_session)
+    b = _crear_empresa(client, ha, "20600000001")
+    c = _crear_empresa(client, ha, "20600000002")  # sin clave validada: no entra
+    _validar(db_session, b)
+    _activar_liquidacion(db_session, a, b, c)
+    _cargar_sire(db_session, a)
+    _sire(db_session, a, "V9", periodo="2026-10", libro="RVIE", serie="F001", numero="250", doc_contraparte="20111111111")
+    db_session.commit()
+    for malo in ("", "?desde=2099-01", "?desde=2020-01", "?desde=2026-13"):
+        assert client.post(f"/comprobantes/traer{malo}", headers=ha).status_code == 422, malo
+
+    r = client.post("/comprobantes/traer?desde=2026-11", headers=ha)
+    assert r.status_code == 200, r.text
+    assert r.json() == {"empresas": 2, "desde": "2026-11"}
+    job = cola_comprobantes.jobs[0]
+    assert job.func_name == "app.cpe.traer_de_sunat" and job.args[1] == "2026-11"
+    assert client.get("/comprobantes/resumen?periodo=2026-11", headers=ha).json()["preparando"] is True
+
+    monkeypatch.setattr(cpe, "SessionLocal", sessionmaker(bind=db_session.get_bind(), autoflush=False))
+    hecho = cpe.traer_de_sunat(*job.args)
+    assert hecho["nuevos"] > 0 and hecho["pendientes"] > 0 and hecho["masivos"] == 1 and hecho["cadena_encolada"]
+    # Desde noviembre: octubre no entra; la boleta de venta queda para el pedido masivo y la cadena arranca.
+    assert {p for (p,) in db_session.query(CpeComprobante.periodo).distinct()} == {"2026-11"}
+    assert redis_conn.sismember(cpe.CLAVE_MASIVOS, f"{RUC}:2026-11") and redis_conn.exists(cpe.CLAVE_CADENA)
+    fila = client.get("/comprobantes/resumen?periodo=2026-11", headers=ha).json()
+    assert fila["preparando"] is False and fila["bajando"] is True
+
+    # Lo que agoto sus intentos se vuelve a intentar.
+    factura = db_session.query(CpeComprobante).filter_by(serie="F002").one()
+    factura.estado_consulta, factura.intentos = "error", cpe.MAX_INTENTOS
+    db_session.commit()
+    assert cpe.traer_de_sunat([RUC], "2026-10")["reintentos"] == 1
+    db_session.expire_all()
+    assert (factura.estado_consulta, factura.intentos) == ("pendiente", 0)
+    assert db_session.query(CpeComprobante).filter_by(periodo="2026-10").count() == 1

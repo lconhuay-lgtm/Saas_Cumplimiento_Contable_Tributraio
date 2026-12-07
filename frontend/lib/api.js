@@ -538,6 +538,8 @@ export const api = {
       { method: "POST" },
     ),
   estadoZipAnualComprobantes: (empresaId) => apiFetch(`/empresas/${empresaId}/comprobantes/zip-anual`),
+  /** "Traer de SUNAT" de todas las empresas del panel, desde ese mes (AAAA-MM) hasta hoy. */
+  traerDeSunatTodas: (desde) => apiFetch(`/comprobantes/traer?desde=${desde}`, { method: "POST" }),
   /** ZIP de todas las empresas del panel (una carpeta por empresa), armado en segundo plano. */
   pedirZipMasivoComprobantes: (rango, libro, archivos, resumen) =>
     apiFetch(`/comprobantes/zip-masivo?${paramsPeriodo(rango)}&archivos=${archivos}&resumen=${resumen}${libro ? `&libro=${libro}` : ""}`, {

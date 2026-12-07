@@ -355,3 +355,7 @@ Pantalla **Comprobantes de pago** (`/empresas/{id}/comprobantes`), con el estilo
   plano se siguen desde `TrabajosContext`: salen en "trabajos en curso" del menú y, al terminar, un aviso abajo a la
   derecha con el botón para descargarlo, en cualquier pantalla. La barra de avance de la empresa se pliega (clic
   para ver las etapas). La ventana Descargar pasó a `components/VentanaDescarga.js`.
+- **"Traer de SUNAT" de todas las empresas (07/12/2026):** el botón principal del panel pide a SUNAT lo que
+  falta de todas las empresas con clave validada, desde el mes elegido hasta hoy (`POST /comprobantes/traer`,
+  trabajo `cpe.traer_de_sunat` adelante en la cola): completa la lista, reintenta lo que quedó en error, anota
+  los pedidos masivos de boletas y arranca la cadena. El ZIP de todas queda como botón secundario "Descargar ZIP".

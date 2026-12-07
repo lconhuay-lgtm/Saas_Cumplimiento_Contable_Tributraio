@@ -22,7 +22,8 @@ from app.almacenamiento import AlmacenamientoError, leer_documento
 from app.cpe import (
     CLAVE_CADENA, MAX_ADJUNTO, AdjuntoInvalido, archivo_suelto, avance_del_mes, descargar_a_pedido,
     detalle_de, es_adjunto, es_reporte, estado_zip_anual, guardar_adjunto, pedir_lo_que_falta, pedir_zip_periodos,
-    periodos_entre, texto_rango, actividad_por_ruc, estado_zip_masivo, pedir_zip_masivo, puede_adjuntar, quitar_adjunto, resumen_csv, resumen_por_ruc, sincronizar_lista, zip_del_mes, tipos_de_archivo,
+    periodos_entre, texto_rango, actividad_por_ruc, estado_zip_masivo, pedir_zip_masivo, pedir_traer_de_sunat,
+    CLAVE_TRAER_TODAS, MAX_MESES_TRAER, puede_adjuntar, quitar_adjunto, resumen_csv, resumen_por_ruc, sincronizar_lista, zip_del_mes, tipos_de_archivo,
 )
 from app.cpe_sunat import ErrorIngreso
 from app.database import get_db
@@ -31,7 +32,7 @@ from app.hora_peru import hoy_peru
 from app.models import CpeComprobante, Empresa, LiquidacionEmpresa, Usuario
 from app.schemas import (
     CpeArchivoItem, CpeAvance, CpeComprobanteItem, CpeListaRespuesta, CpePanelEmpresa, CpePanelRespuesta, CpeZipAnual,
-    CpeZipMasivo,
+    CpeTraerTodas, CpeZipMasivo,
 )
 
 router = APIRouter(prefix="/empresas/{empresa_id}/comprobantes", tags=["comprobantes"])
@@ -361,6 +362,7 @@ def resumen_del_mes(periodo: str = Query(..., description="AAAA-MM"), usuario: U
     return CpePanelRespuesta(
         periodo=periodo,
         bajando=bool(redis_conn.exists(CLAVE_CADENA)),
+        preparando=bool(redis_conn.exists(CLAVE_TRAER_TODAS)),
         empresas=[
             CpePanelEmpresa(
                 empresa_id=e.id, ruc=e.ruc, razon_social=e.razon_social, clave_validada=bool(e.clave_sol_validada_en),
@@ -370,6 +372,27 @@ def resumen_del_mes(periodo: str = Query(..., description="AAAA-MM"), usuario: U
             for e in empresas
         ],
     )
+
+
+@panel.post("/traer", response_model=CpeTraerTodas)
+def traer_todas_de_sunat(desde: str = Query(..., description="AAAA-MM: desde ese mes hasta hoy"),
+                         usuario: Usuario = Depends(get_usuario_actual), db: Session = Depends(get_db)):
+    """
+    "Traer de SUNAT" de todas las empresas del panel con Clave SOL validada:
+    lo que falta (datos, PDF, XML y CDR) desde ese mes hasta hoy. El robot lo
+    trae en segundo plano; el panel muestra con cual esta trabajando.
+    """
+    _periodo(desde)
+    hoy = hoy_peru()
+    meses_atras = (hoy.year - int(desde[:4])) * 12 + hoy.month - int(desde[5:7])
+    if meses_atras < 0:
+        raise HTTPException(status_code=422, detail="Ese mes todavía no empieza")
+    if meses_atras >= MAX_MESES_TRAER:
+        raise HTTPException(status_code=422, detail=f"Elige un mes de los últimos {MAX_MESES_TRAER}")
+    rucs = [e.ruc for e in _empresas_del_panel(db, usuario) if e.clave_sol_validada_en]
+    if not rucs:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="No hay empresas con Clave SOL validada")
+    return CpeTraerTodas(**pedir_traer_de_sunat(rucs, desde))
 
 
 @panel.post("/zip-masivo", response_model=CpeZipMasivo)
