@@ -19,6 +19,7 @@ reintenta hasta INTENTOS veces. 422 es "No hay resultados" (no existe).
 import base64
 import logging
 import time
+from datetime import date
 from urllib.parse import parse_qs, urlparse
 
 import requests
@@ -36,6 +37,9 @@ NAVEGADOR = (
 INTENTOS = 8
 REINTENTABLES = (0, 500, 502, 503, 504)
 TIMEOUT = 60
+TIMEOUT_DESCARGA = 300  # el ZIP de un pedido masivo puede pesar decenas de MB
+DESCARGA_XML = "1"  # codTipDesc de un pedido masivo: 1 XML, 2 CDR, 3 Excel
+PEDIDO_LISTO = "3"  # codEstPedido
 # El token dura 1 hora: se renueva 5 minutos antes.
 VIDA_TOKEN_SEG = 55 * 60
 
@@ -174,14 +178,17 @@ class ClienteCpe:
         self.llamadas = 0
         self.fallas = 0
 
-    def _get(self, ruta: str) -> dict:
+    def _get(self, ruta: str, **kw) -> dict:
+        return self._llamar(self.sesion.get, ruta, **kw)
+
+    def _llamar(self, metodo, ruta: str, timeout: int = TIMEOUT, **kw) -> dict:
         estado, texto = 0, ""
         for intento in range(self.intentos):
             if intento:
                 _dormir(min(1.0 + 0.5 * intento, 4.0))
             self.llamadas += 1
             try:
-                r = self.sesion.get(API + ruta, timeout=TIMEOUT)
+                r = metodo(API + ruta, timeout=timeout, **kw)
                 estado, texto = r.status_code, r.text[:300]
             except requests.RequestException as e:
                 estado, texto = 0, e.__class__.__name__
@@ -217,6 +224,42 @@ class ClienteCpe:
         if not valor:
             raise NoExiste("SUNAT no entregó el archivo")
         return base64.b64decode(valor.split("base64,")[-1]), cuerpo.get("nomArchivo") or ""
+
+    # ------------------------------------------------ pedidos masivos ("Descarga de Resultados", 11.38.1.1.2)
+    # Formato leido del codigo de la pagina de SUNAT y probado el 07/12/2026 con ZONA SPORT
+    # (boletas de 11/2026, XML): SUNAT lo proceso en segundos y entrego un ZIP con un XML
+    # por boleta (BOLETA{serie}-{numero}{ruc}.xml). Solo de los ultimos 6 meses.
+
+    def crear_pedido(self, ruc: str, cod_cpe: str, desde: date, hasta: date, tipo_descarga: str = DESCARGA_XML) -> str:
+        """Pide a SUNAT los comprobantes EMITIDOS por el RUC de ese tipo entre esas fechas. Devuelve el numero de pedido."""
+        cuerpo = {
+            "codCpe": cod_cpe, "codTipoConsulta": "2", "codFiltroCpe": "1", "numRucEmisor": "", "docIdeRecep": "",
+            "numCpe2": "", "codEstado": "", "fecEmision": f"{desde:%d/%m/%Y}-{hasta:%d/%m/%Y}", "indPedido": "1",
+            "codTipDesc": tipo_descarga,
+        }
+        try:
+            respuesta = self._llamar(self.sesion.post, f"/comprobantes/{ruc}/pedidos", json=cuerpo)
+        except NoExiste as e:  # 422: SUNAT no acepto el pedido (p. ej. ya hay 10 pendientes)
+            raise ErrorCpe(f"SUNAT no aceptó el pedido masivo: {e}") from e
+        numero = str(respuesta.get("numPedido") or "") if isinstance(respuesta, dict) else ""
+        if not numero:
+            raise ErrorCpe("SUNAT no devolvió el número del pedido masivo")
+        return numero
+
+    def lista_pedidos(self, ruc: str) -> list[dict]:
+        """Los ultimos pedidos del RUC (codEstPedido "3" = listo para bajar)."""
+        cuerpo = self._get(f"/comprobantes/{ruc}/resultado", params={
+            "codEstadoPedido": "", "codTipoDescarga": "", "codCpe": "", "numPagina": 1, "numPorPagina": 20})
+        return list(cuerpo.get("pedidos") or []) if isinstance(cuerpo, dict) else []
+
+    def descarga_pedido(self, ruc: str, id_archivo: str, ind_nube: str = "0") -> bytes:
+        """El ZIP de un pedido terminado."""
+        cuerpo = self._get(f"/comprobantes/{ruc}/descarga", params={"idNomArcPedido": id_archivo, "indNube": ind_nube},
+                           timeout=TIMEOUT_DESCARGA)
+        valor = cuerpo.get("valArchivo") if isinstance(cuerpo, dict) else None
+        if not valor:
+            raise ErrorCpe("SUNAT no entregó el archivo del pedido")
+        return base64.b64decode(valor.split("base64,")[-1])
 
 
 def _error_422(r) -> tuple[str, str]:

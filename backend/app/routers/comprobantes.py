@@ -84,9 +84,10 @@ def listar(
 ):
     _periodo(periodo)
     empresa = _empresa(empresa_id, usuario, db)
-    # La lista sale del SIRE ya leido: se completa aca por si llego algo nuevo.
-    if sincronizar_lista(db, empresa.ruc, periodo):
-        db.commit()
+    # La lista sale del SIRE ya leido: se completa aca por si llego algo nuevo (y se
+    # reparten sus boletas entre la descarga de la noche y el pedido masivo).
+    sincronizar_lista(db, empresa.ruc, periodo)
+    db.commit()
     q = db.query(CpeComprobante).filter(CpeComprobante.ruc == empresa.ruc, CpeComprobante.periodo == periodo)
     if libro:
         q = q.filter(CpeComprobante.libro == libro)

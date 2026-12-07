@@ -37,7 +37,7 @@ from app.rate_limit import adquirir_slot_global, liberar_slot_global, espaciado_
 from app.membresias import usuarios_del_estudio
 from app.security import descifrar_clave_sol
 from app.hora_peru import ZONA_PERU, etiqueta_de_hoy, hoy_peru
-from app.datos_por_ruc import una_por_ruc
+from app.datos_por_ruc import clave_en_pausa, una_por_ruc
 
 # Modulo de Tareas/Agenda: con cuantos dias de anticipacion se manda el
 # recordatorio por correo de una tarea pendiente -- ver
@@ -101,9 +101,11 @@ def encolar_chequeo_nocturno(espaciado_seg: int | None = None) -> dict:
             if empresa.id not in con_clave:
                 saltados_sin_credencial += 1
                 logger.warning(f"Empresa {empresa.ruc} sin credenciales SOL, se salta del chequeo nocturno")
+        # Clave rechazada hace poco por SUNAT: no se vuelve a probar (puede bloquear la cuenta SOL).
+        en_pausa = [e for e in empresas if e.id in con_clave and clave_en_pausa(e)]
         # Datos por RUC: la misma empresa en varios estudios se consulta una sola vez y
         # los demas reciben la copia (si esa consulta falla, se consultan solos: jobs._relevar_hermanas_buzon).
-        a_leer, cubiertas = una_por_ruc([e for e in empresas if e.id in con_clave])
+        a_leer, cubiertas = una_por_ruc([e for e in empresas if e.id in con_clave and e not in en_pausa])
         for empresa in a_leer:
             job = ConsultaJob(empresa_id=empresa.id, solicitado_por=None, estado="pendiente", origen="masiva")
             db.add(job)
@@ -121,11 +123,13 @@ def encolar_chequeo_nocturno(espaciado_seg: int | None = None) -> dict:
         logger.info(
             f"Chequeo nocturno: {encolados} empresa(s) encoladas (espaciadas {espaciado_seg}s), "
             f"{saltados_sin_credencial} salteada(s) por falta de credenciales, "
+            f"{len(en_pausa)} en pausa por clave rechazada, "
             f"{len(cubiertas)} cubierta(s) por la misma empresa en otro estudio"
         )
         return {
             "empresas_encoladas": encolados,
             "saltadas_sin_credencial": saltados_sin_credencial,
+            "en_pausa_clave_rechazada": len(en_pausa),
             "cubiertas_por_otro_estudio": len(cubiertas),
             "espaciado_seg": espaciado_seg,
         }

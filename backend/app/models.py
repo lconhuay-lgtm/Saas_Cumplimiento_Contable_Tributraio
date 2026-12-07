@@ -173,6 +173,10 @@ class Empresa(Base):
     # bien a SUNAT. Se borra si SUNAT la rechaza o si se cambia la clave. Solo con esto se
     # comparte lo leido con la misma empresa (mismo RUC) en otros estudios.
     clave_sol_validada_en: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # Ultima vez que SUNAT rechazo el usuario o la Clave SOL (None si entro bien despues o si
+    # se cambio la clave). Mientras sea reciente, los robots programados no la prueban de nuevo
+    # (datos_por_ruc.clave_en_pausa): reintentar una clave mala puede bloquear la cuenta SOL.
+    clave_sol_rechazada_en: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     # Responsable: la persona que responde por la empresa (una sola; None =
     # sin responsable). Es la unica que guarda las credenciales de la API
     # del SIRE. Quienes ademas la llevan en su cartera (varias personas)

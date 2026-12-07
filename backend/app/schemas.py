@@ -1578,12 +1578,14 @@ class CpeListaRespuesta(BaseModel):
     pendientes: int = 0  # del mes, por bajar (sin las boletas a pedido)
     bajando: bool = False  # la cadena de descargas esta trabajando
     sin_ingreso: bool = False  # SUNAT no dejo entrar hace poco: se reintenta en unas horas
+    masivo: bool = False  # sus boletas de venta esperan el pedido masivo de SUNAT
 
 
 class CpeAvance(BaseModel):
     pendientes: int
     bajando: bool
     sin_ingreso: bool
+    masivo: bool = False
 
 
 class CpePanelEmpresa(BaseModel):

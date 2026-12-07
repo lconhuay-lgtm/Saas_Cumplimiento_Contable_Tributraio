@@ -81,6 +81,7 @@ class FakeSunat:
     def __init__(self, faltan=(), sin_cdr_en_xml=False):
         self.faltan, self.sin_cdr_en_xml = set(faltan), sin_cdr_en_xml
         self.pedidos = []
+        self._consultas = ["3"]
         self.llamadas = self.fallas = 0
 
     def comprobante(self, clave):
@@ -97,6 +98,33 @@ class FakeSunat:
             partes = [("c.xml", b"<Invoice/>")] + ([] if self.sin_cdr_en_xml else [("R-c.xml", b"<CDR/>")])
             return _zip(*partes), f"{clave}-XML.zip"
         return _zip(("R-c.xml", b"<CDR/>")), f"{clave}-CDR.zip"
+
+    # Pedido masivo: por defecto SUNAT no encuentra nada.
+    zip_masivo = None
+    estados_pedido = ("3",)
+
+    def crear_pedido(self, ruc, cod_cpe, desde, hasta, tipo_descarga="1"):
+        self.pedidos.append(("pedido", cod_cpe, desde, hasta))
+        self._consultas = list(self.estados_pedido)
+        return f"P{len([p for p in self.pedidos if p[0] == 'pedido'])}"
+
+    def lista_pedidos(self, ruc):
+        estado = self._consultas.pop(0) if len(self._consultas) > 1 else self._consultas[0]
+        numero = f"P{len([p for p in self.pedidos if p[0] == 'pedido'])}"
+        return [{"numPeticion": "OTRO", "codEstPedido": "3"},
+                {"numPeticion": numero, "codEstPedido": estado, "cntTotalRegDescarga": 1 if self.zip_masivo else 0,
+                 "idNomArcPedido": "arch-1", "indNube": "0"}]
+
+    def descarga_pedido(self, ruc, id_archivo, ind_nube="0"):
+        self.pedidos.append(("descarga", id_archivo))
+        return self.zip_masivo
+
+
+@pytest.fixture(autouse=True)
+def _boletas_por_masivo(monkeypatch):
+    """Las pruebas de antes tratan cualquier mes con boletas como "grande" (van por pedido masivo)."""
+    monkeypatch.setattr(cpe, "UMBRAL_BOLETAS_NOCHE", 0)
+    monkeypatch.setattr(cpe, "_dormir_pedido", lambda s: None)
 
 
 @pytest.fixture()
@@ -462,7 +490,9 @@ def test_zip_del_mes_y_bajar_lo_que_falta(client, db_session, disco, monkeypatch
     # "Bajar lo que falta": reintenta el PDF que fallo aunque haya agotado sus intentos y arranca la cadena.
     r = client.post(f"{base}/bajar?periodo=2026-11", headers=ha)
     assert r.status_code == 200, r.text
-    assert r.json() == {"pendientes": 1, "bajando": True, "sin_ingreso": False}
+    # La boleta de venta del mes queda anotada para el pedido masivo.
+    assert r.json() == {"pendientes": 1, "bajando": True, "sin_ingreso": False, "masivo": True}
+    assert redis_conn.sismember(cpe.CLAVE_PRIORIDAD, RUC)
     assert cola_comprobantes.count == 1 and redis_conn.exists(cpe.CLAVE_CADENA)
     db_session.expire_all()
     assert (pdf_lc.estado, pdf_lc.intentos) == ("pendiente", 0)
@@ -656,3 +686,218 @@ def test_rescate_por_la_consulta_anterior(client, db_session, disco, monkeypatch
     r = client.delete(f"{base}/{item['id']}/adjunto", headers=ha)
     pdf = next(x for x in r.json()["archivos"] if x["tipo"] == "pdf")
     assert r.status_code == 200 and pdf["estado"] == "ok" and pdf["reporte"] is True
+
+
+class Resp:
+    def __init__(self, estado, cuerpo):
+        self.status_code, self.text, self._cuerpo = estado, json.dumps(cuerpo), cuerpo
+
+    def json(self):
+        return self._cuerpo
+
+
+def _ubl(serie, numero, total="118.00"):
+    """XML UBL 2.1 de una boleta, con la forma de los que entrega el pedido masivo (datos ficticios)."""
+    return f"""<?xml version="1.0" encoding="ISO-8859-1" standalone="no"?>
+<Invoice xmlns="urn:oasis:names:specification:ubl:schema:xsd:Invoice-2"
+ xmlns:cac="urn:oasis:names:specification:ubl:schema:xsd:CommonAggregateComponents-2"
+ xmlns:cbc="urn:oasis:names:specification:ubl:schema:xsd:CommonBasicComponents-2"
+ xmlns:ext="urn:oasis:names:specification:ubl:schema:xsd:CommonExtensionComponents-2"
+ xmlns:ds="http://www.w3.org/2000/09/xmldsig#">
+<ext:UBLExtensions><ext:UBLExtension><ext:ExtensionContent><ds:Signature Id="SUNAT"><ds:SignedInfo>
+<ds:Reference URI=""><ds:DigestValue>abc</ds:DigestValue></ds:Reference></ds:SignedInfo></ds:Signature>
+</ext:ExtensionContent></ext:UBLExtension></ext:UBLExtensions>
+<cbc:UBLVersionID>2.1</cbc:UBLVersionID><cbc:CustomizationID>2.0</cbc:CustomizationID>
+<cbc:ID>{serie}-{numero}</cbc:ID><cbc:IssueDate>2026-11-05</cbc:IssueDate><cbc:InvoiceTypeCode>03</cbc:InvoiceTypeCode>
+<cbc:Note languageLocaleID="1000">CIENTO DIECIOCHO Y 00/100 SOLES</cbc:Note>
+<cbc:DocumentCurrencyCode>PEN</cbc:DocumentCurrencyCode>
+<cac:AccountingSupplierParty><cac:Party><cac:PartyIdentification><cbc:ID schemeID="6">{RUC}</cbc:ID></cac:PartyIdentification>
+<cac:PartyName><cbc:Name>DEMO</cbc:Name></cac:PartyName><cac:PartyLegalEntity><cbc:RegistrationName>EMPRESA DEMO SAC</cbc:RegistrationName>
+<cac:RegistrationAddress><cac:AddressLine><cbc:Line>AV. DEMO 1</cbc:Line></cac:AddressLine></cac:RegistrationAddress>
+</cac:PartyLegalEntity></cac:Party></cac:AccountingSupplierParty>
+<cac:AccountingCustomerParty><cac:Party><cac:PartyIdentification><cbc:ID schemeID="1">10203040</cbc:ID></cac:PartyIdentification>
+<cac:PartyLegalEntity><cbc:RegistrationName>CLIENTE DEMO ÑANDÚ</cbc:RegistrationName></cac:PartyLegalEntity></cac:Party></cac:AccountingCustomerParty>
+<cac:TaxTotal><cbc:TaxAmount currencyID="PEN">18.00</cbc:TaxAmount><cac:TaxSubtotal>
+<cbc:TaxableAmount currencyID="PEN">100.00</cbc:TaxableAmount><cbc:TaxAmount currencyID="PEN">18.00</cbc:TaxAmount>
+<cac:TaxCategory><cac:TaxScheme><cbc:ID>1000</cbc:ID><cbc:Name>IGV</cbc:Name></cac:TaxScheme></cac:TaxCategory>
+</cac:TaxSubtotal></cac:TaxTotal>
+<cac:LegalMonetaryTotal><cbc:LineExtensionAmount currencyID="PEN">100.00</cbc:LineExtensionAmount>
+<cbc:PayableAmount currencyID="PEN">{total}</cbc:PayableAmount></cac:LegalMonetaryTotal>
+<cac:InvoiceLine><cbc:ID>1</cbc:ID><cbc:InvoicedQuantity unitCode="NIU">2</cbc:InvoicedQuantity>
+<cbc:LineExtensionAmount currencyID="PEN">100.00</cbc:LineExtensionAmount>
+<cac:TaxTotal><cbc:TaxAmount currencyID="PEN">18.00</cbc:TaxAmount></cac:TaxTotal>
+<cac:Item><cbc:Description>Zapatilla</cbc:Description><cac:SellersItemIdentification><cbc:ID>Z1</cbc:ID></cac:SellersItemIdentification></cac:Item>
+<cac:Price><cbc:PriceAmount currencyID="PEN">50.00</cbc:PriceAmount></cac:Price></cac:InvoiceLine>
+</Invoice>""".encode("iso-8859-1")
+
+
+def test_cliente_de_pedidos_masivos(monkeypatch):
+    monkeypatch.setattr(cpe_sunat, "_dormir", lambda s: None)
+    cliente, enviados = ClienteCpe("t"), []
+
+    def post(url, timeout, json):
+        enviados.append((url, json))
+        return Resp(200, {"numRuc": RUC, "numPedido": "202612070001", "cntMesesMasivos": 6})
+
+    cliente.sesion.post = post
+    assert cliente.crear_pedido(RUC, "03", date(2026, 11, 1), date(2026, 11, 30)) == "202612070001"
+    url, cuerpo = enviados[0]
+    assert url == f"{cpe_sunat.API}/comprobantes/{RUC}/pedidos"
+    assert cuerpo["fecEmision"] == "01/11/2026-30/11/2026" and cuerpo["codCpe"] == "03"
+    assert (cuerpo["codTipoConsulta"], cuerpo["codFiltroCpe"], cuerpo["indPedido"], cuerpo["codTipDesc"]) == ("2", "1", "1", "1")
+
+    def get(url, timeout, params):
+        if url.endswith("/resultado"):
+            assert params["numPorPagina"] == 20  # SUNAT rechaza 10 (codError 210)
+            return Resp(200, {"cntTotalReg": 1, "pedidos": [{"numPeticion": "202612070001", "codEstPedido": "3"}]})
+        assert params == {"idNomArcPedido": "arch-1", "indNube": "0"}
+        return Resp(200, {"nomArchivo": "x.zip", "valArchivo": base64.b64encode(b"PK-zip").decode()})
+
+    cliente.sesion.get = get
+    assert cliente.lista_pedidos(RUC)[0]["codEstPedido"] == "3"
+    assert cliente.descarga_pedido(RUC, "arch-1") == b"PK-zip"
+    # SUNAT no acepta el pedido (p. ej. 10 pendientes): error claro, no "no existe".
+    cliente.sesion.post = lambda url, timeout, json: Resp(422, {"errors": [{"codError": "150", "desError": "Tiene 10 pedidos pendientes"}]})
+    with pytest.raises(cpe_sunat.ErrorCpe, match="no aceptó el pedido masivo: Tiene 10"):
+        cliente.crear_pedido(RUC, "03", date(2026, 11, 1), date(2026, 11, 30))
+
+
+def test_boletas_por_tamano_y_pedido_masivo(client, db_session, disco, monkeypatch):
+    monkeypatch.setattr(cpe, "UMBRAL_BOLETAS_NOCHE", 2)
+    monkeypatch.setattr(cpe, "SessionLocal", sessionmaker(bind=db_session.get_bind(), autoflush=False))
+    monkeypatch.setattr(cpe, "_periodo_desde", lambda meses, hoy=None: "2026-10")
+    a, ha = _empresa(client, db_session)
+    _activar_liquidacion(db_session, a)
+    for n in (1, 2, 3):  # noviembre: 3 boletas, mas que el umbral -> pedido masivo
+        _sire(db_session, a, f"B{n}", libro="RVIE", tipo="03", serie="EB01", numero=str(n), doc_contraparte="10203040",
+              fecha_emision=f"2026-11-0{n}")
+    _sire(db_session, a, "NB", libro="RVIE", tipo="07", serie="BC01", numero="1")  # su nota: a pedido
+    _sire(db_session, a, "OCT", libro="RVIE", tipo="03", serie="EB01", numero="900", periodo="2026-10",
+          fecha_emision="2026-10-10")  # octubre: 1 boleta -> se baja de noche, una por una
+    db_session.commit()
+
+    sunat = FakeSunat()
+    sunat.zip_masivo = _zip(("BOLETAEB01-1x.xml", _ubl("EB01", "1")), ("BOLETAEB01-2x.xml", _ubl("EB01", "00000002")),
+                            ("BOLETAEB01-77x.xml", _ubl("EB01", "77")), ("leeme.txt", b"x"))
+    sunat.estados_pedido = ("1", "1", "3")  # SUNAT lo tiene listo a la tercera consulta
+    monkeypatch.setattr(cpe, "cliente_del_ruc", lambda db, ruc, renovar=False, intentos=None: sunat)
+    r = cpe.encolar_descargas_nocturnas()
+    assert (r["nuevos"], r["masivos"], r["pendientes"], r["cadena_encolada"]) == (5, 1, 1, True)
+    estados = {(c.periodo, c.serie, c.numero): c.estado_consulta for c in db_session.query(CpeComprobante)}
+    assert estados == {("2026-11", "EB01", "1"): "a_pedido", ("2026-11", "EB01", "2"): "a_pedido",
+                       ("2026-11", "EB01", "3"): "a_pedido", ("2026-11", "BC01", "1"): "a_pedido",
+                       ("2026-10", "EB01", "900"): "pendiente"}
+
+    r = cpe.procesar_pendientes()
+    assert r["masivos"] == {"pedidos": 1, "boletas": 2, "esperando": 0}
+    assert [p for p in sunat.pedidos if p[0] == "pedido"] == [("pedido", "03", date(2026, 11, 1), date(2026, 11, 3))]
+    assert r["rucs"][0]["hechos"] == 1  # la boleta de octubre
+    assert not redis_conn.sismember(cpe.CLAVE_MASIVOS, f"{RUC}:2026-11")
+    db_session.expire_all()
+    b1 = db_session.query(CpeComprobante).filter_by(serie="EB01", numero="1").one()
+    assert (b1.estado_consulta, b1.consultado_en) == ("ok", None)
+    assert {x.tipo: x.estado for x in b1.archivos} == {"xml": "ok", "pdf": "a_pedido", "cdr": "a_pedido"}
+    assert db_session.query(CpeComprobante).filter_by(serie="EB01", numero="3").one().estado_consulta == "a_pedido"
+
+    base = f"/empresas/{a}/comprobantes"
+    item = next(x for x in client.get(f"{base}?periodo=2026-11", headers=ha).json()["comprobantes"]
+                if (x["serie"], x["numero"]) == ("EB01", "1"))
+    d = client.get(f"{base}/{item['id']}", headers=ha).json()["detalle"]
+    assert d["de_xml"] is True and d["total"] == 118.0 and d["fecha"] == "05/11/2026"
+    assert d["receptor"] == {"tipo_doc": "1", "numero": "10203040", "nombre": "CLIENTE DEMO ÑANDÚ"}
+    assert d["emisor"]["nombre"] == "EMPRESA DEMO SAC" and d["total_letras"].startswith("CIENTO")
+    assert d["items"] == [{"cantidad": 2.0, "unidad": "NIU", "codigo": "Z1", "descripcion": "Zapatilla",
+                           "valor_unitario": 50.0, "descuento": None, "icbper": None, "importe": 118.0}]
+    assert d["totales"] == [{"etiqueta": "Op. gravadas", "monto": 100.0}, {"etiqueta": "IGV", "monto": 18.0}]
+    assert b"<cbc:ID>EB01-1</cbc:ID>" in client.get(f"{base}/{item['id']}/archivos/xml?suelto=true", headers=ha).content
+
+    # Otro pedido del mismo mes pide solo los dias que faltan (la boleta 3). SUNAT no la tiene:
+    # no se vuelve a anotar ese mes en unos dias (salvo con "Bajar lo que falta").
+    assert cpe.anotar_masivos(RUC, ["2026-11", "2026-09"]) == ["2026-11"]  # setiembre: fuera de los 6 meses
+    assert cpe.procesar_masivo(db_session, sunat, RUC, "2026-11") == ("listo", 0)
+    assert [p for p in sunat.pedidos if p[0] == "pedido"][-1] == ("pedido", "03", date(2026, 11, 3), date(2026, 11, 3))
+    assert cpe.anotar_masivos(RUC, ["2026-11"]) == []
+    r = client.post(f"{base}/bajar?periodo=2026-11", headers=ha)
+    assert r.json()["masivo"] is True
+
+
+def test_prioridad_del_boton_y_emisor_caido_por_24_horas(client, db_session, disco, monkeypatch):
+    otro = "20600759893"
+
+    def fila(ruc, emisor, numero, dia):
+        c = CpeComprobante(ruc=ruc, rol="recibido", libro="RCE", ruc_emisor=emisor, tipo="01", serie="F001",
+                           numero=numero, periodo="2026-11", fecha_emision=date(2026, 11, dia), datos={},
+                           estado_consulta="pendiente")
+        c.archivos = [CpeArchivo(tipo=t, estado="pendiente") for t in cpe.ARCHIVOS]
+        db_session.add(c)
+
+    fila(otro, PROVEEDOR, "50", 1)
+    for n in (1, 2, 3):
+        fila(RUC, PROVEEDOR, str(n), n)
+    db_session.commit()
+    # "Bajar lo que falta" pone su RUC primero; uno sin nada que bajar sale de la prioridad.
+    assert cpe._rucs_con_trabajo(db_session) == [RUC, otro]
+    redis_conn.sadd(cpe.CLAVE_PRIORIDAD, otro, "20111111111")
+    assert cpe._rucs_con_trabajo(db_session) == [otro, RUC]
+    assert not redis_conn.sismember(cpe.CLAVE_PRIORIDAD, "20111111111")
+    assert cpe._cede_el_turno(RUC) and not cpe._cede_el_turno(otro)
+    redis_conn.delete(cpe.CLAVE_PRIORIDAD)
+
+    class Sunat(FakeSunat):
+        def comprobante(self, clave):
+            self.pedidos.append((clave, "datos"))
+            if clave.startswith(PROVEEDOR):
+                raise cpe_sunat.ErrorCpe("SUNAT no respondió después de 8 intentos (último: 500)")
+            return super().comprobante(clave)
+
+    sunat = Sunat()
+    monkeypatch.setattr(cpe, "cliente_del_ruc", lambda db, ruc, renovar=False, intentos=None: sunat)
+    monkeypatch.setattr(cpe, "consulta_anterior_del_ruc", lambda db, ruc: (_ for _ in ()).throw(ErrorIngreso("sin SOL")))
+    al_proveedor = lambda: len([p for p in sunat.pedidos if p[0].startswith(PROVEEDOR)])  # noqa: E731
+
+    # Si la API no entrego nada en la ultima hora (SUNAT entera caida), no se culpa al emisor.
+    cpe.procesar_ruc(db_session, RUC, cpe.time.time() + 60)
+    assert al_proveedor() == 2 and not redis_conn.exists(cpe.CLAVE_CAIDO.format(emisor=PROVEEDOR))
+    # Con la API respondiendo a otro emisor, 2 fallas completas lo marcan por 24 h...
+    fila(RUC, "20111111111", "9", 20)
+    db_session.commit()
+    cpe.procesar_ruc(db_session, RUC, cpe.time.time() + 60)
+    assert al_proveedor() == 4 and redis_conn.ttl(cpe.CLAVE_CAIDO.format(emisor=PROVEEDOR)) > 23 * 3600
+    # ...y en las vueltas siguientes (de este u otro RUC) ya no se le pregunta.
+    cpe.procesar_ruc(db_session, RUC, cpe.time.time() + 60)
+    cpe.procesar_ruc(db_session, otro, cpe.time.time() + 60)
+    assert al_proveedor() == 4
+
+
+def test_revision_de_bajas(client, db_session, disco):
+    hoy = date(2026, 12, 7)
+
+    def fila(numero, emision, consultado):
+        c = CpeComprobante(ruc=RUC, rol="recibido", libro="RCE", ruc_emisor=PROVEEDOR, tipo="01", serie="F001",
+                           numero=numero, periodo=f"{emision:%Y-%m}", fecha_emision=emision, consultado_en=consultado,
+                           datos={"indEstadoCpe": "0"}, estado_sunat="0", estado_consulta="ok")
+        db_session.add(c)
+        return c
+
+    temprano = fila("1", date(2026, 11, 2), datetime(2026, 11, 3, tzinfo=timezone.utc))  # bajado al dia siguiente
+    fila("2", date(2026, 11, 2), datetime(2026, 11, 20, tzinfo=timezone.utc))  # bajado pasado el plazo de baja
+    fila("3", date(2026, 12, 1), datetime(2026, 12, 2, tzinfo=timezone.utc))  # todavia en plazo: espera
+    fila("4", date(2026, 11, 2), None)  # boleta del pedido masivo: no se revisa
+    fila("5", date(2026, 9, 2), datetime(2026, 9, 3, tzinfo=timezone.utc))  # mas de 2 meses: no
+    db_session.commit()
+    assert cpe._por_revisar_baja(db_session, RUC, hoy) == [(temprano.id, RUC)]
+
+    class Baja(FakeSunat):
+        def comprobante(self, clave):
+            self.pedidos.append((clave, "datos"))
+            return {"indEstadoCpe": "1", "informacionItems": []}
+
+    sunat = Baja()
+    cpe.revisar_baja(db_session, sunat, temprano)
+    assert temprano.estado_sunat == "1" and sunat.pedidos == [(f"{PROVEEDOR}-01-F001-1-2", "datos")]
+    assert cpe._por_revisar_baja(db_session, RUC, hoy) == []  # una sola vez
+    # Emisor caido: no se le pregunta, pero tampoco se reintenta.
+    otro = fila("6", date(2026, 11, 4), datetime(2026, 11, 5, tzinfo=timezone.utc))
+    db_session.commit()
+    cpe.revisar_baja(db_session, sunat, otro, emisor_caido=True)
+    assert len(sunat.pedidos) == 1 and cpe._por_revisar_baja(db_session, RUC, hoy) == []

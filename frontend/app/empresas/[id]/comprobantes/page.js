@@ -46,7 +46,7 @@ const ESTADO_ARCHIVO = {
   ok: { chip: "bg-emerald-50 text-emerald-700 hover:bg-emerald-100", ayuda: "Descargado: clic para abrir" },
   pendiente: { chip: "bg-slate-100 text-slate-500", ayuda: "Por bajar de SUNAT" },
   error: { chip: "bg-amber-50 text-amber-700", ayuda: "SUNAT no respondió; se vuelve a intentar" },
-  a_pedido: { chip: "border border-dashed border-slate-300 text-slate-400", ayuda: "Boleta de venta: se baja cuando la pidas" },
+  a_pedido: { chip: "border border-dashed border-slate-300 text-slate-400", ayuda: "Se baja cuando lo pidas (Bajar ahora de SUNAT)" },
   no_existe: { chip: "bg-slate-50 text-slate-300 line-through", ayuda: "SUNAT no lo tiene" },
   antiguo: { chip: "bg-slate-50 text-slate-400", ayuda: "Antiguo: SUNAT lo entrega solo por pedido masivo (próximamente)" },
   manual: { chip: "border border-dashed border-amber-300 text-amber-600", ayuda: "SUNAT no lo entrega: adjunta su PDF" },
@@ -64,7 +64,7 @@ const SITUACIONES = [
 // Nota corta bajo los archivos cuando el comprobante no esta completo.
 const NOTA = {
   por_bajar: (c) => (c.estado_consulta === "error" ? "SUNAT no respondió; se reintenta" : "Por bajar"),
-  a_pedido: () => "Se baja cuando la pidas",
+  a_pedido: (c) => (c.tipo === "03" ? "Llega con el pedido masivo del mes" : "Se baja cuando la pidas"),
   sin_sunat: (c) => (c.estado_consulta === "antiguo" ? "Antiguo: por pedido masivo" : "No está en SUNAT"),
   sin_sustento: () => "Sin sustento: adjunta el PDF",
 };
@@ -143,6 +143,7 @@ function esReporte(c) {
 /** Nota corta bajo los archivos de la fila. */
 function nota(c) {
   if (esReporte(c)) return "Solo el reporte de SUNAT, sin XML";
+  if (c.estado_consulta === "ok" && c.archivos.some((a) => a.tipo === "pdf" && a.estado === "a_pedido")) return "XML del pedido masivo; PDF a pedido";
   return NOTA[situacion(c)]?.(c) || "";
 }
 
@@ -253,8 +254,9 @@ function Comprobantes() {
     try {
       const r = await api.bajarComprobantesQueFaltan(id, periodo);
       if (r.sin_ingreso) setAviso("SUNAT no dejó entrar con la Clave SOL hace poco. Se vuelve a intentar en unas horas.");
-      else if (!r.pendientes) setAviso("No falta nada por bajar de este mes (las boletas de venta se bajan una por una).");
-      else setAviso(`Se están bajando ${r.pendientes} comprobante(s) de SUNAT en segundo plano. Esta página se actualiza sola.`);
+      else if (!r.pendientes && r.masivo) setAviso("Se pidieron a SUNAT las boletas de venta del mes (pedido masivo). Esta página se actualiza sola.");
+      else if (!r.pendientes) setAviso("No falta nada por bajar de este mes.");
+      else setAviso(`Se están bajando ${r.pendientes} comprobante(s) de SUNAT en segundo plano${r.masivo ? ", más las boletas de venta por pedido masivo" : ""}. Esta página se actualiza sola.`);
       await cargar();
     } catch (err) {
       setAviso(err.message);
@@ -313,7 +315,8 @@ function Comprobantes() {
             <h1 className="font-heading text-3xl font-bold tracking-tight text-ink">Comprobantes de pago</h1>
             <p className="mt-1 text-sm text-slate-600">
               Las facturas, boletas, notas y liquidaciones de compra del SIRE, con sus ítems y su PDF, XML y CDR bajados de
-              SUNAT. Se actualizan cada madrugada; las boletas de venta se bajan cuando las pides.
+              SUNAT. Se actualizan cada madrugada; en los meses con muchas boletas de venta, estas llegan con su XML por
+              pedido masivo y su PDF se baja cuando lo pides.
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-3">
@@ -394,7 +397,10 @@ function Comprobantes() {
 
             {datos.bajando && !aviso && (
               <div className="mt-3 rounded-lg border border-slate-200 bg-white px-3 py-2.5 text-sm text-slate-700">
-                Se están bajando {datos.pendientes} comprobante(s) de SUNAT en segundo plano. Esta página se actualiza sola.
+                {datos.pendientes
+                  ? `Se están bajando ${datos.pendientes} comprobante(s) de SUNAT en segundo plano${datos.masivo ? ", más las boletas de venta por pedido masivo" : ""}.`
+                  : "Se están pidiendo a SUNAT las boletas de venta del mes (pedido masivo)."}{" "}
+                Esta página se actualiza sola.
               </div>
             )}
             {datos.sin_ingreso && (
@@ -659,8 +665,15 @@ function PanelComprobante({ empresaId, base, onCerrar, onActualizado, onVerPdf }
           {c && !d && !["no_existe", "antiguo", "manual", "reporte"].includes(actual.estado_consulta) && (
             <p className="text-sm text-slate-500">
               {actual.estado_consulta === "a_pedido"
-                ? "Las boletas de venta se bajan cuando las pides: usa “Bajar ahora de SUNAT”."
+                ? actual.tipo === "03"
+                  ? "Esta boleta llega con el pedido masivo del mes (“Bajar lo que falta”), o al momento con “Bajar ahora de SUNAT”."
+                  : "Se baja cuando la pides: usa “Bajar ahora de SUNAT”."
                 : "Los datos de este comprobante todavía no se bajan de SUNAT."}
+            </p>
+          )}
+          {d?.de_xml && (
+            <p className="text-sm text-slate-500">
+              Datos leídos de su XML, que llegó en el pedido masivo de SUNAT. El PDF se baja con “Bajar ahora de SUNAT”.
             </p>
           )}
 

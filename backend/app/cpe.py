@@ -5,8 +5,11 @@ CpeArchivo): la misma empresa en dos estudios se baja una sola vez.
 
   1. sincronizar_lista: que comprobantes existen. La API no lista por fechas,
      asi que la lista sale de lo ya leido del SIRE y de las liquidaciones de
-     compra (LiquidacionComprobante). Las boletas de venta (y sus notas)
-     quedan "a_pedido": solo se bajan cuando alguien las pide.
+     compra (LiquidacionComprobante). Boletas de venta (y sus notas), segun el
+     mes (_repartir_boletas): con pocas (UMBRAL_BOLETAS_NOCHE) se bajan una por
+     una como lo demas; con muchas, las boletas llegan por pedido masivo
+     (procesar_masivo: un ZIP con todos sus XML) y sus notas, PDF y CDR quedan
+     "a_pedido" (se bajan cuando alguien los pide).
   2. procesar_comprobante: datos completos (JSON con items) y archivos PDF,
      XML y CDR con app/cpe_sunat.py. El ZIP del XML casi siempre trae el CDR
      (R-...xml): se saca de ahi y se ahorra la llamada.
@@ -19,7 +22,12 @@ CpeArchivo): la misma empresa en dos estudios se baja una sola vez.
   5. rescatar: si la API no lo entrega (500 siempre, como las facturas del BCP,
      o "antiguo"), los datos salen de la consulta anterior del Menu SOL
      (app/cpe_anterior.py): estado "reporte", con un HTML propio en lugar del PDF.
-Solo consultas en SUNAT.
+     Un emisor que falla asi queda marcado 24 h (CLAVE_CAIDO) para no gastar
+     reintentos en el en cada vuelta.
+  6. revisar bajas: lo bajado en sus primeros DIAS_REVISION_BAJA dias se vuelve
+     a consultar una vez (solo sus datos) por si el emisor lo dio de baja despues.
+Solo consultas en SUNAT, salvo los pedidos masivos (una solicitud de consulta
+visible en "Descarga de Resultados" del Menu SOL).
 """
 import hashlib
 import io
@@ -27,17 +35,19 @@ import logging
 import os
 import time
 import zipfile
-from datetime import date, datetime, timezone
+from calendar import monthrange
+from collections import defaultdict
+from datetime import date, datetime, timedelta, timezone
 
 from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
 
 from app.almacenamiento import AlmacenamientoError, guardar_bytes, leer_documento
 from app.comprobantes_vigentes import FUENTE_LC
-from app import cpe_anterior
+from app import cpe_anterior, cpe_xml
 from app.cpe_sunat import (
-    VIDA_TOKEN_SEG, Antiguo, ClienteCpe, ErrorCpe, ErrorIngreso, NoExiste, TokenVencido, clave_comprobante, codigo_api,
-    obtener_token,
+    PEDIDO_LISTO, VIDA_TOKEN_SEG, Antiguo, ClienteCpe, ErrorCpe, ErrorIngreso, NoExiste, TokenVencido,
+    clave_comprobante, codigo_api, obtener_token,
 )
 from app.database import SessionLocal
 from app.hora_peru import hoy_peru
@@ -64,6 +74,27 @@ PAUSA_SIN_INGRESO_SEG = 6 * 60 * 60
 # La cadena puede esperar en la cola detras de los robots: su marca dura horas
 # y cada eslabon la renueva. Si un worker muere, vence sola.
 VIDA_CADENA_SEG = 3 * 60 * 60
+# "Bajar lo que falta" pone su RUC primero en la cola de la cadena.
+CLAVE_PRIORIDAD = "cpe:prioridad"
+VIDA_PRIORIDAD_SEG = 3 * 60 * 60
+# Emisor que la API no responde nunca (el BCP): 24 h directo a la consulta anterior.
+# Solo se marca si la API si entrego algo en la ultima hora (no es SUNAT entera caida).
+CLAVE_CAIDO = "cpe:caido:{emisor}"
+VIDA_CAIDO_SEG = 24 * 60 * 60
+CLAVE_API_OK = "cpe:api_ok"
+# Boletas de venta: un mes con hasta esto se baja una por una; con mas, por pedido masivo.
+# (07/12/2026: 6 de 50 RUC pasan de 100 al mes; QORI HOME tuvo 4.838 en 12/2025.)
+UMBRAL_BOLETAS_NOCHE = 50
+MESES_MASIVO = 6  # SUNAT da pedidos masivos solo de los ultimos 6 meses (cntMesesMasivos)
+CLAVE_MASIVOS = "cpe:masivos"  # "ruc:periodo" con boletas por pedir en masivo
+CLAVE_PEDIDO = "cpe:pedido:{ruc}:{periodo}"  # numero del pedido masivo en curso
+VIDA_PEDIDO_SEG = 2 * 24 * 60 * 60
+CLAVE_PEDIDOS_HOY = "cpe:pedidos_hoy:{ruc}"  # tope de pedidos creados por RUC al dia
+MAX_PEDIDOS_DIA = 6
+CLAVE_SIN_MAS = "cpe:masivo_sin_mas:{ruc}:{periodo}"  # SUNAT no tenia esas boletas: no repetir unos dias
+ESPERA_PEDIDO_SEG = 60  # SUNAT suele tenerlo listo en segundos: se espera un poco en el mismo eslabon
+# Una factura se puede dar de baja hasta 7 dias despues: lo bajado antes se revisa una vez.
+DIAS_REVISION_BAJA = 10
 
 _tokens: dict[str, tuple[str, float]] = {}  # ruc -> (token, vence); solo en memoria
 
@@ -153,7 +184,43 @@ def sincronizar_lista(db: Session, ruc: str, desde_periodo: str | None = None) -
         db.add(c)
         nuevos += 1
     db.flush()
+    _repartir_boletas(db, ruc, desde_periodo)
     return nuevos
+
+
+def _a_pendiente(c: CpeComprobante) -> None:
+    c.estado_consulta, c.intentos = "pendiente", 0
+    for a in c.archivos:
+        if a.estado == "a_pedido":
+            a.estado, a.intentos = "pendiente", 0
+
+
+def _repartir_boletas(db: Session, ruc: str, desde_periodo: str | None = None) -> list[str]:
+    """
+    Boletas de venta (y sus notas) que estan "a_pedido": en los meses con pocas
+    boletas pasan a "pendiente" y se bajan una por una de noche; en los demas
+    las boletas quedan para el pedido masivo y sus notas a pedido. No commitea.
+    Devuelve los periodos que van por pedido masivo.
+    """
+    q = db.query(CpeComprobante).filter(
+        CpeComprobante.ruc == ruc, CpeComprobante.libro == "RVIE", CpeComprobante.estado_consulta == "a_pedido")
+    if desde_periodo:
+        q = q.filter(CpeComprobante.periodo >= desde_periodo)
+    por_mes: dict[str, list[CpeComprobante]] = defaultdict(list)
+    for c in q:
+        por_mes[c.periodo].append(c)
+    masivos = []
+    for periodo, filas in sorted(por_mes.items()):
+        boletas = db.query(func.count(CpeComprobante.id)).filter(
+            CpeComprobante.ruc == ruc, CpeComprobante.periodo == periodo, CpeComprobante.libro == "RVIE",
+            CpeComprobante.tipo == "03").scalar()
+        if boletas <= UMBRAL_BOLETAS_NOCHE:
+            for c in filas:
+                _a_pendiente(c)
+        elif any(c.tipo == "03" for c in filas):
+            masivos.append(periodo)
+    db.flush()
+    return masivos
 
 
 # ---------------------------------------------------------------- token
@@ -375,15 +442,22 @@ def procesar_ruc(db: Session, ruc: str, hasta: float) -> dict:
                 anterior.append(False)
         return anterior[0] or None
 
+    def caido(emisor: str) -> bool:
+        return caidos.get(emisor, 0) >= 2 or bool(redis_conn.exists(CLAVE_CAIDO.format(emisor=emisor)))
+
+    revisados, terminado = 0, False
     try:
         cliente = cliente_del_ruc(db, ruc)
         while time.time() < hasta:
+            if _cede_el_turno(ruc):
+                break
             # Cada comprobante una sola vez por eslabon: lo que fallo espera al siguiente.
             q = _pendientes(db, ruc)
             if vistos:
                 q = q.filter(CpeComprobante.id.not_in(vistos))
             lote = q.order_by(CpeComprobante.fecha_emision.desc()).limit(20).all()
             if not lote:
+                terminado = True
                 break
             for c in lote:
                 if time.time() >= hasta:
@@ -392,7 +466,7 @@ def procesar_ruc(db: Session, ruc: str, hasta: float) -> dict:
                 # Algunos emisores dan 500 siempre (el BCP, 05/12/2026): tras 2 fallas
                 # completas, lo demas de ese emisor va directo a la consulta anterior
                 # en vez de gastar 8 intentos cada uno (o espera al siguiente eslabon).
-                if caidos.get(c.ruc_emisor, 0) >= 2:
+                if caido(c.ruc_emisor):
                     consulta = respaldo() if se_puede_rescatar(c) else None
                     if consulta and rescatar(db, consulta, c):
                         hechos, avances, rescatados = hechos + 1, avances + 1, rescatados + 1
@@ -404,8 +478,12 @@ def procesar_ruc(db: Session, ruc: str, hasta: float) -> dict:
                     db.rollback()
                     cliente = cliente_del_ruc(db, ruc, renovar=True)
                     avanzo = procesar_comprobante(db, cliente, c)
+                if c.estado_consulta == "ok":
+                    redis_conn.set(CLAVE_API_OK, "1", ex=60 * 60)
                 if not avanzo and c.estado_consulta == "error":
                     caidos[c.ruc_emisor] = caidos.get(c.ruc_emisor, 0) + 1
+                    if caidos[c.ruc_emisor] >= 2 and redis_conn.exists(CLAVE_API_OK):
+                        redis_conn.set(CLAVE_CAIDO.format(emisor=c.ruc_emisor), "1", ex=VIDA_CAIDO_SEG)
                 if c.estado_consulta in ("error", "antiguo") and se_puede_rescatar(c):
                     consulta = respaldo()
                     if consulta and rescatar(db, consulta, c):
@@ -413,26 +491,104 @@ def procesar_ruc(db: Session, ruc: str, hasta: float) -> dict:
                 hechos += 1
                 avances += int(avanzo)
                 time.sleep(PAUSA_ENTRE_COMPROBANTES_SEG)
+        if terminado:
+            redis_conn.srem(CLAVE_PRIORIDAD, ruc)
+            # Con lo pendiente terminado y tiempo de sobra: revisar si algo se dio de baja.
+            for cid, _ in _por_revisar_baja(db, ruc):
+                if time.time() >= hasta or _cede_el_turno(ruc):
+                    break
+                c = db.get(CpeComprobante, cid)
+                try:
+                    revisar_baja(db, cliente, c, caido(c.ruc_emisor))
+                except TokenVencido:
+                    db.rollback()
+                    cliente = cliente_del_ruc(db, ruc, renovar=True)
+                    revisar_baja(db, cliente, c, caido(c.ruc_emisor))
+                revisados += 1
+                time.sleep(PAUSA_ENTRE_COMPROBANTES_SEG)
+            avances += revisados
     except (ErrorIngreso, TokenVencido) as e:
         db.rollback()
         logger.warning(f"Comprobantes de {ruc}: no se pudo entrar a SUNAT ({e}); se salta unas horas")
         redis_conn.set(CLAVE_PAUSA.format(ruc=ruc), "1", ex=PAUSA_SIN_INGRESO_SEG)
         return {"ruc": ruc, "hechos": hechos, "avances": avances, "error": str(e)}
     logger.info(
-        f"Comprobantes de {ruc}: {hechos} procesados, {avances} resueltos, {rescatados} por la consulta anterior "
-        f"({cliente.llamadas} llamadas, {cliente.fallas} fallas)"
+        f"Comprobantes de {ruc}: {hechos} procesados, {avances} resueltos, {rescatados} por la consulta anterior, "
+        f"{revisados} revisados por bajas ({cliente.llamadas} llamadas, {cliente.fallas} fallas)"
     )
-    return {"ruc": ruc, "hechos": hechos, "avances": avances, "rescatados": rescatados,
+    return {"ruc": ruc, "hechos": hechos, "avances": avances, "rescatados": rescatados, "revisados": revisados,
             "llamadas": cliente.llamadas, "fallas": cliente.fallas}
+
+
+def _cede_el_turno(ruc: str) -> bool:
+    """True si alguien pidio "Bajar lo que falta" de otro RUC y este no tiene prioridad."""
+    from app.queue_conn import redis_conn
+
+    prioridad = {p.decode() if isinstance(p, bytes) else p for p in redis_conn.smembers(CLAVE_PRIORIDAD)}
+    return bool(prioridad) and ruc not in prioridad
+
+
+# ---------------------------------------------------------------- bajas posteriores
+
+def _por_revisar_baja(db: Session, ruc: str | None = None, hoy: date | None = None) -> list[tuple[str, str]]:
+    """
+    (id, ruc) de comprobantes bajados (por la API) en sus primeros
+    DIAS_REVISION_BAJA dias, de los ultimos 2 meses, que ya pasaron ese plazo:
+    se revisan una vez. Lo que vino por pedido masivo (sin consultado_en) y los
+    reportes no se revisan.
+    """
+    hoy = hoy or hoy_peru()
+    q = db.query(CpeComprobante.id, CpeComprobante.ruc, CpeComprobante.fecha_emision, CpeComprobante.consultado_en).filter(
+        CpeComprobante.estado_consulta == "ok", CpeComprobante.consultado_en.isnot(None),
+        CpeComprobante.fecha_emision <= hoy - timedelta(days=DIAS_REVISION_BAJA),
+        CpeComprobante.fecha_emision >= hoy - timedelta(days=62),
+    )
+    if ruc:
+        q = q.filter(CpeComprobante.ruc == ruc)
+    return [(cid, r) for cid, r, fecha, consultado in q.order_by(CpeComprobante.fecha_emision)
+            if consultado.date() < fecha + timedelta(days=DIAS_REVISION_BAJA)]
+
+
+def revisar_baja(db: Session, cliente: ClienteCpe, c: CpeComprobante, emisor_caido: bool = False) -> None:
+    """Vuelve a pedir solo los datos (estado) del comprobante y commitea. Se intenta una sola vez."""
+    if not emisor_caido:
+        clave = clave_comprobante(c.ruc_emisor, codigo_api(c.tipo, c.serie), c.serie, c.numero, c.rol)
+        try:
+            datos = cliente.comprobante(clave)
+            if datos.get("indEstadoCpe") not in (None, "") and str(datos["indEstadoCpe"]) != (c.estado_sunat or ""):
+                logger.info(f"Comprobante {c.serie}-{c.numero} de {c.ruc}: estado en SUNAT {c.estado_sunat} -> "
+                            f"{datos['indEstadoCpe']}")
+            c.datos = datos
+            c.estado_sunat = str(datos.get("indEstadoCpe") or "")[:4]
+        except TokenVencido:
+            raise
+        except ErrorCpe as e:  # no existe, antiguo o sin respuesta: queda como estaba
+            logger.info(f"Comprobante {c.serie}-{c.numero} de {c.ruc}: no se pudo revisar su estado ({e})")
+    c.consultado_en = _ahora()
+    db.commit()
 
 
 # ---------------------------------------------------------------- trabajos
 
-def _rucs_con_pendientes(db: Session) -> list[str]:
+def _texto_redis(valor) -> str:
+    return valor.decode() if isinstance(valor, bytes) else (valor or "")
+
+
+def _rucs_con_trabajo(db: Session) -> list[str]:
+    """
+    RUC con algo por bajar o por revisar (y sin pausa por clave): primero los
+    pedidos con "Bajar lo que falta", luego los que tienen pendientes. Saca de
+    la prioridad a los que ya no tienen nada.
+    """
     from app.queue_conn import redis_conn
 
-    rucs = [r for (r,) in _pendientes(db).with_entities(CpeComprobante.ruc).distinct().order_by(CpeComprobante.ruc)]
-    return [r for r in rucs if not redis_conn.exists(CLAVE_PAUSA.format(ruc=r))]
+    pendientes = {r for (r,) in _pendientes(db).with_entities(CpeComprobante.ruc).distinct()}
+    todos = pendientes | {r for _, r in _por_revisar_baja(db)}
+    todos = {r for r in todos if not redis_conn.exists(CLAVE_PAUSA.format(ruc=r))}
+    prioridad = {_texto_redis(p) for p in redis_conn.smembers(CLAVE_PRIORIDAD)}
+    for p in prioridad - todos:
+        redis_conn.srem(CLAVE_PRIORIDAD, p)
+    return sorted(todos, key=lambda r: (r not in prioridad, r not in pendientes, r))
 
 
 def procesar_pendientes() -> dict:
@@ -442,15 +598,22 @@ def procesar_pendientes() -> dict:
     hasta = time.time() + PRESUPUESTO_SEG
     redis_conn.set(CLAVE_CADENA, "1", ex=VIDA_CADENA_SEG)
     db = SessionLocal()
-    resultados = []
+    resultados, masivos = [], {}
     try:
-        for ruc in _rucs_con_pendientes(db):
-            if time.time() >= hasta:
+        # Primero los pedidos masivos: pocas llamadas y muchas boletas resueltas.
+        masivos = _procesar_masivos(db, hasta)
+        hechos: set[str] = set()
+        while time.time() < hasta:
+            # Se recalcula en cada vuelta: un "Bajar lo que falta" de otro RUC pasa adelante.
+            ruc = next((r for r in _rucs_con_trabajo(db) if r not in hechos), None)
+            if ruc is None:
                 break
+            hechos.add(ruc)
             resultados.append(procesar_ruc(db, ruc, hasta))
         # Si en todo el eslabon no se resolvio nada (SUNAT caida o solo emisores que
         # fallan siempre), la cadena para hasta la proxima madrugada.
-        queda = bool(_rucs_con_pendientes(db)) and any(r.get("avances") for r in resultados)
+        avanzo = any(r.get("avances") for r in resultados) or masivos.get("boletas")
+        queda = bool(_rucs_con_trabajo(db) or masivos.get("esperando")) and bool(avanzo)
     except Exception:
         redis_conn.delete(CLAVE_CADENA)
         raise
@@ -461,7 +624,170 @@ def procesar_pendientes() -> dict:
         cola_comprobantes.enqueue(procesar_pendientes, job_timeout=PRESUPUESTO_SEG + 5 * 60)
     else:
         redis_conn.delete(CLAVE_CADENA)
-    return {"rucs": resultados, "sigue": queda}
+    return {"rucs": resultados, "masivos": masivos, "sigue": queda}
+
+
+# ---------------------------------------------------------------- pedidos masivos (boletas de venta)
+
+_dormir_pedido = time.sleep  # reemplazable en las pruebas
+
+
+def anotar_masivos(ruc: str, periodos: list[str]) -> list[str]:
+    """Anota esos meses para pedido masivo (solo los que SUNAT da: ultimos MESES_MASIVO). Devuelve los anotados."""
+    from app.queue_conn import redis_conn
+
+    limite = _periodo_desde(MESES_MASIVO)
+    anotados = [p for p in periodos if p >= limite and not redis_conn.exists(CLAVE_SIN_MAS.format(ruc=ruc, periodo=p))]
+    for p in anotados:
+        redis_conn.sadd(CLAVE_MASIVOS, f"{ruc}:{p}")
+    return anotados
+
+
+def _boletas_para_masivo(db: Session, ruc: str, periodo: str) -> list[CpeComprobante]:
+    return db.query(CpeComprobante).filter(
+        CpeComprobante.ruc == ruc, CpeComprobante.periodo == periodo, CpeComprobante.libro == "RVIE",
+        CpeComprobante.tipo == "03", CpeComprobante.ruc_emisor == ruc, CpeComprobante.estado_consulta == "a_pedido",
+    ).all()
+
+
+def aplicar_masivo(db: Session, ruc: str, periodo: str, contenido: bytes) -> int:
+    """
+    Guarda el XML de cada boleta del ZIP de un pedido masivo y sus datos (leidos
+    del XML). Su PDF y CDR quedan a pedido. Commitea. Devuelve cuantas resolvio.
+    consultado_en queda vacio: no vino de la consulta individual.
+    """
+    faltan = {(c.serie.upper(), c.numero): c for c in _boletas_para_masivo(db, ruc, periodo)}
+    ahora, aplicadas = _ahora(), 0
+    try:
+        z = zipfile.ZipFile(io.BytesIO(contenido))
+    except zipfile.BadZipFile as e:
+        raise ErrorCpe("El archivo del pedido masivo no es un ZIP") from e
+    with z:
+        for nombre in z.namelist():
+            if not nombre.lower().endswith(".xml"):
+                continue
+            xml = z.read(nombre)
+            serie, _, numero = cpe_xml.id_comprobante(xml).partition("-")
+            c = faltan.pop((serie.upper(), _numero(numero)), None)
+            if c is None:
+                continue
+            try:
+                detalle = cpe_xml.leer_ubl(xml)
+            except ValueError:
+                continue
+            base = f"{c.ruc_emisor}-{c.tipo}-{c.serie}-{c.numero}"
+            salida = io.BytesIO()
+            with zipfile.ZipFile(salida, "w", zipfile.ZIP_DEFLATED) as propio:
+                propio.writestr(f"{base}.xml", xml)
+            a = next((x for x in c.archivos if x.tipo == "xml"), None)
+            if a is None:
+                a = CpeArchivo(tipo="xml", estado="pendiente")
+                c.archivos.append(a)
+            try:
+                _guardar(c, a, salida.getvalue(), f"{base}-XML.zip")
+            except AlmacenamientoError as e:
+                logger.warning(f"Boleta {c.serie}-{c.numero}: no se pudo guardar su XML ({e})")
+                continue
+            a.actualizado_en = ahora
+            c.datos = {"xml_ubl": detalle}
+            c.estado_consulta, c.error = "ok", None
+            aplicadas += 1
+    db.commit()
+    return aplicadas
+
+
+def procesar_masivo(db: Session, cliente: ClienteCpe, ruc: str, periodo: str) -> tuple[str, int]:
+    """
+    Boletas de venta de un mes por pedido masivo: crea el pedido (una vez),
+    espera a que SUNAT lo tenga listo (unos segundos; si no, sigue otro dia) y
+    aplica el ZIP. Devuelve (estado, boletas resueltas); estado: "listo",
+    "esperando" o "nada".
+    """
+    from app.queue_conn import redis_conn
+
+    clave = CLAVE_PEDIDO.format(ruc=ruc, periodo=periodo)
+    filas = _boletas_para_masivo(db, ruc, periodo)
+    if not filas or periodo < _periodo_desde(MESES_MASIVO):
+        redis_conn.delete(clave)
+        return "nada", 0
+    numero = _texto_redis(redis_conn.get(clave))
+    if not numero:
+        del_dia = CLAVE_PEDIDOS_HOY.format(ruc=ruc)
+        if int(redis_conn.get(del_dia) or 0) >= MAX_PEDIDOS_DIA:
+            return "esperando", 0
+        # Solo los dias que faltan: en el mes en curso no se vuelve a pedir lo ya bajado.
+        a, m = (int(x) for x in periodo.split("-"))
+        fechas = [c.fecha_emision for c in filas if c.fecha_emision]
+        desde = min(fechas) if fechas else date(a, m, 1)
+        hasta = max(fechas) if fechas else date(a, m, monthrange(a, m)[1])
+        numero = cliente.crear_pedido(ruc, "03", desde, hasta)
+        redis_conn.set(clave, numero, ex=VIDA_PEDIDO_SEG)
+        redis_conn.incr(del_dia)
+        redis_conn.expire(del_dia, 24 * 60 * 60)
+        logger.info(f"Pedido masivo {numero} de {ruc}: {len(filas)} boletas de {periodo} ({desde} a {hasta})")
+    limite = time.time() + ESPERA_PEDIDO_SEG
+    while True:
+        pedido = next((p for p in cliente.lista_pedidos(ruc) if str(p.get("numPeticion")) == numero), None)
+        if pedido is None:  # SUNAT ya no lo muestra: la proxima vez se pide de nuevo
+            redis_conn.delete(clave)
+            return "esperando", 0
+        if str(pedido.get("codEstPedido")) == PEDIDO_LISTO:
+            break
+        if time.time() >= limite:
+            return "esperando", 0
+        _dormir_pedido(10)
+    redis_conn.delete(clave)
+    resueltas = 0
+    if int(pedido.get("cntTotalRegDescarga") or 0) and pedido.get("idNomArcPedido"):
+        contenido = cliente.descarga_pedido(ruc, pedido["idNomArcPedido"], str(pedido.get("indNube") or "0"))
+        resueltas = aplicar_masivo(db, ruc, periodo, contenido)
+    logger.info(f"Pedido masivo {numero} de {ruc} {periodo}: {resueltas} de {len(filas)} boletas")
+    if not resueltas:
+        # SUNAT no tiene esas boletas: no se vuelve a pedir el mismo mes en unos dias.
+        redis_conn.set(CLAVE_SIN_MAS.format(ruc=ruc, periodo=periodo), "1", ex=7 * 24 * 60 * 60)
+    return "listo", resueltas
+
+
+def _procesar_masivos(db: Session, hasta: float) -> dict:
+    """Los meses anotados para pedido masivo (primero los de "Bajar lo que falta")."""
+    from app.queue_conn import redis_conn
+
+    prioridad = {_texto_redis(p) for p in redis_conn.smembers(CLAVE_PRIORIDAD)}
+    entradas = sorted((_texto_redis(e) for e in redis_conn.smembers(CLAVE_MASIVOS)),
+                      key=lambda e: (e.split(":")[0] not in prioridad, e))
+    clientes: dict[str, ClienteCpe] = {}
+    resultado = {"pedidos": 0, "boletas": 0, "esperando": 0}
+    for entrada in entradas:
+        if time.time() >= hasta:
+            break
+        ruc, _, periodo = entrada.partition(":")
+        if redis_conn.exists(CLAVE_PAUSA.format(ruc=ruc)):
+            continue
+        try:
+            if ruc not in clientes:
+                clientes[ruc] = cliente_del_ruc(db, ruc)
+            try:
+                estado, n = procesar_masivo(db, clientes[ruc], ruc, periodo)
+            except TokenVencido:
+                clientes[ruc] = cliente_del_ruc(db, ruc, renovar=True)
+                estado, n = procesar_masivo(db, clientes[ruc], ruc, periodo)
+        except (ErrorIngreso, TokenVencido) as e:
+            db.rollback()
+            logger.warning(f"Pedido masivo de {ruc}: no se pudo entrar a SUNAT ({e}); se salta unas horas")
+            redis_conn.set(CLAVE_PAUSA.format(ruc=ruc), "1", ex=PAUSA_SIN_INGRESO_SEG)
+            continue
+        except (ErrorCpe, AlmacenamientoError) as e:
+            db.rollback()
+            logger.warning(f"Pedido masivo de {ruc} {periodo}: {e}")
+            resultado["esperando"] += 1
+            continue
+        resultado["boletas"] += n
+        if estado == "esperando":
+            resultado["esperando"] += 1
+        else:
+            redis_conn.srem(CLAVE_MASIVOS, entrada)
+            resultado["pedidos"] += int(estado == "listo")
+    return resultado
 
 
 def iniciar_cadena() -> bool:
@@ -500,15 +826,19 @@ def encolar_descargas(rucs: list[str] | None = None, desde_periodo: str | None =
     db = SessionLocal()
     try:
         rucs = rucs or rucs_con_comprobantes(db, desde)
-        nuevos = 0
+        nuevos, masivos = 0, []
         for ruc in rucs:
             nuevos += sincronizar_lista(db, ruc, desde)
-        db.commit()
+            db.commit()
+            masivos += [f"{ruc}:{p}" for p in anotar_masivos(ruc, _meses_para_masivo(db, ruc, desde))]
         pendientes = _pendientes(db).filter(CpeComprobante.ruc.in_(rucs)).count() if rucs else 0
+        elegidos = set(rucs)
+        por_revisar = sum(1 for _, r in _por_revisar_baja(db) if r in elegidos)
     finally:
         db.close()
-    encolada = iniciar_cadena() if pendientes else False
-    return {"rucs": len(rucs), "desde": desde, "nuevos": nuevos, "pendientes": pendientes, "cadena_encolada": encolada}
+    encolada = iniciar_cadena() if (pendientes or masivos or por_revisar) else False
+    return {"rucs": len(rucs), "desde": desde, "nuevos": nuevos, "pendientes": pendientes, "masivos": len(masivos),
+            "por_revisar": por_revisar, "cadena_encolada": encolada}
 
 
 def encolar_descargas_nocturnas() -> dict:
@@ -585,6 +915,8 @@ def detalle_de(datos: dict | None) -> dict | None:
         return None
     if isinstance(datos.get("reporte_sunat"), dict):  # vino de la consulta anterior (rescatar)
         return {**datos["reporte_sunat"], "de_reporte": True}
+    if isinstance(datos.get("xml_ubl"), dict):  # boleta de un pedido masivo: leido de su XML
+        return {**datos["xml_ubl"], "de_xml": True}
     emisor, receptor = datos.get("datosEmisor") or {}, datos.get("datosReceptor") or {}
     bloque, campos = datos.get("procedenciaMasiva"), TOTALES_OSE
     if not isinstance(bloque, dict) or not bloque:
@@ -641,16 +973,28 @@ def avance_del_mes(db: Session, ruc: str, periodo: str) -> dict:
     pendientes = _pendientes(db, ruc).filter(CpeComprobante.periodo == periodo).count()
     sin_ingreso = bool(redis_conn.exists(CLAVE_PAUSA.format(ruc=ruc)))
     cadena = bool(redis_conn.exists(CLAVE_CADENA))
-    return {"pendientes": pendientes, "bajando": bool(pendientes and cadena and not sin_ingreso),
-            "sin_ingreso": sin_ingreso}
+    masivo = bool(redis_conn.sismember(CLAVE_MASIVOS, f"{ruc}:{periodo}"))
+    return {"pendientes": pendientes, "bajando": bool((pendientes or masivo) and cadena and not sin_ingreso),
+            "sin_ingreso": sin_ingreso, "masivo": masivo}
+
+
+def _meses_para_masivo(db: Session, ruc: str, desde_periodo: str) -> list[str]:
+    """Meses con boletas de venta que esperan pedido masivo (las de meses chicos ya pasaron a pendiente)."""
+    return [p for (p,) in db.query(CpeComprobante.periodo).filter(
+        CpeComprobante.ruc == ruc, CpeComprobante.libro == "RVIE", CpeComprobante.tipo == "03",
+        CpeComprobante.ruc_emisor == ruc, CpeComprobante.estado_consulta == "a_pedido",
+        CpeComprobante.periodo >= desde_periodo,
+    ).distinct()]
 
 
 def pedir_lo_que_falta(db: Session, ruc: str, periodo: str) -> dict:
     """
     Boton "Bajar lo que falta": completa la lista del mes, vuelve a intentar lo
-    que quedo en error (aunque ya haya agotado sus intentos) y arranca la
-    cadena. Las boletas de venta siguen a pedido, una por una.
+    que quedo en error (aunque ya haya agotado sus intentos), anota el pedido
+    masivo de sus boletas si hace falta y arranca la cadena con este RUC primero.
     """
+    from app.queue_conn import redis_conn
+
     sincronizar_lista(db, ruc, periodo)
     del_mes = db.query(CpeComprobante).filter(CpeComprobante.ruc == ruc, CpeComprobante.periodo == periodo)
     for c in del_mes.filter(CpeComprobante.estado_consulta == "error"):
@@ -659,8 +1003,14 @@ def pedir_lo_que_falta(db: Session, ruc: str, periodo: str) -> dict:
     for a in db.query(CpeArchivo).filter(CpeArchivo.comprobante_id.in_(ids), CpeArchivo.estado == "error"):
         a.estado, a.intentos = "pendiente", 0
     db.commit()
+    if periodo in _meses_para_masivo(db, ruc, periodo):
+        redis_conn.delete(CLAVE_SIN_MAS.format(ruc=ruc, periodo=periodo))  # pedido a mano: se intenta igual
+        anotar_masivos(ruc, [periodo])
     avance = avance_del_mes(db, ruc, periodo)
-    if avance["pendientes"] and not avance["sin_ingreso"]:
+    if (avance["pendientes"] or avance["masivo"]) and not avance["sin_ingreso"]:
+        if avance["pendientes"]:
+            redis_conn.sadd(CLAVE_PRIORIDAD, ruc)
+            redis_conn.expire(CLAVE_PRIORIDAD, VIDA_PRIORIDAD_SEG)
         iniciar_cadena()
         avance = avance_del_mes(db, ruc, periodo)
     return avance

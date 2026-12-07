@@ -9,6 +9,7 @@ from datetime import timedelta
 from sqlalchemy import func, or_
 from sqlalchemy.orm import Query, Session
 
+from app.datos_por_ruc import clave_en_pausa
 from app.models import CredencialSol, Empresa, Tenant
 from app.queue_conn import cola_consultas
 from app.rate_limit import espaciado_consultas_seg
@@ -64,7 +65,8 @@ def encolar_lecturas(
     """
     Crea un job 'pendiente' de `modelo_job` por empresa y lo programa en la
     cola espaciado igual que la consulta masiva del buzon. Salta las que no
-    tienen credenciales SOL o ya tienen una lectura de este tipo en curso.
+    tienen credenciales SOL o ya tienen una lectura de este tipo en curso, y
+    en las programadas (sin solicitado_por) las de clave rechazada hace poco.
     `datos_job`: campos extra del job (p. ej. los criterios de Detracciones),
     un dict igual para todas o una funcion empresa -> dict. Un solo robot por
     RUC entre estudios (app/datos_por_ruc.py): las demas se cuentan en
@@ -82,7 +84,7 @@ def encolar_lecturas(
             .filter(modelo_job.empresa_id == empresa.id, modelo_job.estado.in_(ESTADOS_EN_CURSO))
             .first()
         )
-        if not tiene_credencial or ya_en_curso:
+        if not tiene_credencial or ya_en_curso or (solicitado_por is None and clave_en_pausa(empresa)):
             saltadas += 1
             continue
         extra = datos_job(empresa) if callable(datos_job) else (datos_job or {})

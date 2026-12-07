@@ -106,6 +106,46 @@ def test_un_solo_robot_por_ruc(client, db_session, monkeypatch):
     assert (r["empresas_encoladas"], r["cubiertas_por_otro_estudio"]) == (2, 1)
 
 
+def test_clave_rechazada_queda_en_pausa_para_los_robots_programados(client, db_session, monkeypatch):
+    from datetime import timedelta
+
+    from app.datos_por_ruc import DIAS_PAUSA_CLAVE_RECHAZADA, clave_en_pausa
+
+    a, b, ha, hb = _dos_estudios(client, db_session, validadas=False)
+    otra = _crear_empresa(client, ha, "20600759893")
+    A, B = db_session.get(Empresa, a), db_session.get(Empresa, b)
+    registrar_ingreso(A, {"ok": False, "credenciales_rechazadas": True})
+    registrar_ingreso(B, {"ok": False, "error": "SUNAT lento"})  # una falla cualquiera no pausa
+    db_session.commit()
+    assert clave_en_pausa(A) and not clave_en_pausa(B)
+    despues = A.clave_sol_rechazada_en + timedelta(days=DIAS_PAUSA_CLAVE_RECHAZADA, minutes=1)
+    assert not clave_en_pausa(A, despues)  # a la semana se prueba otra vez
+
+    encolados = []
+    monkeypatch.setattr(cola_consultas, "enqueue_in", lambda espera, funcion, job_id, **kw: encolados.append(job_id))
+    monkeypatch.setattr(scheduler_job, "SessionLocal", sessionmaker(bind=db_session.get_bind(), autoflush=False))
+    r = scheduler_job.encolar_chequeo_nocturno(espaciado_seg=1)
+    assert (r["empresas_encoladas"], r["en_pausa_clave_rechazada"]) == (2, 1)
+    assert a not in {j.empresa_id for j in db_session.query(ConsultaJob).filter_by(origen="masiva")}
+    # Lecturas programadas: se salta; pedidas por una persona, se hacen igual.
+    empresas = db_session.query(Empresa).order_by(Empresa.creado_en).all()
+    r = cumplimiento.encolar_lecturas(db_session, empresas, ConsultaDeudasJob, jobs.ejecutar_consulta_deudas)
+    assert {j.empresa_id for j in db_session.query(ConsultaDeudasJob)} == {b, otra}
+    usuario = db_session.query(Usuario).filter_by(email="a@example.com").one()
+    cumplimiento.encolar_lecturas(db_session, [A], ConsultaSireJob, jobs.ejecutar_consulta_sire, solicitado_por=usuario.id)
+    assert db_session.query(ConsultaSireJob).filter_by(empresa_id=a).count() == 1
+
+    # Entrar bien o cambiar la clave la saca de la pausa.
+    registrar_ingreso(A, {"ok": True})
+    assert A.clave_sol_rechazada_en is None
+    registrar_ingreso(B, {"ok": False, "credenciales_rechazadas": True})
+    db_session.commit()
+    r = client.patch(f"/empresas/{b}/credenciales", json={"usuario_sol": "OTRO", "clave_sol": "nueva"}, headers=hb)
+    assert r.status_code == 200, r.text
+    db_session.expire_all()
+    assert db_session.get(Empresa, b).clave_sol_rechazada_en is None
+
+
 def test_buzon_se_lee_una_vez_y_se_copia(client, db_session, monkeypatch):
     a, b, ha, hb = _dos_estudios(client, db_session)
     _worker(monkeypatch, db_session)

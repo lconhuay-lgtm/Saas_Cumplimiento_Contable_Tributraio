@@ -321,3 +321,18 @@ Pantalla **Comprobantes de pago** (`/empresas/{id}/comprobantes`), con el estilo
 - **Visibilidad por RUC compartido:** todo pasa por la misma regla de la Fase 0: el estudio ve los comprobantes
   de su RUC solo si su propia Clave SOL entró bien, aunque los haya bajado la clave de otro estudio; si no, la
   pantalla explica por qué y lleva a la configuración de la empresa.
+
+### Avance de la Fase 4 (07/12/2026)
+
+- **Respaldo con la consulta anterior** (b120a2b, desplegado): lo que la API no entrega (BCP) sale como "Reporte"
+  de la consulta 11.9.5.1.1, sin validez tributaria. Probado con 3 facturas BCP de MISKY.
+- **Boletas de venta por tamaño:** conteo del 07/12 en las 50 empresas con Liquidación en vivo: 12.695 boletas
+  de venta desde 12/2025 en 14 RUC (6 con más de 100 al mes) y **ninguna boleta de compra** en el SIRE. Un mes
+  con hasta 50 boletas se baja una por una de noche; con más, por **pedido masivo** (un ZIP con todos los XML).
+  Probado con ZONA SPORT 11/2026: SUNAT lo procesó en segundos, 120 XML = 120 boletas del SIRE, totales iguales.
+  El PDF de esas boletas queda a pedido; sus datos (ítems, totales) se leen del XML (`app/cpe_xml.py`).
+  SUNAT da pedidos masivos de los últimos 6 meses.
+- **Menos trabajo repetido:** "Bajar lo que falta" pone su RUC primero en la cadena; un emisor que la API nunca
+  responde queda marcado 24 h (solo si la API sí respondió a otros); lo bajado en sus primeros 10 días se revisa
+  una vez por si se dio de baja; una Clave SOL rechazada por SUNAT no la prueban los robots programados por 7 días
+  o hasta que se cambie (migración 0050).

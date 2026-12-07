@@ -27,7 +27,7 @@ from app.models import (
     LiquidacionEmpresa, LiquidacionLectura, LiquidacionRetencionPercepcion,
 )
 from app.comprobantes_vigentes import FUENTE_LC, FUENTE_PRELIMINAR, FUENTE_PROPUESTA
-from app.datos_por_ruc import copiar_filas, hermanas, registrar_ingreso, una_por_ruc
+from app.datos_por_ruc import clave_en_pausa, copiar_filas, hermanas, registrar_ingreso, una_por_ruc
 from app.liquidaciones_compra import normalizar_liquidacion_compra
 from app.rate_limit import adquirir_slot_global, liberar_slot_global
 from app.security import descifrar_clave_sol
@@ -517,7 +517,8 @@ def encolar_liquidacion_automatica(hoy: date | None = None) -> dict:
         actual = hoy.strftime("%Y-%m")
         encoladas, saltadas, trabajos = [], 0, 0
         for empresa in empresas:
-            if empresa.id not in con_clave or lecturas_en_curso(db, empresa.id, datetime.now(timezone.utc)):
+            if (empresa.id not in con_clave or clave_en_pausa(empresa)
+                    or lecturas_en_curso(db, empresa.id, datetime.now(timezone.utc))):
                 saltadas += 1
                 continue
             periodo, fuentes = plan_automatico(db, empresa, db.get(LiquidacionEmpresa, empresa.id), hoy)

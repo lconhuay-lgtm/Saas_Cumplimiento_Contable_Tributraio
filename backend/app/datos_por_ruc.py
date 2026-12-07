@@ -17,7 +17,7 @@ varios estudios, lo que dice SUNAT se lee una sola vez y lo ven todos.
   rechaza la clave o si se cambia (routers/empresas.py).
 """
 import logging
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import inspect
 
@@ -25,13 +25,33 @@ from app.models import Empresa, Tenant
 
 logger = logging.getLogger("app.datos_por_ruc")
 
+# Clave SOL rechazada por SUNAT: los robots programados no la prueban de nuevo en estos
+# dias (o hasta que el estudio la cambie). Despues se intenta una vez por semana, por si el
+# cliente la arreglo en SUNAT. Las consultas a mano (boton Consultar) siempre se hacen.
+DIAS_PAUSA_CLAVE_RECHAZADA = 7
+
 
 def registrar_ingreso(empresa: Empresa, resultado: dict) -> None:
     """Despues de un robot: la clave queda validada si entro y deja de estarlo si SUNAT la rechazo."""
     if resultado.get("ok"):
         empresa.clave_sol_validada_en = datetime.now(timezone.utc)
+        empresa.clave_sol_rechazada_en = None
     elif resultado.get("credenciales_rechazadas"):
         empresa.clave_sol_validada_en = None
+        empresa.clave_sol_rechazada_en = datetime.now(timezone.utc)
+
+
+def clave_en_pausa(empresa: Empresa, ahora: datetime | None = None) -> bool:
+    """True si SUNAT rechazo su clave hace menos de DIAS_PAUSA_CLAVE_RECHAZADA dias."""
+    rechazada = empresa.clave_sol_rechazada_en
+    if rechazada is None:
+        return False
+    ahora = ahora or datetime.now(timezone.utc)
+    if rechazada.tzinfo is None:
+        rechazada = rechazada.replace(tzinfo=timezone.utc)
+    if ahora.tzinfo is None:
+        ahora = ahora.replace(tzinfo=timezone.utc)
+    return ahora - rechazada < timedelta(days=DIAS_PAUSA_CLAVE_RECHAZADA)
 
 
 def hermanas(db, empresa: Empresa) -> list[Empresa]:
