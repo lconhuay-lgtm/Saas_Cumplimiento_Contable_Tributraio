@@ -336,3 +336,10 @@ Pantalla **Comprobantes de pago** (`/empresas/{id}/comprobantes`), con el estilo
   responde queda marcado 24 h (solo si la API sí respondió a otros); lo bajado en sus primeros 10 días se revisa
   una vez por si se dio de baja; una Clave SOL rechazada por SUNAT no la prueban los robots programados por 7 días
   o hasta que se cambie (migración 0050).
+- **Descargar, avance y reporte en PDF (07/12/2026):** los botones pasan a "Traer de SUNAT" (pedir lo que falta)
+  y "Descargar" (guardar en la PC), que abre una ventana: mes o año completo, ventas/compras, y solo PDF, PDF y
+  XML, PDF+XML+CDR o solo el resumen para Excel. El ZIP del año se arma en segundo plano (cola "comprobantes",
+  adelante) en `sunat_data/exportaciones/` y se guarda 24 h. Encima de la lista, una barra con el avance del mes
+  y sus etapas (lista del SIRE, uno por uno, pedido masivo, lo que SUNAT no entrega). El reporte de la consulta
+  anterior se guarda en PDF (Chromium de la imagen, `app/html_pdf.py`, ~1 s); los HTML de antes se convierten
+  solos en la cadena de descargas.

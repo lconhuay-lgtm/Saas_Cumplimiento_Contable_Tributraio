@@ -21,15 +21,16 @@ from app.acceso import filtrar_empresas_visibles, obtener_empresa_visible
 from app.almacenamiento import AlmacenamientoError, leer_documento
 from app.cpe import (
     CLAVE_CADENA, CLAVE_PAUSA, MAX_ADJUNTO, AdjuntoInvalido, archivo_suelto, avance_del_mes, descargar_a_pedido,
-    detalle_de, es_adjunto, es_reporte, guardar_adjunto, pedir_lo_que_falta, puede_adjuntar, quitar_adjunto, resumen_por_ruc,
-    sincronizar_lista, zip_del_mes,
+    detalle_de, es_adjunto, es_reporte, estado_zip_anual, guardar_adjunto, pedir_lo_que_falta, pedir_zip_anual,
+    periodos_del_anio, puede_adjuntar, quitar_adjunto, resumen_csv, resumen_por_ruc, sincronizar_lista, zip_del_mes,
 )
 from app.cpe_sunat import ErrorIngreso
 from app.database import get_db
 from app.deps import get_usuario_actual
+from app.hora_peru import hoy_peru
 from app.models import CpeComprobante, Empresa, LiquidacionEmpresa, Usuario
 from app.schemas import (
-    CpeArchivoItem, CpeAvance, CpeComprobanteItem, CpeListaRespuesta, CpePanelEmpresa, CpePanelRespuesta,
+    CpeArchivoItem, CpeAvance, CpeComprobanteItem, CpeListaRespuesta, CpePanelEmpresa, CpePanelRespuesta, CpeZipAnual,
 )
 
 router = APIRouter(prefix="/empresas/{empresa_id}/comprobantes", tags=["comprobantes"])
@@ -105,21 +106,89 @@ def bajar_lo_que_falta(empresa_id: str, periodo: str = Query(..., description="A
     return CpeAvance(**pedir_lo_que_falta(db, empresa.ruc, periodo))
 
 
+CONTENIDO = "^(pdf|pdf_xml|todo)$"
+LIBRO = "^(RVIE|RCE)$"
+
+
+def _anio(anio: int) -> int:
+    if not 2000 <= anio <= hoy_peru().year:
+        raise HTTPException(status_code=422, detail="Año fuera de rango")
+    return anio
+
+
+@router.get("/resumen")
+def resumen_para_excel(
+    empresa_id: str,
+    periodo: str | None = Query(None, description="AAAA-MM"),
+    anio: int | None = Query(None, description="AAAA: el año completo"),
+    libro: str | None = Query(None, pattern=LIBRO),
+    usuario: Usuario = Depends(get_usuario_actual),
+    db: Session = Depends(get_db),
+):
+    """Solo el resumen (CSV para Excel) del mes o del año, sin archivos."""
+    if bool(periodo) == bool(anio):
+        raise HTTPException(status_code=422, detail="Indica el mes (periodo) o el año")
+    periodos = [_periodo(periodo)] if periodo else periodos_del_anio(_anio(anio))
+    empresa = _empresa(empresa_id, usuario, db)
+    contenido, filas = resumen_csv(db, empresa.ruc, periodos, libro)
+    if not filas:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="No hay comprobantes en ese periodo")
+    parte = {"RVIE": " ventas", "RCE": " compras"}.get(libro or "", "")
+    nombre = f"Resumen comprobantes {empresa.ruc} {periodo or anio}{parte}.csv"
+    return Response(content=contenido, media_type="text/csv; charset=utf-8",
+                    headers={"Content-Disposition": f'attachment; filename="{nombre}"', "Cache-Control": "no-store"})
+
+
+@router.post("/zip-anual", response_model=CpeZipAnual)
+def pedir_zip_del_anio(
+    empresa_id: str,
+    anio: int = Query(..., description="AAAA"),
+    libro: str | None = Query(None, pattern=LIBRO),
+    contenido: str = Query("pdf_xml", pattern=CONTENIDO),
+    usuario: Usuario = Depends(get_usuario_actual),
+    db: Session = Depends(get_db),
+):
+    """El ZIP del año se arma en segundo plano (pueden ser miles de archivos); la pantalla consulta su estado."""
+    empresa = _empresa(empresa_id, usuario, db)
+    return CpeZipAnual(**pedir_zip_anual(db, empresa.id, empresa.ruc, _anio(anio), libro, contenido))
+
+
+@router.get("/zip-anual", response_model=CpeZipAnual | None)
+def estado_del_zip_del_anio(empresa_id: str, usuario: Usuario = Depends(get_usuario_actual),
+                            db: Session = Depends(get_db)):
+    empresa = _empresa(empresa_id, usuario, db)
+    estado = estado_zip_anual(empresa.id)
+    return CpeZipAnual(**estado) if estado else None
+
+
+@router.get("/zip-anual/archivo")
+def bajar_zip_del_anio(empresa_id: str, usuario: Usuario = Depends(get_usuario_actual), db: Session = Depends(get_db)):
+    empresa = _empresa(empresa_id, usuario, db)
+    estado = estado_zip_anual(empresa.id) or {}
+    ruta = estado.get("ruta") or ""
+    if estado.get("estado") != "listo" or not os.path.exists(ruta):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND,
+                            detail="El ZIP del año ya no está disponible: vuelve a pedirlo")
+    return FileResponse(ruta, media_type="application/zip", filename=estado.get("nombre") or os.path.basename(ruta),
+                        headers={"Cache-Control": "no-store"})
+
+
 @router.get("/zip")
 def zip_del_periodo(
     empresa_id: str,
     periodo: str = Query(..., description="AAAA-MM"),
-    libro: str | None = Query(None, pattern="^(RVIE|RCE)$"),
+    libro: str | None = Query(None, pattern=LIBRO),
+    contenido: str = Query("todo", pattern=CONTENIDO),
     usuario: Usuario = Depends(get_usuario_actual),
     db: Session = Depends(get_db),
 ):
-    """Un ZIP con el PDF, XML y CDR de lo ya bajado del mes, en Ventas/ y Compras/, y un resumen.csv."""
+    """Un ZIP con lo ya bajado del mes (solo PDF, PDF y XML, o todo), en Ventas/ y Compras/, y un resumen.csv."""
     _periodo(periodo)
     empresa = _empresa(empresa_id, usuario, db)
     tmp = tempfile.NamedTemporaryFile(prefix="cpe-", suffix=".zip", delete=False)
     try:
         with tmp:
-            archivos = zip_del_mes(db, empresa.ruc, periodo, libro, tmp)
+            archivos = zip_del_mes(db, empresa.ruc, periodo, libro, tmp, contenido)
     except Exception:
         os.remove(tmp.name)
         raise

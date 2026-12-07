@@ -21,7 +21,8 @@ CpeArchivo): la misma empresa en dos estudios se baja una sola vez.
   4. descargar_a_pedido: un comprobante en el momento (desde la pantalla).
   5. rescatar: si la API no lo entrega (500 siempre, como las facturas del BCP,
      o "antiguo"), los datos salen de la consulta anterior del Menu SOL
-     (app/cpe_anterior.py): estado "reporte", con un HTML propio en lugar del PDF.
+     (app/cpe_anterior.py): estado "reporte", con un reporte propio en lugar del
+     PDF (HTML pasado a PDF con Chromium, app/html_pdf.py, para imprimirlo).
      Un emisor que falla asi queda marcado 24 h (CLAVE_CAIDO) para no gastar
      reintentos en el en cada vuelta.
   6. revisar bajas: lo bajado en sus primeros DIAS_REVISION_BAJA dias se vuelve
@@ -44,7 +45,7 @@ from sqlalchemy.orm import Session
 
 from app.almacenamiento import AlmacenamientoError, guardar_bytes, leer_documento
 from app.comprobantes_vigentes import FUENTE_LC
-from app import cpe_anterior, cpe_xml
+from app import cpe_anterior, cpe_xml, html_pdf
 from app.cpe_sunat import (
     PEDIDO_LISTO, VIDA_TOKEN_SEG, Antiguo, ClienteCpe, ErrorCpe, ErrorIngreso, NoExiste, TokenVencido,
     clave_comprobante, codigo_api, obtener_token,
@@ -380,8 +381,10 @@ def rescatar(db: Session, consulta: cpe_anterior.ConsultaAnterior, c: CpeComprob
         return False
     if not detalle:
         return False
-    nombre = f"{c.ruc_emisor}-{c.tipo}-{c.serie}-{c.numero}-reporte-sunat.html"
-    contenido = cpe_anterior.html_reporte(detalle, f"{c.serie}-{c.numero}")
+    nombre, contenido = _reporte_en_pdf(
+        f"{c.ruc_emisor}-{c.tipo}-{c.serie}-{c.numero}-reporte-sunat.html",
+        cpe_anterior.html_reporte(detalle, f"{c.serie}-{c.numero}"),
+    )
     try:
         referencia = guardar_bytes(f"cpe/{c.ruc}/{c.periodo}/reporte/{nombre}", contenido)
     except AlmacenamientoError as e:
@@ -405,6 +408,56 @@ def rescatar(db: Session, consulta: cpe_anterior.ConsultaAnterior, c: CpeComprob
             a.estado, a.error = "no_existe", SIN_ARCHIVO_REPORTE
     db.commit()
     return True
+
+
+def _reporte_en_pdf(nombre_html: str, html: bytes) -> tuple[str, bytes]:
+    """El reporte en PDF para poder imprimirlo; si Chromium falla, queda el HTML (y se convierte despues)."""
+    pdf = html_pdf.html_a_pdf(html)
+    if pdf is None:
+        return nombre_html, html
+    return nombre_html[: -len(".html")] + ".pdf", pdf
+
+
+def convertir_reportes_html(db: Session, hasta: float, limite: int = 200) -> int:
+    """
+    Pasa a PDF los reportes que quedaron en HTML (los de antes del 07/12/2026 o
+    si Chromium fallo). Si uno no se puede convertir, para: se intenta en el
+    proximo eslabon. Devuelve cuantos convirtio.
+    """
+    pdfs = (
+        db.query(CpeArchivo)
+        .filter(CpeArchivo.tipo == "pdf", CpeArchivo.estado == "ok",
+                CpeArchivo.referencia.like("%/reporte/%"), CpeArchivo.referencia.like("%.html"))
+        .limit(limite)
+        .all()
+    )
+    hechos = 0
+    for a in pdfs:
+        if time.time() >= hasta:
+            break
+        c = a.comprobante
+        try:
+            html = leer_documento(a.referencia)
+        except AlmacenamientoError as e:
+            logger.warning(f"Reporte {a.referencia}: no se pudo leer para pasarlo a PDF ({e})")
+            continue
+        nombre, pdf = _reporte_en_pdf(os.path.basename(a.referencia), html)
+        if not nombre.endswith(".pdf"):
+            break
+        try:
+            referencia = guardar_bytes(f"cpe/{c.ruc}/{c.periodo}/reporte/{nombre}", pdf)
+        except AlmacenamientoError as e:
+            logger.warning(f"Reporte {nombre}: no se pudo guardar el PDF ({e})")
+            break
+        a.referencia, a.nombre, a.tamano = referencia, nombre, len(pdf)
+        a.sha256 = hashlib.sha256(pdf).hexdigest()
+        if c.datos and c.datos.get("reporte_ref", "").endswith(".html"):
+            c.datos = {**c.datos, "reporte_ref": referencia, "reporte_nombre": nombre}
+        db.commit()
+        hechos += 1
+    if hechos:
+        logger.info(f"Reportes de SUNAT pasados a PDF: {hechos}")
+    return hechos
 
 
 def _pendientes(db: Session, ruc: str | None = None):
@@ -602,6 +655,7 @@ def procesar_pendientes() -> dict:
     try:
         # Primero los pedidos masivos: pocas llamadas y muchas boletas resueltas.
         masivos = _procesar_masivos(db, hasta)
+        convertir_reportes_html(db, hasta)
         hechos: set[str] = set()
         while time.time() < hasta:
             # Se recalcula en cada vuelta: un "Bajar lo que falta" de otro RUC pasa adelante.
@@ -974,8 +1028,11 @@ def avance_del_mes(db: Session, ruc: str, periodo: str) -> dict:
     sin_ingreso = bool(redis_conn.exists(CLAVE_PAUSA.format(ruc=ruc)))
     cadena = bool(redis_conn.exists(CLAVE_CADENA))
     masivo = bool(redis_conn.sismember(CLAVE_MASIVOS, f"{ruc}:{periodo}"))
+    masivo_estado = None
+    if masivo:  # "preparando": SUNAT ya recibio el pedido y esta armando el archivo
+        masivo_estado = "preparando" if redis_conn.exists(CLAVE_PEDIDO.format(ruc=ruc, periodo=periodo)) else "en_cola"
     return {"pendientes": pendientes, "bajando": bool((pendientes or masivo) and cadena and not sin_ingreso),
-            "sin_ingreso": sin_ingreso, "masivo": masivo}
+            "sin_ingreso": sin_ingreso, "masivo": masivo, "masivo_estado": masivo_estado}
 
 
 def _meses_para_masivo(db: Session, ruc: str, desde_periodo: str) -> list[str]:
@@ -1019,19 +1076,74 @@ def pedir_lo_que_falta(db: Session, ruc: str, periodo: str) -> dict:
 CARPETAS = {"RVIE": "Ventas", "RCE": "Compras"}
 
 
-def zip_del_mes(db: Session, ruc: str, periodo: str, libro: str | None, destino) -> int:
-    """
-    Escribe en `destino` (archivo abierto en binario) un ZIP con lo ya bajado
-    del mes: Ventas/ y Compras/ con el PDF, el XML y el CDR de cada comprobante
-    (sacados de los ZIP de SUNAT) y un resumen.csv. Devuelve cuantos archivos puso.
-    """
-    q = db.query(CpeComprobante).filter(CpeComprobante.ruc == ruc, CpeComprobante.periodo == periodo)
+# Que archivos lleva la descarga (ventana "Descargar" de la pantalla).
+CONTENIDOS = {"pdf": ("pdf",), "pdf_xml": ("pdf", "xml"), "todo": ARCHIVOS}
+CABECERA_RESUMEN = "Periodo;Libro;Fecha;Tipo;Serie;Numero;RUC emisor;Contraparte;Nombre;Moneda;Total;PDF;XML;CDR"
+
+
+def periodos_del_anio(anio: int, hoy: date | None = None) -> list[str]:
+    """Los meses del año hasta el actual."""
+    hoy = hoy or hoy_peru()
+    ultimo = 12 if anio < hoy.year else hoy.month
+    return [f"{anio}-{m:02d}" for m in range(1, ultimo + 1)]
+
+
+def _del_periodo(db: Session, ruc: str, periodo: str, libro: str | None) -> list[CpeComprobante]:
+    from sqlalchemy.orm import selectinload
+
+    q = db.query(CpeComprobante).options(selectinload(CpeComprobante.archivos)).filter(
+        CpeComprobante.ruc == ruc, CpeComprobante.periodo == periodo)
     if libro:
         q = q.filter(CpeComprobante.libro == libro)
-    filas = q.order_by(CpeComprobante.libro, CpeComprobante.fecha_emision, CpeComprobante.serie,
-                       CpeComprobante.numero).all()
+    return q.order_by(CpeComprobante.libro, CpeComprobante.fecha_emision, CpeComprobante.serie,
+                      CpeComprobante.numero).all()
+
+
+def _estados_archivos(c: CpeComprobante) -> dict[str, str]:
+    return {a.tipo: ("reporte" if es_reporte(a) and a.estado == "ok" else a.estado) for a in c.archivos}
+
+
+def _fila_resumen(c: CpeComprobante, estados: dict[str, str]) -> str:
+    fecha = c.fecha_emision.strftime("%d/%m/%Y") if c.fecha_emision else ""
+    nombre = (c.nombre_contraparte or "").replace(";", ",")
+    return ";".join([
+        c.periodo, CARPETAS.get(c.libro, c.libro), fecha, c.tipo, c.serie, c.numero, c.ruc_emisor, c.doc_contraparte,
+        nombre, c.moneda, f"{float(c.total or 0):.2f}".replace(".", ","), *(estados.get(t, "") for t in ARCHIVOS),
+    ])
+
+
+def _csv(lineas: list[str]) -> bytes:
+    """CSV con ; y BOM, montos con coma decimal: Excel en español lo abre con columnas y tildes."""
+    return ("﻿" + "\r\n".join(lineas) + "\r\n").encode("utf-8")
+
+
+def resumen_csv(db: Session, ruc: str, periodos: list[str], libro: str | None) -> tuple[bytes, int]:
+    """Solo el resumen (una fila por comprobante) de esos meses: (CSV, filas)."""
+    lineas = [CABECERA_RESUMEN]
+    for periodo in periodos:
+        lineas += [_fila_resumen(c, _estados_archivos(c)) for c in _del_periodo(db, ruc, periodo, libro)]
+    return _csv(lineas), len(lineas) - 1
+
+
+def zip_del_mes(db: Session, ruc: str, periodo: str, libro: str | None, destino, contenido: str = "todo") -> int:
+    """El ZIP de un mes (ver zip_de_periodos)."""
+    return zip_de_periodos(db, ruc, [periodo], libro, destino, contenido)
+
+
+def zip_de_periodos(db: Session, ruc: str, periodos: list[str], libro: str | None, destino, contenido: str = "todo",
+                    avance=None) -> int:
+    """
+    Escribe en `destino` (archivo abierto en binario) un ZIP con lo ya bajado
+    de esos meses: Ventas/ y Compras/ (dentro de una carpeta por mes si son
+    varios) con los archivos que pide `contenido` (CONTENIDOS) de cada
+    comprobante, sacados de los ZIP de SUNAT, y un resumen.csv. avance(hechos)
+    se llama cada tanto. Devuelve cuantos archivos puso.
+    """
+    tipos = CONTENIDOS[contenido]
+    por_mes = len(periodos) > 1
     puestos: dict[str, str] = {}  # ruta -> sha256
-    resumen = ["Libro;Fecha;Tipo;Serie;Numero;RUC emisor;Contraparte;Nombre;Moneda;Total;PDF;XML;CDR"]
+    resumen = [CABECERA_RESUMEN]
+    hechos = 0
 
     def poner(z, ruta: str, contenido: bytes):
         firma = hashlib.sha256(contenido).hexdigest()
@@ -1046,34 +1158,144 @@ def zip_del_mes(db: Session, ruc: str, periodo: str, libro: str | None, destino)
         z.writestr(ruta, contenido)
 
     with zipfile.ZipFile(destino, "w", zipfile.ZIP_DEFLATED) as z:
-        for c in filas:
-            carpeta = CARPETAS.get(c.libro, c.libro)
-            estados = {a.tipo: ("reporte" if es_reporte(a) and a.estado == "ok" else a.estado) for a in c.archivos}
-            for a in c.archivos:
-                if a.estado != "ok" or not a.referencia:
-                    continue
-                try:
-                    contenido = leer_documento(a.referencia)
-                except AlmacenamientoError:
-                    estados[a.tipo] = "error"
-                    continue
-                try:
-                    with zipfile.ZipFile(io.BytesIO(contenido)) as interno:
-                        for nombre in interno.namelist():
-                            if not nombre.endswith("/"):
+        for periodo in periodos:
+            for c in _del_periodo(db, ruc, periodo, libro):
+                carpeta = CARPETAS.get(c.libro, c.libro)
+                if por_mes:
+                    carpeta = f"{periodo}/{carpeta}"
+                estados = _estados_archivos(c)
+                for a in c.archivos:
+                    if a.tipo not in tipos or a.estado != "ok" or not a.referencia:
+                        continue
+                    try:
+                        datos = leer_documento(a.referencia)
+                    except AlmacenamientoError:
+                        estados[a.tipo] = "error"
+                        continue
+                    try:
+                        with zipfile.ZipFile(io.BytesIO(datos)) as interno:
+                            for nombre in interno.namelist():
+                                es_cdr = os.path.basename(nombre).upper().startswith("R-")
+                                if nombre.endswith("/") or (es_cdr and "cdr" not in tipos):
+                                    continue  # el ZIP del XML trae tambien el CDR
                                 poner(z, f"{carpeta}/{os.path.basename(nombre)}", interno.read(nombre))
-                except zipfile.BadZipFile:
-                    poner(z, f"{carpeta}/{os.path.basename(a.nombre or a.referencia)}", contenido)
-            fecha = c.fecha_emision.strftime("%d/%m/%Y") if c.fecha_emision else ""
-            nombre = (c.nombre_contraparte or "").replace(";", ",")
-            resumen.append(";".join([
-                carpeta, fecha, c.tipo, c.serie, c.numero, c.ruc_emisor, c.doc_contraparte, nombre, c.moneda,
-                f"{float(c.total or 0):.2f}", *(estados.get(t, "") for t in ARCHIVOS),
-            ]))
+                    except zipfile.BadZipFile:
+                        poner(z, f"{carpeta}/{os.path.basename(a.nombre or a.referencia)}", datos)
+                resumen.append(_fila_resumen(c, estados))
+                hechos += 1
+                if avance and hechos % 200 == 0:
+                    avance(hechos)
+            if por_mes:
+                db.expunge_all()  # un año de QORI son decenas de miles de filas: no se guardan en la sesion
         archivos = len(puestos)
         if archivos:
-            z.writestr("resumen.csv", ("﻿" + "\r\n".join(resumen) + "\r\n").encode("utf-8"))
+            z.writestr("resumen.csv", _csv(resumen))
+    if avance:
+        avance(hechos)
     return archivos
+
+
+# ---------------------------------------------------------------- ZIP del año (en segundo plano)
+
+CLAVE_ZIP_ANUAL = "cpe:zip_anual:{empresa_id}"  # JSON con el estado del ultimo ZIP del año pedido
+VIDA_ZIP_ANUAL_SEG = 24 * 60 * 60
+CARPETA_EXPORTACIONES = "exportaciones"
+
+
+def carpeta_exportaciones() -> str:
+    from app.almacenamiento import LOCAL_BASE_DIR
+
+    carpeta = os.path.join(LOCAL_BASE_DIR, CARPETA_EXPORTACIONES)
+    os.makedirs(carpeta, exist_ok=True)
+    return carpeta
+
+
+def _limpiar_exportaciones(carpeta: str, horas: int = 24) -> None:
+    limite = time.time() - horas * 3600
+    for nombre in os.listdir(carpeta):
+        ruta = os.path.join(carpeta, nombre)
+        try:
+            if os.path.isfile(ruta) and os.path.getmtime(ruta) < limite:
+                os.remove(ruta)
+        except OSError:
+            pass
+
+
+def estado_zip_anual(empresa_id: str) -> dict | None:
+    import json
+
+    from app.queue_conn import redis_conn
+
+    valor = redis_conn.get(CLAVE_ZIP_ANUAL.format(empresa_id=empresa_id))
+    return json.loads(valor) if valor else None
+
+
+def _anotar_zip_anual(empresa_id: str, estado: dict) -> None:
+    import json
+
+    from app.queue_conn import redis_conn
+
+    redis_conn.set(CLAVE_ZIP_ANUAL.format(empresa_id=empresa_id), json.dumps(estado), ex=VIDA_ZIP_ANUAL_SEG)
+
+
+def pedir_zip_anual(db: Session, empresa_id: str, ruc: str, anio: int, libro: str | None, contenido: str) -> dict:
+    """Encola el armado del ZIP del año (puede tardar minutos). Si ya hay uno igual armandose o listo, lo devuelve."""
+    from app.queue_conn import cola_comprobantes
+
+    actual = estado_zip_anual(empresa_id)
+    pedido = {"anio": anio, "libro": libro or "", "contenido": contenido}
+    if actual and {k: actual.get(k) for k in pedido} == pedido and actual["estado"] in ("en_cola", "armando", "listo"):
+        if actual["estado"] != "listo" or os.path.exists(actual.get("ruta") or ""):
+            return actual
+    periodos = periodos_del_anio(anio)
+    total = db.query(CpeComprobante).filter(CpeComprobante.ruc == ruc, CpeComprobante.periodo.in_(periodos))
+    if libro:
+        total = total.filter(CpeComprobante.libro == libro)
+    estado = {**pedido, "estado": "en_cola", "hechos": 0, "total": total.count(), "creado": _ahora().isoformat()}
+    _anotar_zip_anual(empresa_id, estado)
+    # Adelante en la cola de comprobantes: no espera a la descarga de la madrugada.
+    cola_comprobantes.enqueue(armar_zip_anual, empresa_id, ruc, anio, libro, contenido,
+                              job_timeout=60 * 60, at_front=True)
+    return estado
+
+
+def armar_zip_anual(empresa_id: str, ruc: str, anio: int, libro: str | None, contenido: str) -> dict:
+    """Trabajo en segundo plano: arma el ZIP del año en exportaciones/ y anota su estado."""
+    import uuid
+
+    estado = estado_zip_anual(empresa_id) or {"anio": anio, "libro": libro or "", "contenido": contenido, "total": 0}
+    carpeta = carpeta_exportaciones()
+    _limpiar_exportaciones(carpeta)
+    ruta = os.path.join(carpeta, f"cpe-{ruc}-{anio}-{uuid.uuid4().hex}.zip")
+    estado.update(estado="armando", hechos=0)
+    _anotar_zip_anual(empresa_id, estado)
+
+    def avance(hechos: int):
+        estado["hechos"] = hechos
+        _anotar_zip_anual(empresa_id, estado)
+
+    db = SessionLocal()
+    try:
+        with open(ruta, "wb") as destino:
+            archivos = zip_de_periodos(db, ruc, periodos_del_anio(anio), libro, destino, contenido, avance)
+    except Exception as e:
+        logger.exception(f"ZIP del año {anio} de {ruc}: falló")
+        if os.path.exists(ruta):
+            os.remove(ruta)
+        estado.update(estado="error", error=str(e)[:300])
+        _anotar_zip_anual(empresa_id, estado)
+        raise
+    finally:
+        db.close()
+    if not archivos:
+        os.remove(ruta)
+        estado.update(estado="vacio")
+    else:
+        parte = {"RVIE": " ventas", "RCE": " compras"}.get(libro or "", "")
+        estado.update(estado="listo", ruta=ruta, archivos=archivos, tamano=os.path.getsize(ruta),
+                      nombre=f"Comprobantes {ruc} {anio}{parte}.zip")
+    _anotar_zip_anual(empresa_id, estado)
+    return {k: v for k, v in estado.items() if k != "ruta"}
 
 
 def archivo_suelto(contenido: bytes, tipo: str) -> tuple[bytes, str] | None:

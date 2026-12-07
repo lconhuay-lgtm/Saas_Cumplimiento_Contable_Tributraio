@@ -241,7 +241,8 @@ def html_reporte(detalle: dict, titulo: str) -> bytes:
 <html lang="es"><head><meta charset="utf-8">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'"><title>{_e(titulo)}</title>
 <style>
-body{{font-family:Arial,Helvetica,sans-serif;font-size:13px;color:#0f172a;margin:24px;}}
+@page{{size:A4;margin:14mm;}}
+body{{font-family:Arial,Helvetica,sans-serif;font-size:13px;color:#0f172a;margin:24px;-webkit-print-color-adjust:exact;print-color-adjust:exact;}} @media print{{body{{margin:0;}}}}
 h1{{font-size:18px;margin:0 0 4px;}} .aviso{{background:#fffbeb;border:1px solid #fcd34d;color:#92400e;padding:8px 10px;border-radius:6px;margin:12px 0;}}
 .grid{{display:flex;gap:24px;flex-wrap:wrap;margin:12px 0;}} .grid div{{min-width:240px;}} .et{{color:#64748b;font-size:11px;text-transform:uppercase;}}
 table{{border-collapse:collapse;width:100%;margin-top:8px;}} th,td{{border-bottom:1px solid #e2e8f0;padding:6px;text-align:left;vertical-align:top;}}

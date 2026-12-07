@@ -3,7 +3,8 @@ import { Suspense, useEffect, useMemo, useState } from "react";
 import Link from "next/link";
 import { useParams, useRouter, useSearchParams } from "next/navigation";
 import {
-  AlertTriangle, ChevronLeft, ChevronRight, CloudDownload, Download, ExternalLink, FileArchive, Loader2, Lock, Upload, X,
+  AlertTriangle, CheckCircle2, ChevronLeft, ChevronRight, Circle, CloudDownload, Download, ExternalLink, FileArchive, FileSpreadsheet,
+  Loader2, Lock, Upload, X,
 } from "lucide-react";
 import Sidebar from "../../../../components/Sidebar";
 import { api, getToken } from "../../../../lib/api";
@@ -17,6 +18,8 @@ import { textoPeriodo } from "../../../../lib/liquidacion";
 // Clave SOL entra bien a SUNAT.
 const BOTON =
   "inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-sm font-semibold text-slate-600 shadow-sm transition-colors hover:border-accent hover:text-accent disabled:opacity-50";
+const PRIMARIO =
+  "inline-flex items-center gap-1.5 rounded-lg bg-accent px-4 py-2 text-sm font-semibold text-white shadow-soft transition-all duration-300 ease-out hover:-translate-y-0.5 hover:bg-accent-dark disabled:cursor-not-allowed disabled:opacity-60 disabled:hover:translate-y-0";
 const SELECT = "rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm font-semibold text-ink";
 
 // Tabla 10 de SUNAT (los del SIRE). SUNAT entrega 01, 03, 04, 07 y 08; los demas se sustentan con un PDF adjunto.
@@ -46,7 +49,7 @@ const ESTADO_ARCHIVO = {
   ok: { chip: "bg-emerald-50 text-emerald-700 hover:bg-emerald-100", ayuda: "Descargado: clic para abrir" },
   pendiente: { chip: "bg-slate-100 text-slate-500", ayuda: "Por bajar de SUNAT" },
   error: { chip: "bg-amber-50 text-amber-700", ayuda: "SUNAT no respondió; se vuelve a intentar" },
-  a_pedido: { chip: "border border-dashed border-slate-300 text-slate-400", ayuda: "Se baja cuando lo pidas (Bajar ahora de SUNAT)" },
+  a_pedido: { chip: "border border-dashed border-slate-300 text-slate-400", ayuda: "Se trae cuando lo pidas (Traer ahora de SUNAT)" },
   no_existe: { chip: "bg-slate-50 text-slate-300 line-through", ayuda: "SUNAT no lo tiene" },
   antiguo: { chip: "bg-slate-50 text-slate-400", ayuda: "Antiguo: SUNAT lo entrega solo por pedido masivo (próximamente)" },
   manual: { chip: "border border-dashed border-amber-300 text-amber-600", ayuda: "SUNAT no lo entrega: adjunta su PDF" },
@@ -106,23 +109,301 @@ function guardarComo(url, nombre, liberar = true) {
   if (liberar) setTimeout(() => URL.revokeObjectURL(url), 10000);
 }
 
-/** CSV con ; (Excel en espanol) y BOM para las tildes. */
-function descargarCsv(nombre, filas) {
-  const cab = ["Libro", "Fecha", "Tipo", "Serie", "Número", "RUC emisor", "RUC/DNI contraparte", "Nombre", "Moneda", "Total", "PDF", "XML", "CDR"];
-  const celda = (v) => {
-    const t = String(v ?? "");
-    return /[;"\n]/.test(t) ? `"${t.replace(/"/g, '""')}"` : t;
-  };
-  const lineas = [cab.join(";")].concat(
-    filas.map((c) => {
-      const estados = Object.fromEntries(c.archivos.map((a) => [a.tipo, a.estado]));
-      return [c.libro === "RVIE" ? "Ventas" : "Compras", dia(c.fecha_emision), tipo(c), c.serie, c.numero, c.ruc_emisor,
-        c.doc_contraparte, c.nombre_contraparte, c.moneda, (c.total || 0).toFixed(2).replace(".", ","),
-        estados.pdf, estados.xml, estados.cdr].map(celda).join(";");
-    }),
+const PARTE_LIBRO = { RVIE: " ventas", RCE: " compras" };
+const CANTIDAD = new Intl.NumberFormat("es-PE");
+
+/** Cuantos comprobantes del mes hay en cada situacion, para la barra de avance. */
+function contarAvance(comprobantes) {
+  const n = { total: comprobantes.length, listos: 0, por_bajar: 0, error: 0, masivo: 0, a_pedido: 0, sin_sunat: 0, sin_sustento: 0, de_masivo: 0 };
+  comprobantes.forEach((c) => {
+    const s = situacion(c);
+    if (s === "a_pedido") n[c.tipo === "03" && c.libro === "RVIE" ? "masivo" : "a_pedido"] += 1;
+    else if (s === "por_bajar") n[c.estado_consulta === "error" || c.archivos.some((a) => a.estado === "error") ? "error" : "por_bajar"] += 1;
+    else n[s] += 1;
+    if (c.tipo === "03" && c.estado_consulta === "ok" && c.archivos.some((a) => a.tipo === "pdf" && a.estado === "a_pedido")) n.de_masivo += 1;
+  });
+  return n;
+}
+
+// Tramos de la barra, en orden, con su color y su leyenda.
+const TRAMOS = [
+  { id: "listos", color: "bg-emerald-500", texto: "con archivos" },
+  { id: "por_bajar", color: "bg-sky-400", texto: "por traer" },
+  { id: "error", color: "bg-amber-400", texto: "SUNAT no respondió (se reintenta)" },
+  { id: "masivo", color: "bg-sky-200", texto: "boletas por pedido masivo" },
+  { id: "a_pedido", color: "bg-slate-300", texto: "a pedido" },
+  { id: "sin_sunat", color: "bg-slate-400", texto: "no están en SUNAT" },
+  { id: "sin_sustento", color: "bg-amber-200", texto: "sin sustento (adjuntar PDF)" },
+];
+
+function Etapa({ estado, titulo, children }) {
+  const icono = {
+    hecho: <CheckCircle2 size={16} strokeWidth={2} className="text-emerald-600" />,
+    trabajando: <Loader2 size={16} className="animate-spin text-accent" />,
+    aviso: <AlertTriangle size={16} strokeWidth={1.75} className="text-amber-500" />,
+    espera: <Circle size={16} strokeWidth={1.75} className="text-slate-300" />,
+  }[estado];
+  return (
+    <div className="flex min-w-[200px] flex-1 items-start gap-2">
+      <span className="mt-0.5 shrink-0">{icono}</span>
+      <div>
+        <p className="text-xs font-semibold text-ink">{titulo}</p>
+        <p className="text-xs text-slate-500">{children}</p>
+      </div>
+    </div>
   );
-  const blob = new Blob(["﻿" + lineas.join("\r\n")], { type: "text/csv;charset=utf-8" });
-  guardarComo(URL.createObjectURL(blob), nombre);
+}
+
+/** Barra con el avance del mes y la etapa en que va la descarga de SUNAT. */
+function AvanceDelMes({ comprobantes, datos }) {
+  const n = useMemo(() => contarAvance(comprobantes), [comprobantes]);
+  if (!n.total) return null;
+  const porcentaje = Math.floor((n.listos * 100) / n.total);
+  const faltan = n.por_bajar + n.error;
+  const trabajando = datos.bajando && !datos.sin_ingreso;
+  let situacionGeneral;
+  if (datos.sin_ingreso) situacionGeneral = { texto: "En pausa: SUNAT no dejó entrar con la Clave SOL; se reintenta en unas horas", color: "text-amber-700" };
+  else if (trabajando) situacionGeneral = { texto: "Trayendo de SUNAT · se actualiza sola", color: "text-accent" };
+  else if (!faltan && !n.masivo) situacionGeneral = { texto: "Todo lo que SUNAT entrega ya está", color: "text-emerald-700" };
+  else situacionGeneral = { texto: "Detenido: usa “Traer de SUNAT” para completar", color: "text-slate-500" };
+
+  let masivo;
+  if (datos.masivo_estado === "preparando") masivo = ["trabajando", `SUNAT está preparando el archivo de ${CANTIDAD.format(n.masivo)} boletas`];
+  else if (datos.masivo_estado === "en_cola") masivo = [trabajando ? "trabajando" : "espera", `${CANTIDAD.format(n.masivo)} boletas en cola para pedir`];
+  else if (n.masivo) masivo = ["espera", `${CANTIDAD.format(n.masivo)} boletas por pedir`];
+
+  return (
+    <div className="mt-4 rounded-xl border border-slate-200 bg-white px-5 py-4">
+      <div className="flex flex-wrap items-baseline justify-between gap-2">
+        <p className="text-sm text-slate-600">
+          <span className="font-bold text-ink">{porcentaje} %</span> del mes con archivos ·{" "}
+          {CANTIDAD.format(n.listos)} de {CANTIDAD.format(n.total)} comprobantes
+        </p>
+        <p className={`text-xs font-semibold ${situacionGeneral.color}`}>{situacionGeneral.texto}</p>
+      </div>
+      <div className="mt-2 flex h-2.5 overflow-hidden rounded-full bg-slate-100">
+        {TRAMOS.filter((t) => n[t.id]).map((t) => (
+          <div key={t.id} className={`${t.color} h-full transition-all duration-500`} style={{ width: `${(n[t.id] * 100) / n.total}%` }}
+            title={`${CANTIDAD.format(n[t.id])} ${t.texto}`} />
+        ))}
+      </div>
+      <div className="mt-2 flex flex-wrap gap-x-4 gap-y-1 text-[11px] text-slate-500">
+        {TRAMOS.filter((t) => n[t.id]).map((t) => (
+          <span key={t.id} className="inline-flex items-center gap-1.5">
+            <span className={`h-2 w-2 rounded-full ${t.color}`} />
+            {CANTIDAD.format(n[t.id])} {t.texto}
+          </span>
+        ))}
+      </div>
+      <div className="mt-4 flex flex-wrap gap-x-6 gap-y-3 border-t border-slate-100 pt-3">
+        <Etapa estado="hecho" titulo="1. Lista del mes (SIRE)">{CANTIDAD.format(n.total)} comprobantes</Etapa>
+        <Etapa estado={!faltan ? "hecho" : trabajando ? "trabajando" : n.error && !n.por_bajar ? "aviso" : "espera"} titulo="2. Uno por uno">
+          {!faltan
+            ? "Completo"
+            : [n.por_bajar && `${CANTIDAD.format(n.por_bajar)} por traer`, n.error && `${CANTIDAD.format(n.error)} con error (se reintenta)`]
+                .filter(Boolean)
+                .join(" · ")}
+        </Etapa>
+        {(masivo || datos.masivo || n.de_masivo > 0) && (
+          <Etapa estado={masivo ? masivo[0] : "hecho"} titulo="3. Boletas de venta (pedido masivo)">
+            {masivo ? masivo[1] : `Completo: ${CANTIDAD.format(n.de_masivo)} boletas llegaron con su XML`}
+          </Etapa>
+        )}
+        <Etapa estado={n.sin_sunat || n.sin_sustento ? "aviso" : "hecho"} titulo={`${masivo || datos.masivo || n.de_masivo > 0 ? 4 : 3}. Lo que SUNAT no entrega`}>
+          {n.sin_sunat || n.sin_sustento
+            ? [n.sin_sunat && `${CANTIDAD.format(n.sin_sunat)} no están en SUNAT`, n.sin_sustento && `${CANTIDAD.format(n.sin_sustento)} por adjuntar`]
+                .filter(Boolean)
+                .join(" · ")
+            : "Nada pendiente"}
+        </Etapa>
+      </div>
+    </div>
+  );
+}
+
+function Opciones({ valor, onCambiar, opciones }) {
+  return (
+    <div className="flex flex-wrap rounded-lg border border-slate-200 bg-white p-0.5 shadow-sm">
+      {opciones.map((o) => (
+        <button
+          key={o.id}
+          type="button"
+          onClick={() => onCambiar(o.id)}
+          className={`rounded-md px-3 py-1.5 text-sm font-semibold transition-colors ${
+            valor === o.id ? "bg-accent text-white" : "text-slate-600 hover:text-accent"
+          }`}
+        >
+          {o.texto}
+        </button>
+      ))}
+    </div>
+  );
+}
+
+const CONTENIDOS = [
+  { id: "pdf", texto: "Solo PDF", ayuda: "Para imprimir o archivar. Las boletas que llegaron por pedido masivo no tienen PDF hasta que lo pidas." },
+  { id: "pdf_xml", texto: "PDF y XML", ayuda: "El XML trae los importes exactos de cada comprobante: es el que sirve para cruzar con la contabilidad." },
+  { id: "todo", texto: "PDF, XML y CDR", ayuda: "Además la constancia de SUNAT (CDR) de que aceptó cada comprobante." },
+  { id: "resumen", texto: "Solo resumen (Excel)", ayuda: "Una fila por comprobante: fecha, número, RUC, nombre, total y qué archivos tiene. Sin PDF ni XML." },
+];
+
+function megas(bytes) {
+  return `${(bytes / (1024 * 1024)).toLocaleString("es-PE", { maximumFractionDigits: 1 })} MB`;
+}
+
+/** Ventana "Descargar": mes o año, ventas/compras, y que archivos. El año se arma en segundo plano. */
+function VentanaDescarga({ empresaId, ruc, periodo, libroInicial, onCerrar }) {
+  const anio = Number(periodo.slice(0, 4));
+  const [alcance, setAlcance] = useState("mes");
+  const [libro, setLibro] = useState(libroInicial);
+  const [contenido, setContenido] = useState("pdf_xml");
+  const [trabajando, setTrabajando] = useState(false);
+  const [error, setError] = useState("");
+  const [anual, setAnual] = useState(null);
+
+  useEffect(() => {
+    const alPresionar = (e) => e.key === "Escape" && onCerrar();
+    window.addEventListener("keydown", alPresionar);
+    return () => window.removeEventListener("keydown", alPresionar);
+  }, [onCerrar]);
+
+  useEffect(() => {
+    api.estadoZipAnualComprobantes(empresaId).then(setAnual).catch(() => {});
+  }, [empresaId]);
+
+  const armandoAnual = ["en_cola", "armando"].includes(anual?.estado);
+  useEffect(() => {
+    if (!armandoAnual) return undefined;
+    const t = setInterval(() => api.estadoZipAnualComprobantes(empresaId).then(setAnual).catch(() => {}), 3000);
+    return () => clearInterval(t);
+  }, [armandoAnual, empresaId]);
+
+  const parte = PARTE_LIBRO[libro] || "";
+  async function descargar() {
+    setError("");
+    setTrabajando(true);
+    try {
+      if (contenido === "resumen") {
+        const url = await api.resumenComprobantesUrl(empresaId, alcance === "mes" ? { periodo } : { anio }, libro);
+        guardarComo(url, `Resumen comprobantes ${ruc} ${alcance === "mes" ? periodo : anio}${parte}.csv`);
+      } else if (alcance === "mes") {
+        const url = await api.zipComprobantesUrl(empresaId, periodo, libro, contenido);
+        guardarComo(url, `Comprobantes ${ruc} ${periodo}${parte}.zip`);
+      } else {
+        setAnual(await api.pedirZipAnualComprobantes(empresaId, anio, libro, contenido));
+      }
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setTrabajando(false);
+    }
+  }
+
+  async function bajarAnual() {
+    setError("");
+    try {
+      guardarComo(await api.zipAnualComprobantesUrl(empresaId), anual.nombre || `Comprobantes ${ruc} ${anual.anio}.zip`);
+    } catch (err) {
+      setError(err.message);
+    }
+  }
+
+  const ayuda = CONTENIDOS.find((c) => c.id === contenido)?.ayuda;
+  const textoBoton = contenido === "resumen" ? "Descargar resumen" : alcance === "mes" ? "Descargar ZIP" : "Armar ZIP del año";
+  const descripcionAnual = anual
+    ? `${anual.anio} · ${{ RVIE: "Ventas", RCE: "Compras" }[anual.libro] || "Ventas y compras"} · ${CONTENIDOS.find((c) => c.id === anual.contenido)?.texto || ""}`
+    : "";
+  const etiqueta = "mb-1.5 text-xs font-semibold uppercase tracking-wide text-slate-500";
+
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-ink/40 p-4" onClick={onCerrar}>
+      <div className="w-full max-w-xl rounded-xl bg-white shadow-soft-lg animate-fade-in-up" onClick={(e) => e.stopPropagation()}>
+        <div className="flex items-start justify-between gap-3 border-b border-slate-100 px-6 py-4">
+          <div>
+            <h2 className="text-lg font-bold text-ink">Descargar comprobantes</h2>
+            <p className="text-xs text-slate-500">Lo que ya se trajo de SUNAT, para guardarlo en tu PC.</p>
+          </div>
+          <button onClick={onCerrar} className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-100 hover:text-ink" aria-label="Cerrar">
+            <X size={18} strokeWidth={1.75} />
+          </button>
+        </div>
+
+        <div className="space-y-4 px-6 py-5">
+          <div>
+            <p className={etiqueta}>Periodo</p>
+            <Opciones
+              valor={alcance}
+              onCambiar={setAlcance}
+              opciones={[
+                { id: "mes", texto: mayuscula(textoPeriodo(periodo)) },
+                { id: "anio", texto: `Año completo ${anio}` },
+              ]}
+            />
+          </div>
+          <div>
+            <p className={etiqueta}>Libro</p>
+            <Opciones valor={libro} onCambiar={setLibro} opciones={[{ id: "", texto: "Ventas y compras" }, { id: "RVIE", texto: "Solo ventas" }, { id: "RCE", texto: "Solo compras" }]} />
+          </div>
+          <div>
+            <p className={etiqueta}>Contenido</p>
+            <Opciones valor={contenido} onCambiar={setContenido} opciones={CONTENIDOS} />
+            <p className="mt-1.5 text-xs text-slate-500">{ayuda}</p>
+          </div>
+          <p className="text-xs text-slate-500">
+            {contenido === "resumen"
+              ? "Se abre en Excel."
+              : alcance === "mes"
+                ? "Un ZIP con carpetas Ventas y Compras y un resumen para Excel."
+                : "Un ZIP con una carpeta por mes. Puede tener miles de archivos: se arma en segundo plano y puedes cerrar esta ventana y volver."}
+          </p>
+
+          {alcance === "anio" && anual && (
+            <div className="rounded-lg border border-slate-200 bg-slate-50 px-4 py-3 text-sm">
+              <p className="text-xs font-semibold text-slate-500">ZIP del año pedido: {descripcionAnual}</p>
+              {anual.estado === "en_cola" && (
+                <p className="mt-1 flex items-center gap-2 text-slate-700">
+                  <Loader2 size={14} className="animate-spin text-accent" /> En cola: empieza en cuanto se libere un robot.
+                </p>
+              )}
+              {anual.estado === "armando" && (
+                <>
+                  <p className="mt-1 flex items-center gap-2 text-slate-700">
+                    <Loader2 size={14} className="animate-spin text-accent" /> Armando: {CANTIDAD.format(anual.hechos)} de{" "}
+                    {CANTIDAD.format(anual.total)} comprobantes
+                  </p>
+                  <div className="mt-2 h-2 overflow-hidden rounded-full bg-slate-200">
+                    <div className="h-full bg-accent transition-all duration-500" style={{ width: `${anual.total ? (anual.hechos * 100) / anual.total : 0}%` }} />
+                  </div>
+                </>
+              )}
+              {anual.estado === "listo" && (
+                <div className="mt-1 flex flex-wrap items-center justify-between gap-2">
+                  <p className="text-slate-700">
+                    Listo: {CANTIDAD.format(anual.archivos || 0)} archivos · {megas(anual.tamano || 0)}
+                  </p>
+                  <button onClick={bajarAnual} className={BOTON}>
+                    <FileArchive size={15} strokeWidth={1.5} />
+                    Descargar ZIP del año
+                  </button>
+                </div>
+              )}
+              {anual.estado === "vacio" && <p className="mt-1 text-slate-700">No hay archivos traídos de SUNAT en ese año con esas opciones.</p>}
+              {anual.estado === "error" && <p className="mt-1 text-red-600">No se pudo armar el ZIP del año. Vuelve a pedirlo.</p>}
+            </div>
+          )}
+          {error && <div className="rounded-lg border border-red-100 bg-red-50 px-3 py-2.5 text-sm text-red-600">{error}</div>}
+        </div>
+
+        <div className="flex justify-end gap-3 border-t border-slate-100 px-6 py-4">
+          <button onClick={onCerrar} className={BOTON}>Cerrar</button>
+          <button onClick={descargar} disabled={trabajando || (alcance === "anio" && contenido !== "resumen" && armandoAnual)} className={PRIMARIO}>
+            {trabajando ? <Loader2 size={15} className="animate-spin" /> : contenido === "resumen" ? <FileSpreadsheet size={15} strokeWidth={1.75} /> : <Download size={15} strokeWidth={1.75} />}
+            {textoBoton}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
 }
 
 /** Baja el XML o el CDR suelto (el PDF se ve en el visor). */
@@ -203,7 +484,7 @@ function Comprobantes() {
   const [sinClave, setSinClave] = useState("");
   const [aviso, setAviso] = useState("");
   const [pidiendo, setPidiendo] = useState(false);
-  const [armandoZip, setArmandoZip] = useState(false);
+  const [descarga, setDescarga] = useState(false);
   const [abierto, setAbierto] = useState(null);
   const [visor, setVisor] = useState(null);
 
@@ -243,39 +524,23 @@ function Comprobantes() {
   // Mientras la cadena de descargas trabaja, la lista se actualiza sola.
   useEffect(() => {
     if (!datos?.bajando) return undefined;
-    const t = setInterval(cargar, 30000);
+    const t = setInterval(cargar, 15000);
     return () => clearInterval(t);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [datos?.bajando, periodo]);
 
-  async function bajarLoQueFalta() {
+  async function traerDeSunat() {
     setAviso("");
     setPidiendo(true);
     try {
       const r = await api.bajarComprobantesQueFaltan(id, periodo);
       if (r.sin_ingreso) setAviso("SUNAT no dejó entrar con la Clave SOL hace poco. Se vuelve a intentar en unas horas.");
-      else if (!r.pendientes && r.masivo) setAviso("Se pidieron a SUNAT las boletas de venta del mes (pedido masivo). Esta página se actualiza sola.");
-      else if (!r.pendientes) setAviso("No falta nada por bajar de este mes.");
-      else setAviso(`Se están bajando ${r.pendientes} comprobante(s) de SUNAT en segundo plano${r.masivo ? ", más las boletas de venta por pedido masivo" : ""}. Esta página se actualiza sola.`);
+      else if (!r.pendientes && !r.masivo) setAviso("No falta nada por traer de SUNAT en este mes.");
       await cargar();
     } catch (err) {
       setAviso(err.message);
     } finally {
       setPidiendo(false);
-    }
-  }
-
-  async function bajarZip() {
-    setAviso("");
-    setArmandoZip(true);
-    try {
-      const url = await api.zipComprobantesUrl(id, periodo, libro);
-      const parte = { RVIE: " ventas", RCE: " compras" }[libro] || "";
-      guardarComo(url, `Comprobantes ${datos?.ruc || ""} ${periodo}${parte}.zip`);
-    } catch (err) {
-      setAviso(err.message);
-    } finally {
-      setArmandoZip(false);
     }
   }
 
@@ -376,39 +641,29 @@ function Comprobantes() {
                   </button>
                 ))}
               </div>
-              <button onClick={bajarLoQueFalta} disabled={pidiendo || datos.bajando} className={BOTON}>
-                {pidiendo || datos.bajando ? <Loader2 size={15} className="animate-spin" /> : <CloudDownload size={15} strokeWidth={1.5} />}
-                {datos.bajando ? "Bajando de SUNAT..." : "Bajar lo que falta"}
-              </button>
-              <button onClick={bajarZip} disabled={armandoZip || !cuenta.listos} className={BOTON}
-                title="PDF, XML y CDR de lo ya bajado, en carpetas Ventas y Compras, con un resumen.csv">
-                {armandoZip ? <Loader2 size={15} className="animate-spin" /> : <FileArchive size={15} strokeWidth={1.5} />}
-                ZIP del mes
-              </button>
-              <button
-                onClick={() => descargarCsv(`comprobantes_${datos.ruc}_${periodo}.csv`, visibles)}
-                disabled={!visibles.length}
-                className={BOTON}
-              >
-                <Download size={15} strokeWidth={1.5} />
-                CSV
-              </button>
+              <div className="ml-auto flex flex-wrap items-center gap-3">
+                <button
+                  onClick={traerDeSunat}
+                  disabled={pidiendo || datos.bajando}
+                  className={BOTON}
+                  title="Pide a SUNAT lo que falta del mes: datos, PDF, XML y CDR (y las boletas de venta por pedido masivo)"
+                >
+                  {pidiendo || datos.bajando ? <Loader2 size={15} className="animate-spin" /> : <CloudDownload size={15} strokeWidth={1.5} />}
+                  {datos.bajando ? "Trayendo de SUNAT..." : "Traer de SUNAT"}
+                </button>
+                <button
+                  onClick={() => setDescarga(true)}
+                  disabled={!datos.comprobantes.length}
+                  className={PRIMARIO}
+                  title="Guardar en tu PC los PDF, XML y CDR o el resumen para Excel, del mes o del año"
+                >
+                  <Download size={15} strokeWidth={1.75} />
+                  Descargar
+                </button>
+              </div>
             </div>
 
-            {datos.bajando && !aviso && (
-              <div className="mt-3 rounded-lg border border-slate-200 bg-white px-3 py-2.5 text-sm text-slate-700">
-                {datos.pendientes
-                  ? `Se están bajando ${datos.pendientes} comprobante(s) de SUNAT en segundo plano${datos.masivo ? ", más las boletas de venta por pedido masivo" : ""}.`
-                  : "Se están pidiendo a SUNAT las boletas de venta del mes (pedido masivo)."}{" "}
-                Esta página se actualiza sola.
-              </div>
-            )}
-            {datos.sin_ingreso && (
-              <div className="mt-3 flex items-center gap-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2.5 text-sm text-amber-800">
-                <AlertTriangle size={15} strokeWidth={1.75} />
-                SUNAT no dejó entrar con la Clave SOL hace poco. Se vuelve a intentar en unas horas.
-              </div>
-            )}
+            <AvanceDelMes comprobantes={datos.comprobantes} datos={datos} />
             {aviso && <div className="mt-3 rounded-lg border border-slate-200 bg-white px-3 py-2.5 text-sm text-slate-700">{aviso}</div>}
 
             <div className="mt-5 flex flex-wrap items-center gap-3">
@@ -493,7 +748,7 @@ function Comprobantes() {
             <p className="mt-2 text-xs text-slate-500">
               Montos como los registra el SIRE. PDF, XML y CDR en verde ya están bajados: haz clic para abrirlos. Haz clic en un
               comprobante para ver sus ítems.
-              {visibles.length > 1000 && ` Se muestran los primeros 1,000; el CSV trae todos (${visibles.length}).`}
+              {visibles.length > 1000 && ` Se muestran los primeros 1,000; “Descargar” trae todos (${visibles.length}).`}
             </p>
           </>
         )}
@@ -506,6 +761,10 @@ function Comprobantes() {
             onActualizado={actualizarFila}
             onVerPdf={setVisor}
           />
+        )}
+
+        {descarga && datos && (
+          <VentanaDescarga empresaId={id} ruc={datos.ruc} periodo={periodo} libroInicial={libro} onCerrar={() => setDescarga(false)} />
         )}
 
         {visor && (
@@ -635,7 +894,7 @@ function PanelComprobante({ empresaId, base, onCerrar, onActualizado, onVerPdf }
             {falta && (
               <button onClick={bajarAhora} disabled={bajando} className={BOTON}>
                 {bajando ? <Loader2 size={15} className="animate-spin" /> : <CloudDownload size={15} strokeWidth={1.5} />}
-                {bajando ? "Bajando de SUNAT (puede tardar un minuto)..." : "Bajar ahora de SUNAT"}
+                {bajando ? "Trayendo de SUNAT (puede tardar un minuto)..." : "Traer ahora de SUNAT"}
               </button>
             )}
           </div>
@@ -666,14 +925,14 @@ function PanelComprobante({ empresaId, base, onCerrar, onActualizado, onVerPdf }
             <p className="text-sm text-slate-500">
               {actual.estado_consulta === "a_pedido"
                 ? actual.tipo === "03"
-                  ? "Esta boleta llega con el pedido masivo del mes (“Bajar lo que falta”), o al momento con “Bajar ahora de SUNAT”."
-                  : "Se baja cuando la pides: usa “Bajar ahora de SUNAT”."
+                  ? "Esta boleta llega con el pedido masivo del mes (“Traer de SUNAT”), o al momento con “Traer ahora de SUNAT”."
+                  : "Se baja cuando la pides: usa “Traer ahora de SUNAT”."
                 : "Los datos de este comprobante todavía no se bajan de SUNAT."}
             </p>
           )}
           {d?.de_xml && (
             <p className="text-sm text-slate-500">
-              Datos leídos de su XML, que llegó en el pedido masivo de SUNAT. El PDF se baja con “Bajar ahora de SUNAT”.
+              Datos leídos de su XML, que llegó en el pedido masivo de SUNAT. El PDF se baja con “Traer ahora de SUNAT”.
             </p>
           )}
 
@@ -775,8 +1034,11 @@ function PanelComprobante({ empresaId, base, onCerrar, onActualizado, onVerPdf }
 function VisorPdf({ empresaId, lista, actual, onCambiar, onCerrar }) {
   const [url, setUrl] = useState(null);
   const [error, setError] = useState("");
-  // Si SUNAT no entrego el PDF, el archivo es el reporte HTML de su consulta anterior: se muestra aislado.
-  const reporte = actual.archivos.some((a) => a.tipo === "pdf" && a.estado === "ok" && a.reporte);
+  // Si SUNAT no entrego el PDF, el archivo es el reporte de su consulta anterior: en PDF, o en HTML
+  // (los de antes de pasarlos a PDF), que se muestra aislado.
+  const pdf = actual.archivos.find((a) => a.tipo === "pdf" && a.estado === "ok");
+  const reporte = Boolean(pdf?.reporte);
+  const reporteHtml = reporte && /\.html?$/i.test(pdf?.nombre || "");
   const posicion = lista.findIndex((c) => c.id === actual.id);
   const anterior = posicion > 0 ? lista[posicion - 1] : null;
   const siguiente = posicion >= 0 && posicion < lista.length - 1 ? lista[posicion + 1] : null;
@@ -842,7 +1104,8 @@ function VisorPdf({ empresaId, lista, actual, onCambiar, onCerrar }) {
             </div>
           )}
           <button
-            onClick={() => url && guardarComo(url, `${actual.ruc_emisor}-${actual.tipo}-${actual.serie}-${actual.numero}${reporte ? "-reporte-sunat.html" : ".pdf"}`, false)}
+            onClick={() =>
+              url && guardarComo(url, `${actual.ruc_emisor}-${actual.tipo}-${actual.serie}-${actual.numero}${reporte ? "-reporte-sunat" : ""}${reporteHtml ? ".html" : ".pdf"}`, false)}
             disabled={!url}
             className={BOTON}
           >
@@ -860,7 +1123,7 @@ function VisorPdf({ empresaId, lista, actual, onCambiar, onCerrar }) {
         <div className="flex flex-1 items-center justify-center bg-slate-100">
           {error && <div className="rounded-lg border border-red-100 bg-red-50 px-3 py-2.5 text-sm text-red-600">{error}</div>}
           {!url && !error && <Loader2 size={24} className="animate-spin text-slate-400" />}
-          {url && (reporte
+          {url && (reporteHtml
             ? <iframe key={url} src={url} sandbox="" title={`Reporte ${actual.serie}-${actual.numero}`} className="h-full w-full border-0 bg-white" />
             : <iframe key={url} src={url} title={`PDF ${actual.serie}-${actual.numero}`} className="h-full w-full border-0" />)}
         </div>

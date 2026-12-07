@@ -1579,6 +1579,7 @@ class CpeListaRespuesta(BaseModel):
     bajando: bool = False  # la cadena de descargas esta trabajando
     sin_ingreso: bool = False  # SUNAT no dejo entrar hace poco: se reintenta en unas horas
     masivo: bool = False  # sus boletas de venta esperan el pedido masivo de SUNAT
+    masivo_estado: str | None = None  # en_cola | preparando (SUNAT ya tiene el pedido) | None
 
 
 class CpeAvance(BaseModel):
@@ -1586,6 +1587,21 @@ class CpeAvance(BaseModel):
     bajando: bool
     sin_ingreso: bool
     masivo: bool = False
+    masivo_estado: str | None = None
+
+
+class CpeZipAnual(BaseModel):
+    """Estado del ZIP del año que se arma en segundo plano (cpe.armar_zip_anual)."""
+    anio: int
+    libro: str = ""
+    contenido: str
+    estado: str  # en_cola | armando | listo | vacio | error
+    hechos: int = 0
+    total: int = 0
+    archivos: int | None = None
+    tamano: int | None = None
+    nombre: str | None = None
+    error: str | None = None
 
 
 class CpePanelEmpresa(BaseModel):

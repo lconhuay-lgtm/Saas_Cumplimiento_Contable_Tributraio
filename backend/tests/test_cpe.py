@@ -17,6 +17,7 @@ import app.almacenamiento as almacenamiento
 import app.cpe as cpe
 import app.cpe_anterior as cpe_anterior
 import app.cpe_sunat as cpe_sunat
+import app.html_pdf as html_pdf
 from app.cpe_sunat import ClienteCpe, ErrorIngreso, NoExiste, clave_comprobante, codigo_api
 from app.models import CpeArchivo, CpeComprobante, Empresa, LiquidacionComprobante, LiquidacionEmpresa
 from app.queue_conn import cola_comprobantes, redis_conn
@@ -24,6 +25,7 @@ from tests.test_comprobantes_vigentes import _comprobante
 from tests.test_rbac_miembro import _crear_empresa, _registrar
 
 RUC = "20494056934"
+HTML_A_PDF_REAL = html_pdf.html_a_pdf  # antes de que la fixture lo reemplace
 PROVEEDOR = "20888888881"
 
 
@@ -125,6 +127,8 @@ def _boletas_por_masivo(monkeypatch):
     """Las pruebas de antes tratan cualquier mes con boletas como "grande" (van por pedido masivo)."""
     monkeypatch.setattr(cpe, "UMBRAL_BOLETAS_NOCHE", 0)
     monkeypatch.setattr(cpe, "_dormir_pedido", lambda s: None)
+    # Sin Chromium por defecto: el reporte queda en HTML (test_reporte_en_pdf prueba el PDF).
+    monkeypatch.setattr(cpe.html_pdf, "html_a_pdf", lambda html: None)
 
 
 @pytest.fixture()
@@ -491,7 +495,8 @@ def test_zip_del_mes_y_bajar_lo_que_falta(client, db_session, disco, monkeypatch
     r = client.post(f"{base}/bajar?periodo=2026-11", headers=ha)
     assert r.status_code == 200, r.text
     # La boleta de venta del mes queda anotada para el pedido masivo.
-    assert r.json() == {"pendientes": 1, "bajando": True, "sin_ingreso": False, "masivo": True}
+    assert r.json() == {"pendientes": 1, "bajando": True, "sin_ingreso": False, "masivo": True,
+                        "masivo_estado": "en_cola"}
     assert redis_conn.sismember(cpe.CLAVE_PRIORIDAD, RUC)
     assert cola_comprobantes.count == 1 and redis_conn.exists(cpe.CLAVE_CADENA)
     db_session.expire_all()
@@ -901,3 +906,123 @@ def test_revision_de_bajas(client, db_session, disco):
     db_session.commit()
     cpe.revisar_baja(db_session, sunat, otro, emisor_caido=True)
     assert len(sunat.pedidos) == 1 and cpe._por_revisar_baja(db_session, RUC, hoy) == []
+
+
+def _bajar_todo(db_session, sunat=None):
+    sunat = sunat or FakeSunat()
+    for c in db_session.query(CpeComprobante).filter(CpeComprobante.estado_consulta != "manual").all():
+        if c.estado_consulta == "a_pedido":
+            c.estado_consulta = "pendiente"
+            for a in c.archivos:
+                a.estado = "pendiente"
+        cpe.procesar_comprobante(db_session, sunat, c)
+
+
+def test_descarga_con_opciones_resumen_y_zip_del_anio(client, db_session, disco, monkeypatch):
+    a, ha = _empresa(client, db_session)
+    _cargar_sire(db_session, a)
+    _sire(db_session, a, "V9", periodo="2026-10", libro="RVIE", serie="F001", numero="250", doc_contraparte="20111111111")
+    db_session.commit()
+    base = f"/empresas/{a}/comprobantes"
+    client.get(f"{base}?periodo=2026-11", headers=ha)
+    client.get(f"{base}?periodo=2026-10", headers=ha)
+    _bajar_todo(db_session)
+
+    def nombres(r):
+        assert r.status_code == 200, r.text
+        with zipfile.ZipFile(io.BytesIO(r.content)) as z:
+            return sorted(z.namelist())
+
+    # Solo PDF; PDF y XML (sin el CDR que viene dentro del ZIP del XML); todo.
+    solo_pdf = nombres(client.get(f"{base}/zip?periodo=2026-11&libro=RVIE&contenido=pdf", headers=ha))
+    assert solo_pdf and all(n.endswith(".pdf") for n in solo_pdf if n != "resumen.csv")
+    pdf_xml = nombres(client.get(f"{base}/zip?periodo=2026-11&libro=RVIE&contenido=pdf_xml", headers=ha))
+    assert "Ventas/c.xml" in pdf_xml and not any("R-" in n for n in pdf_xml)
+    assert "Ventas/R-c.xml" in nombres(client.get(f"{base}/zip?periodo=2026-11&libro=RVIE", headers=ha))
+    assert client.get(f"{base}/zip?periodo=2026-11&contenido=otro", headers=ha).status_code == 422
+
+    # Solo el resumen para Excel: del mes o del año.
+    r = client.get(f"{base}/resumen?periodo=2026-11", headers=ha)
+    assert r.status_code == 200 and r.headers["content-type"].startswith("text/csv")
+    lineas = r.content.decode("utf-8-sig").splitlines()
+    assert lineas[0].startswith("Periodo;Libro;Fecha") and len(lineas) == 1 + 7
+    r = client.get(f"{base}/resumen?anio=2026&libro=RVIE", headers=ha)
+    lineas = r.content.decode("utf-8-sig").splitlines()
+    assert len(lineas) == 1 + 4 and lineas[1].startswith("2026-10;Ventas;")
+    assert "2026 ventas" in r.headers["content-disposition"]
+    assert client.get(f"{base}/resumen", headers=ha).status_code == 422
+    assert client.get(f"{base}/resumen?anio=1999", headers=ha).status_code == 422
+
+    # El año: se encola adelante, se arma en segundo plano y queda para bajar.
+    assert client.get(f"{base}/zip-anual", headers=ha).json() is None
+    assert client.get(f"{base}/zip-anual/archivo", headers=ha).status_code == 404
+    antes = cola_comprobantes.count
+    r = client.post(f"{base}/zip-anual?anio=2026&libro=RVIE&contenido=pdf_xml", headers=ha)
+    assert r.status_code == 200, r.text
+    assert (r.json()["estado"], r.json()["total"]) == ("en_cola", 4)
+    assert cola_comprobantes.count == antes + 1
+    assert cola_comprobantes.jobs[0].func_name == "app.cpe.armar_zip_anual"  # adelante en la cola
+    # Pedir lo mismo otra vez no encola otro.
+    client.post(f"{base}/zip-anual?anio=2026&libro=RVIE&contenido=pdf_xml", headers=ha)
+    assert cola_comprobantes.count == antes + 1
+
+    monkeypatch.setattr(cpe, "SessionLocal", sessionmaker(bind=db_session.get_bind(), autoflush=False))
+    hecho = cpe.armar_zip_anual(a, RUC, 2026, "RVIE", "pdf_xml")
+    assert hecho["estado"] == "listo" and hecho["hechos"] == 4 and "ruta" not in hecho
+    estado = client.get(f"{base}/zip-anual", headers=ha).json()
+    assert estado["estado"] == "listo" and estado["nombre"] == f"Comprobantes {RUC} 2026 ventas.zip"
+    r = client.get(f"{base}/zip-anual/archivo", headers=ha)
+    contenido = nombres(r)
+    assert "2026-10/Ventas/c.pdf" in contenido and "2026-11/Ventas/c.xml" in contenido
+    assert not any("R-" in n for n in contenido)
+    # Otro estudio no ve el ZIP de esta empresa.
+    _, hb = _empresa(client, db_session, "b@example.com", "Estudio B")
+    assert client.get(f"{base}/zip-anual", headers=hb).status_code in (403, 404)
+
+
+def test_reporte_en_pdf_y_conversion_de_los_html(client, db_session, disco, monkeypatch):
+    a, ha = _empresa(client, db_session)
+    _sire(db_session, a, "C1", serie="FV11", numero="1")
+    _sire(db_session, a, "C2", serie="FV11", numero="2")
+    db_session.commit()
+    cpe.sincronizar_lista(db_session, RUC)
+    db_session.commit()
+    detalle = cpe_anterior.leer_reporte(REPORTE_HTML) | {"estado": "Activo", "ind_estado": "0"}
+
+    class Anterior:
+        def reporte(self, *args):
+            return detalle
+
+    # Uno quedo en HTML (antes del cambio, o Chromium fallo) y el otro sale ya en PDF.
+    c1, c2 = sorted(db_session.query(CpeComprobante).all(), key=lambda c: c.numero)
+    assert cpe.rescatar(db_session, Anterior(), c1)
+    monkeypatch.setattr(cpe.html_pdf, "html_a_pdf", lambda html: b"%PDF-1.4 " + html[:20])
+    assert cpe.rescatar(db_session, Anterior(), c2)
+    pdf2 = next(x for x in c2.archivos if x.tipo == "pdf")
+    assert pdf2.nombre.endswith("-reporte-sunat.pdf") and cpe.es_reporte(pdf2)
+    assert c2.datos["reporte_ref"].endswith(".pdf")
+    base = f"/empresas/{a}/comprobantes"
+    r = client.get(f"{base}/{c2.id}/archivos/pdf?suelto=true", headers=ha)
+    assert r.headers["content-type"] == "application/pdf" and r.content.startswith(b"%PDF")
+
+    # La cadena pasa a PDF los que quedaron en HTML.
+    pdf1 = next(x for x in c1.archivos if x.tipo == "pdf")
+    assert pdf1.referencia.endswith(".html")
+    # Si Chromium falla, no se toca nada y se intenta en el proximo eslabon.
+    convertir = cpe.html_pdf.html_a_pdf
+    monkeypatch.setattr(cpe.html_pdf, "html_a_pdf", lambda html: None)
+    assert cpe.convertir_reportes_html(db_session, cpe.time.time() + 60) == 0
+    assert pdf1.referencia.endswith(".html")
+    monkeypatch.setattr(cpe.html_pdf, "html_a_pdf", convertir)
+    assert cpe.convertir_reportes_html(db_session, cpe.time.time() + 60) == 1
+    db_session.expire_all()
+    assert pdf1.referencia.endswith(".pdf") and pdf1.nombre.endswith(".pdf") and c1.datos["reporte_ref"] == pdf1.referencia
+    assert cpe.convertir_reportes_html(db_session, cpe.time.time() + 60) == 0
+
+
+def test_chromium_de_la_imagen_pasa_el_reporte_a_pdf():
+    if not html_pdf._navegador():
+        pytest.skip("Sin Chromium en este entorno")
+    detalle = cpe_anterior.leer_reporte(REPORTE_HTML) | {"estado": "Activo"}
+    pdf = HTML_A_PDF_REAL(cpe_anterior.html_reporte(detalle, "FV11-1"))
+    assert pdf and pdf.startswith(b"%PDF") and len(pdf) > 1000

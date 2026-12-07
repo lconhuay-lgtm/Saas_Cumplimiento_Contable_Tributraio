@@ -100,7 +100,7 @@ function PanelComprobantes() {
             <h1 className="font-heading text-3xl font-bold tracking-tight text-ink">Comprobantes de pago</h1>
             <p className="mt-1 text-sm text-slate-600">
               Las facturas, boletas, notas y liquidaciones de compra de cada empresa, con su PDF, XML y CDR bajados de SUNAT.
-              Aparecen las empresas con la Liquidación en vivo activada. Elige una para ver sus comprobantes, sus ítems y bajar el ZIP del mes.
+              Aparecen las empresas con la Liquidación en vivo activada. Elige una para ver sus comprobantes, sus ítems y descargarlos (del mes o del año).
             </p>
           </div>
           <label className="flex items-center gap-2 text-sm font-semibold text-slate-600">

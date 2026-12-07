@@ -464,9 +464,27 @@ export const api = {
   /** Blob URL del PDF, XML o CDR suelto (sacado del ZIP de SUNAT). Llamar URL.revokeObjectURL al terminar. */
   archivoComprobanteUrl: (empresaId, comprobanteId, tipo) =>
     blobUrl(`/empresas/${empresaId}/comprobantes/${comprobanteId}/archivos/${tipo}?suelto=true`, "No se pudo bajar el archivo"),
-  /** Blob URL del ZIP del mes (libro: RVIE, RCE o vacio para los dos). */
-  zipComprobantesUrl: (empresaId, periodo, libro) =>
-    blobUrl(`/empresas/${empresaId}/comprobantes/zip?periodo=${periodo}${libro ? `&libro=${libro}` : ""}`, "No se pudo armar el ZIP"),
+  /** Blob URL del ZIP del mes (libro: RVIE, RCE o vacio para los dos; contenido: pdf, pdf_xml o todo). */
+  zipComprobantesUrl: (empresaId, periodo, libro, contenido = "todo") =>
+    blobUrl(
+      `/empresas/${empresaId}/comprobantes/zip?periodo=${periodo}&contenido=${contenido}${libro ? `&libro=${libro}` : ""}`,
+      "No se pudo armar el ZIP",
+    ),
+  /** Blob URL del resumen para Excel (CSV) del mes (periodo AAAA-MM) o del año (AAAA). */
+  resumenComprobantesUrl: (empresaId, { periodo, anio }, libro) =>
+    blobUrl(
+      `/empresas/${empresaId}/comprobantes/resumen?${periodo ? `periodo=${periodo}` : `anio=${anio}`}${libro ? `&libro=${libro}` : ""}`,
+      "No se pudo armar el resumen",
+    ),
+  /** El ZIP del año se arma en segundo plano: se pide, se consulta su estado y se baja cuando esta listo. */
+  pedirZipAnualComprobantes: (empresaId, anio, libro, contenido) =>
+    apiFetch(
+      `/empresas/${empresaId}/comprobantes/zip-anual?anio=${anio}&contenido=${contenido}${libro ? `&libro=${libro}` : ""}`,
+      { method: "POST" },
+    ),
+  estadoZipAnualComprobantes: (empresaId) => apiFetch(`/empresas/${empresaId}/comprobantes/zip-anual`),
+  zipAnualComprobantesUrl: (empresaId) =>
+    blobUrl(`/empresas/${empresaId}/comprobantes/zip-anual/archivo`, "No se pudo bajar el ZIP del año"),
 
   importarEmpresas: (archivo) => {
     const formData = new FormData();
