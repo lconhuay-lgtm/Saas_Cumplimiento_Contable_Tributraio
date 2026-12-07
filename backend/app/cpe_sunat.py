@@ -30,7 +30,8 @@ logger = logging.getLogger("app.cpe_sunat")
 
 API = "https://api-cpe.sunat.gob.pe/v1/contribuyente/consultacpe"
 OPCION = "11.38.1.1.1"
-URL_OPCION = f"https://e-menu.sunat.gob.pe/cl-ti-itmenu/MenuInternet.htm?action=execute&code={OPCION}&s=ww1"
+URL_MENU = "https://e-menu.sunat.gob.pe/cl-ti-itmenu/MenuInternet.htm?action=execute&code={opcion}&s=ww1"
+URL_OPCION = URL_MENU.format(opcion=OPCION)
 NAVEGADOR = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/156.0.0.0 Safari/537.36"
 )
@@ -151,16 +152,19 @@ def sesion_sol(ruc: str, usuario: str, clave: str) -> requests.Session:
     return s
 
 
-def obtener_token(ruc: str, usuario: str, clave: str) -> str:
-    """Token de la Nueva Consulta para ese RUC (ver arriba). Lanza ErrorIngreso."""
+def obtener_token(ruc: str, usuario: str, clave: str, opcion: str = OPCION) -> str:
+    """
+    Token de una opcion del Menu SOL que abre su pagina con ?token= (la Nueva
+    Consulta 11.38 por defecto; la Consulta de GRE 62.1.5.1.1 da otro). Lanza ErrorIngreso.
+    """
     s = sesion_sol(ruc, usuario, clave)
     try:
-        r2 = s.get(URL_OPCION, timeout=30)
+        r2 = s.get(URL_MENU.format(opcion=opcion), timeout=30)
     except requests.RequestException as e:
         raise ErrorIngreso(f"SUNAT no respondió al ingresar ({e.__class__.__name__})") from e
     token = parse_qs(urlparse(r2.url).query).get("token", [None])[0]
     if not token:
-        raise ErrorIngreso("SUNAT no abrió la Nueva Consulta de comprobantes")
+        raise ErrorIngreso("SUNAT no abrió la Nueva Consulta de comprobantes" if opcion == OPCION else "SUNAT no abrió la Consulta de GRE")
     return token
 
 

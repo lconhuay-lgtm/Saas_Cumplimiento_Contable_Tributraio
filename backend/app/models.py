@@ -1513,3 +1513,97 @@ class CpeArchivo(Base):
     actualizado_en: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now, nullable=False)
 
     comprobante: Mapped[CpeComprobante] = relationship(back_populates="archivos")
+
+
+class GreGuia(Base):
+    """
+    Una guia de remision electronica (GRE) de un RUC, con sus datos completos
+    de la Consulta de GRE de SUNAT (Menu SOL 62.1.5.1.1, app/gre_sunat.py).
+    Como los comprobantes, se guarda UNA vez por RUC. La lista sale de la
+    busqueda masiva de SUNAT por periodo (app/gre.py::leer_lista_mes): las
+    guias no estan en el SIRE.
+
+    rol: "emitida" (ruc_emisor == ruc: remitente 09 o transportista 31) |
+    "recibida" (la empresa es la destinataria). Las propias (emisor =
+    receptor, traslados entre locales) salen en las dos busquedas y quedan
+    una vez como "emitida" con propia=True. tipo: "09" remitente | "31"
+    transportista. estado_sunat: codEstado de SUNAT ("01" emitido, "02" baja,
+    "03" no conformidad). estado_consulta: de los datos (pendiente | ok |
+    no_existe | error).
+    """
+    __tablename__ = "gre_guias"
+    __table_args__ = (
+        UniqueConstraint("ruc", "ruc_emisor", "tipo", "serie", "numero", name="uq_gre_guia"),
+    )
+
+    id: Mapped[str] = mapped_column(UUID(as_uuid=False), primary_key=True, default=_uuid)
+    ruc: Mapped[str] = mapped_column(String(11), nullable=False, index=True)
+    rol: Mapped[str] = mapped_column(String(10), nullable=False)
+    propia: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    ruc_emisor: Mapped[str] = mapped_column(String(11), nullable=False)
+    ruc_receptor: Mapped[str] = mapped_column(String(15), nullable=False, default="")
+    tipo: Mapped[str] = mapped_column(String(4), nullable=False)
+    serie: Mapped[str] = mapped_column(String(20), nullable=False)
+    numero: Mapped[str] = mapped_column(String(20), nullable=False)
+    periodo: Mapped[str] = mapped_column(String(7), nullable=False, index=True)
+    fecha_emision: Mapped[date | None] = mapped_column(Date, nullable=True)
+    hora_emision: Mapped[str] = mapped_column(String(5), nullable=False, default="")
+    fecha_traslado: Mapped[date | None] = mapped_column(Date, nullable=True)
+    nombre_contraparte: Mapped[str] = mapped_column(String(200), nullable=False, default="")
+    motivo: Mapped[str] = mapped_column(String(120), nullable=False, default="")
+    estado_sunat: Mapped[str] = mapped_column(String(4), nullable=False, default="")
+    des_estado: Mapped[str] = mapped_column(String(120), nullable=False, default="")
+    datos: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
+    estado_consulta: Mapped[str] = mapped_column(String(12), nullable=False, default="pendiente", index=True)
+    intentos: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    error: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    creado_en: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now, nullable=False)
+    consultado_en: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    archivos: Mapped[list["GreArchivo"]] = relationship(
+        back_populates="guia", cascade="all, delete-orphan", order_by="GreArchivo.tipo"
+    )
+
+
+class GreArchivo(Base):
+    """
+    Un archivo de una GreGuia: "pdf" o "xml", tal como lo entrega SUNAT (ya
+    sin el base64). SUNAT no entrega el CDR de las guias. estado: pendiente |
+    ok | no_existe | error | anulado (guia de baja: no se baja).
+    """
+    __tablename__ = "gre_archivos"
+    __table_args__ = (UniqueConstraint("guia_id", "tipo", name="uq_gre_archivo"),)
+
+    id: Mapped[str] = mapped_column(UUID(as_uuid=False), primary_key=True, default=_uuid)
+    guia_id: Mapped[str] = mapped_column(
+        UUID(as_uuid=False), ForeignKey("gre_guias.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    tipo: Mapped[str] = mapped_column(String(4), nullable=False)
+    estado: Mapped[str] = mapped_column(String(12), nullable=False, default="pendiente", index=True)
+    referencia: Mapped[str | None] = mapped_column(String(300), nullable=True)
+    nombre: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    tamano: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    sha256: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    intentos: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    error: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    actualizado_en: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now, nullable=False)
+
+    guia: Mapped[GreGuia] = relationship(back_populates="archivos")
+
+
+class GreLista(Base):
+    """
+    Cuando se leyo por ultima vez la lista de guias de un RUC y mes en SUNAT
+    (app/gre.py): los meses viejos se leen una vez; los 2 ultimos, cada noche.
+    saturados: tramos de 4 horas con mas de 100 guias que se completaron por
+    barrido de numeros.
+    """
+    __tablename__ = "gre_listas"
+    __table_args__ = (UniqueConstraint("ruc", "periodo", name="uq_gre_lista"),)
+
+    id: Mapped[str] = mapped_column(UUID(as_uuid=False), primary_key=True, default=_uuid)
+    ruc: Mapped[str] = mapped_column(String(11), nullable=False, index=True)
+    periodo: Mapped[str] = mapped_column(String(7), nullable=False)
+    leida_en: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now, nullable=False)
+    guias: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    saturados: Mapped[int] = mapped_column(Integer, nullable=False, default=0)

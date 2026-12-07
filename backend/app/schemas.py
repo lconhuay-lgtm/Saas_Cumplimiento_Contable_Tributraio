@@ -1643,3 +1643,50 @@ class CpeTraerTodas(BaseModel):
     """Respuesta de "Traer de SUNAT" del panel (cpe.pedir_traer_de_sunat)."""
     empresas: int
     desde: str
+
+
+# ---------------------------------------------------------------- Guias de remision (app/gre.py)
+
+class GreArchivoItem(BaseModel):
+    """Un archivo de una guia: pdf | xml (SUNAT no entrega el CDR de las guias)."""
+    tipo: str
+    estado: str  # pendiente | ok | no_existe | error | anulado (guia de baja: no se baja)
+    nombre: str | None = None
+    tamano: int | None = None
+
+
+class GreGuiaItem(BaseModel):
+    """Una guia de remision guardada por RUC (GreGuia)."""
+    id: str
+    rol: str  # emitida | recibida
+    propia: bool  # emisor = receptor (traslado entre locales)
+    tipo: str  # 09 remitente | 31 transportista
+    serie: str
+    numero: str
+    periodo: str
+    fecha_emision: date | None
+    hora_emision: str
+    fecha_traslado: date | None
+    ruc_emisor: str
+    ruc_receptor: str
+    nombre_contraparte: str
+    motivo: str
+    estado_sunat: str  # 01 emitida, 02 baja, 03 no conformidad
+    des_estado: str
+    estado_consulta: str  # pendiente | ok | no_existe | error
+    error: str | None = None
+    archivos: list[GreArchivoItem]
+
+
+class GreAvance(BaseModel):
+    pendientes: int
+    leyendo_lista: bool  # la lista del mes esta por (re)leerse en SUNAT
+    lista_leida_en: datetime | None = None
+    bajando: bool
+    sin_ingreso: bool
+
+
+class GreListaRespuesta(GreAvance):
+    ruc: str
+    periodo: str
+    guias: list[GreGuiaItem]

@@ -666,8 +666,10 @@ def _rucs_con_trabajo(db: Session) -> list[str]:
     """
     from app.queue_conn import redis_conn
 
+    from app import gre
+
     pendientes = {r for (r,) in _pendientes(db).with_entities(CpeComprobante.ruc).distinct()}
-    todos = pendientes | {r for _, r in _por_revisar_baja(db)}
+    todos = pendientes | {r for _, r in _por_revisar_baja(db)} | gre.rucs_con_trabajo(db)
     todos = {r for r in todos if not redis_conn.exists(CLAVE_PAUSA.format(ruc=r))}
     prioridad = {_texto_redis(p) for p in redis_conn.smembers(CLAVE_PRIORIDAD)}
     for p in prioridad - todos:
@@ -677,6 +679,7 @@ def _rucs_con_trabajo(db: Session) -> list[str]:
 
 def procesar_pendientes() -> dict:
     """Un eslabon de la cadena: trabaja PRESUPUESTO_SEG y, si queda algo, encola el siguiente."""
+    from app import gre
     from app.queue_conn import cola_comprobantes, redis_conn
 
     hasta = time.time() + PRESUPUESTO_SEG
@@ -694,7 +697,11 @@ def procesar_pendientes() -> dict:
             if ruc is None:
                 break
             hechos.add(ruc)
-            resultados.append(procesar_ruc(db, ruc, hasta))
+            if _pendientes(db, ruc).first() is not None or _por_revisar_baja(db, ruc):
+                resultados.append(procesar_ruc(db, ruc, hasta))
+            # Luego sus guias de remision (app/gre.py), con lo que quede del eslabon.
+            if time.time() < hasta and not redis_conn.exists(CLAVE_PAUSA.format(ruc=ruc)) and gre.tiene_trabajo(db, ruc):
+                resultados.append(gre.procesar_ruc(db, ruc, hasta))
         # Si en todo el eslabon no se resolvio nada (SUNAT caida o solo emisores que
         # fallan siempre), la cadena para hasta la proxima madrugada.
         avanzo = any(r.get("avances") for r in resultados) or masivos.get("boletas")
@@ -929,7 +936,15 @@ def encolar_descargas(rucs: list[str] | None = None, desde_periodo: str | None =
 
 
 def encolar_descargas_nocturnas() -> dict:
-    return encolar_descargas()
+    """Comprobantes de los ultimos meses y, en la misma cadena, las guias de remision (app/gre.py)."""
+    from app import gre
+
+    resultado = encolar_descargas()
+    try:
+        resultado["guias"] = gre.encolar_nocturno()
+    except Exception:  # las guias no deben frenar los comprobantes
+        logger.exception("No se pudieron anotar las guías de remisión de la noche")
+    return resultado
 
 
 # ---------------------------------------------------------------- a pedido
