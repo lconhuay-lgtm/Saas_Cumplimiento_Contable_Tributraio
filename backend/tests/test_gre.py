@@ -246,3 +246,33 @@ def test_eslabon_de_la_cadena_y_noche(client, db_session, disco, monkeypatch):
     redis_conn.delete(cpe.CLAVE_CADENA)
     assert gre.encolar_nocturno()["listas"] == 2
     assert sorted(p for _, p in gre.listas_marcadas()) == ["2026-11", "2026-12"]
+
+
+def test_cliente_gre_codigos_de_sunat(monkeypatch):
+    """SUNAT no usa 404: una guia o un XML que no existe es 422 cod 2047 / 2048; mas de 100 es 2021."""
+    import app.gre_sunat as gre_sunat
+
+    class Resp:
+        def __init__(self, estado, cuerpo):
+            self.status_code, self._cuerpo, self.text = estado, cuerpo, str(cuerpo)
+
+        def json(self):
+            return self._cuerpo
+
+    respuestas = []
+    cliente = gre_sunat.ClienteGre("t", intentos=2)
+    monkeypatch.setattr(cliente.sesion, "get", lambda *a, **k: respuestas.pop(0))
+    monkeypatch.setattr(gre_sunat, "_dormir", lambda s: None)
+    error = lambda cod, msg: Resp(422, {"cod": 422, "errors": [{"cod": cod, "msg": msg}]})
+
+    respuestas[:] = [error(2047, "Comprobante no existe.")]
+    with pytest.raises(NoExiste):
+        cliente.guia("20494056934-09-EG07-99999")
+    respuestas[:] = [error(2048, "Documento xml no existe")]
+    with pytest.raises(NoExiste):
+        cliente.archivo("20494056934-09-EG07-99999", "xml")
+    respuestas[:] = [error(2021, "Más de 100")]
+    with pytest.raises(Saturado):
+        cliente.lista("2026-11-01", "2026-11-15", "09", emisor=RUC)
+    respuestas[:] = [Resp(500, {}), Resp(200, {"paginacion": {"totalRegistros": 0}, "items": []})]
+    assert cliente.lista("2026-11-01", "2026-11-15", "09", emisor=RUC) == []

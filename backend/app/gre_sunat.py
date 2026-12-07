@@ -15,6 +15,7 @@ Lo que hay que saber:
 - PDF y XML: {"pdf": base64} / {"xml": base64}. Sin las cabeceras
   sec-fetch-* del navegador SUNAT corta la conexion. No hay CDR (404).
 - Falla al azar con 500 como la otra API: se reintenta.
+- Una guia o un archivo que no existe da 422 (cod 2047 / 2048), no 404.
 El token nunca se escribe en logs ni en la base.
 """
 import base64
@@ -34,6 +35,8 @@ OPCION = "62.1.5.1.1"
 POR_PAGINA = 100
 RANGOS_HORAS = ("1", "2", "3", "4", "5", "6")  # 00-03, 04-07, 08-11, 12-15, 16-19, 20-23 h (parametro 1047)
 ERROR_SATURADO = "2021"  # mas de 100 guias en la consulta
+# 422 con estos codigos = no existe (SUNAT no usa 404): 2047 "Comprobante no existe", 2048 "Documento xml no existe"
+ERRORES_NO_EXISTE = {"2047", "2048"}
 
 _dormir = time.sleep  # reemplazable en las pruebas
 
@@ -96,6 +99,8 @@ class ClienteGre:
                 mensaje = "; ".join(str(e.get("msg") or e.get("desError") or "") for e in errores)[:300]
                 if ERROR_SATURADO in codigos:
                     raise Saturado(mensaje or "Más de 100 guías en la consulta")
+                if codigos & ERRORES_NO_EXISTE:
+                    raise NoExiste(mensaje or "SUNAT no tiene esa guía")
                 raise ErrorCpe(f"SUNAT rechazó la consulta: {mensaje or texto}")
             if estado not in REINTENTABLES:
                 break
