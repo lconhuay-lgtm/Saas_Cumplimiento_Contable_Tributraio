@@ -359,3 +359,11 @@ Pantalla **Comprobantes de pago** (`/empresas/{id}/comprobantes`), con el estilo
   falta de todas las empresas con clave validada, desde el mes elegido hasta hoy (`POST /comprobantes/traer`,
   trabajo `cpe.traer_de_sunat` adelante en la cola): completa la lista, reintenta lo que quedó en error, anota
   los pedidos masivos de boletas y arranca la cadena. El ZIP de todas queda como botón secundario "Descargar ZIP".
+- **Comprobantes de baja o anulados en SUNAT (07/12/2026):** si `indEstadoCpe` (o el `ind_estado` de la consulta
+  anterior) es "1" (baja) o "2" (anulado o revertido), el robot no baja su PDF, XML ni CDR: los archivos quedan
+  en estado `anulado` (`cpe.es_anulado`, `_marcar_anulado`, también en la revisión de bajas). Los que ya se habían
+  bajado antes de la baja no entran al ZIP (individual, de varios meses ni masivo) y la pantalla los muestra como
+  "anulado" (`estado_a_mostrar`; el XML suelto responde 409). Solo el reporte de la consulta anterior se puede
+  abrir, porque muestra el estado en SUNAT. El resumen CSV suma la columna "Estado SUNAT" (después de Total). En
+  pantalla: situación "De baja o anulados" (filtro, tramo rojo de la barra, aviso en el detalle) y no cuentan
+  para el porcentaje de avance; el panel los cuenta en `anulados` (columna Otros).

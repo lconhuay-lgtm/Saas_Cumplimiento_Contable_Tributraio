@@ -1173,3 +1173,64 @@ def test_traer_de_sunat_de_todas_las_empresas(client, db_session, disco, monkeyp
     db_session.expire_all()
     assert (factura.estado_consulta, factura.intentos) == ("pendiente", 0)
     assert db_session.query(CpeComprobante).filter_by(periodo="2026-10").count() == 1
+
+
+def test_anulados_en_sunat_no_bajan_sus_archivos(client, db_session, disco, monkeypatch):
+    """Un comprobante de baja o anulado en SUNAT no baja PDF/XML/CDR ni entra al ZIP: va solo al resumen."""
+    a, ha = _empresa(client, db_session)
+    _cargar_sire(db_session, a)
+    base = f"/empresas/{a}/comprobantes"
+    client.get(f"{base}?periodo=2026-11", headers=ha)  # arma la lista
+    anulada = f"{RUC}-01-F001-303-1"
+
+    class ConAnulada(FakeSunat):
+        def comprobante(self, clave):
+            datos = super().comprobante(clave)
+            return {**datos, "indEstadoCpe": "2"} if clave == anulada else datos
+
+    sunat = ConAnulada(faltan={clave_comprobante(PROVEEDOR, "01", "F002", "7066", "recibido")})
+    for c in cpe._pendientes(db_session, RUC).all():
+        cpe.procesar_comprobante(db_session, sunat, c)
+    factura = db_session.query(CpeComprobante).filter_by(serie="F001").one()
+    assert (factura.estado_consulta, factura.estado_sunat) == ("ok", "2")
+    assert {x.estado for x in factura.archivos} == {"anulado"}
+    assert not [p for p in sunat.pedidos if p[0] == anulada and p[1] != "datos"]  # solo se consulto su estado
+    assert cpe._pendientes(db_session, RUC).count() == 0
+
+    # La pantalla lo muestra anulado y no deja bajar su XML.
+    lista = client.get(f"{base}?periodo=2026-11", headers=ha).json()["comprobantes"]
+    item = next(x for x in lista if x["serie"] == "F001")
+    assert item["estado_sunat"] == "2" and {x["estado"] for x in item["archivos"]} == {"anulado"}
+    r = client.get(f"{base}/{factura.id}/archivos/xml", headers=ha)
+    assert r.status_code == 409 and "anulado" in r.json()["detail"]
+
+    # Otro ya bajado que SUNAT da de baja despues (revision de bajas): sale del ZIP.
+    lc = db_session.query(CpeComprobante).filter_by(tipo="04").one()
+    assert {x.estado for x in lc.archivos} == {"ok"}
+    lc.estado_sunat = "1"
+    db_session.commit()
+    r = client.get(f"{base}/zip?periodo=2026-11", headers=ha)
+    assert r.status_code == 404  # no queda nada valido que bajar
+    r = client.get(f"{base}/resumen?periodo=2026-11", headers=ha)
+    assert r.status_code == 200, r.text
+    lineas = r.content.decode("utf-8-sig").splitlines()
+    assert ";Total;Estado SUNAT;PDF;XML;CDR" in lineas[0]
+    assert any(";F001;" in f and f.endswith(";Anulado o revertido;anulado;anulado;anulado") for f in lineas)
+    assert any(";E001;488;" in f and f.endswith(";Baja;anulado;anulado;anulado") for f in lineas)
+
+    # Panel: los anulados aparte, no como listos ni por bajar.
+    (cifras,) = cpe.resumen_por_ruc(db_session, [RUC], "2026-11").values()
+    assert (cifras["anulados"], cifras["listos"], cifras["por_bajar"]) == (2, 0, 0)
+
+    # La revision de bajas marca los archivos que faltaban.
+    class Baja(FakeSunat):
+        def comprobante(self, clave):
+            return {"indEstadoCpe": "1"}
+
+    otra = db_session.query(CpeComprobante).filter_by(serie="F002").one()
+    otra.estado_consulta = "ok"
+    for x in otra.archivos:
+        x.estado = "pendiente"
+    db_session.commit()
+    cpe.revisar_baja(db_session, Baja(), otra)
+    assert otra.estado_sunat == "1" and {x.estado for x in otra.archivos} == {"anulado"}

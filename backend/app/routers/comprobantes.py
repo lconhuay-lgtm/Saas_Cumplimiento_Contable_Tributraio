@@ -20,6 +20,7 @@ from starlette.background import BackgroundTask
 from app.acceso import filtrar_empresas_visibles, obtener_empresa_visible
 from app.almacenamiento import AlmacenamientoError, leer_documento
 from app.cpe import (
+    SIN_ARCHIVO_ANULADO, estado_a_mostrar,
     CLAVE_CADENA, MAX_ADJUNTO, AdjuntoInvalido, archivo_suelto, avance_del_mes, descargar_a_pedido,
     detalle_de, es_adjunto, es_reporte, estado_zip_anual, guardar_adjunto, pedir_lo_que_falta, pedir_zip_periodos,
     periodos_entre, texto_rango, actividad_por_ruc, estado_zip_masivo, pedir_zip_masivo, pedir_traer_de_sunat,
@@ -70,7 +71,7 @@ def _item(c: CpeComprobante, con_detalle: bool = False) -> CpeComprobanteItem:
         fecha_emision=c.fecha_emision, ruc_emisor=c.ruc_emisor, doc_contraparte=c.doc_contraparte,
         nombre_contraparte=c.nombre_contraparte, moneda=c.moneda, total=c.total, origen=c.origen,
         estado_sunat=c.estado_sunat, estado_consulta=c.estado_consulta, error=c.error,
-        archivos=[CpeArchivoItem(tipo=a.tipo, estado=a.estado, nombre=a.nombre, tamano=a.tamano, adjunto=es_adjunto(a), reporte=es_reporte(a))
+        archivos=[CpeArchivoItem(tipo=a.tipo, estado=estado_a_mostrar(c, a), nombre=a.nombre, tamano=a.tamano, adjunto=es_adjunto(a), reporte=es_reporte(a))
                   for a in c.archivos],
         detalle=detalle_de(c.datos) if con_detalle else None,
         puede_adjuntar=puede_adjuntar(c),
@@ -273,6 +274,8 @@ def archivo(empresa_id: str, comprobante_id: str, tipo: str, suelto: bool = Fals
     empresa = _empresa(empresa_id, usuario, db)
     c = _comprobante(empresa, comprobante_id, db)
     a = next((a for a in c.archivos if a.tipo == tipo), None)
+    if a is not None and estado_a_mostrar(c, a) == "anulado":
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=SIN_ARCHIVO_ANULADO)
     if a is None or a.estado != "ok" or not a.referencia:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Ese archivo todavía no está descargado")
     try:

@@ -149,7 +149,9 @@ export function VentanaDescarga({
   const conCuentas = !masivo && alcance === "mes" && mes === periodo;
   const alMomento = !masivo && alcance === "mes";
   const delLibro = comprobantes.filter((c) => !libro || c.libro === libro);
-  const disponibles = (t) => delLibro.filter((c) => c.archivos.some((a) => a.tipo === t && a.estado === "ok")).length;
+  // Los de baja o anulados en SUNAT no van al ZIP.
+  const disponibles = (t) =>
+    delLibro.filter((c) => c.estado_sunat !== "1" && c.estado_sunat !== "2" && c.archivos.some((a) => a.tipo === t && a.estado === "ok")).length;
   const sinArchivosDelMes = conCuentas && elegidos.length > 0 && elegidos.every((t) => !disponibles(t));
   const rangoMalo = alcance === "varios" && (desde > hasta ? "El mes inicial va antes del final." : cuentaMeses(desde, hasta) > MAX_MESES ? `Elige hasta ${MAX_MESES} meses.` : "");
   const rango = alcance === "mes" ? { periodo: mes } : alcance === "varios" ? { desde, hasta } : { anio };

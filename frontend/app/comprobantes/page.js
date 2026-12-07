@@ -369,7 +369,7 @@ function PanelComprobantes() {
                 <tbody>
                   {visibles.map((e) => {
                     const { Icono } = e.ahora;
-                    const base = Math.max(1, e.total - e.a_pedido - e.sin_sunat);
+                    const base = Math.max(1, e.total - e.a_pedido - e.sin_sunat - (e.anulados || 0));
                     const pct = e.total ? Math.min(100, Math.round((100 * e.listos) / base)) : 0;
                     const trabajando = e.ahora.grupo === "trabajando";
                     return (
@@ -418,6 +418,7 @@ function PanelComprobantes() {
                               {[
                                 e.a_pedido && `${CANTIDAD.format(e.a_pedido)} boletas a pedido`,
                                 e.sin_sunat && `${CANTIDAD.format(e.sin_sunat)} no están en SUNAT`,
+                                e.anulados && `${CANTIDAD.format(e.anulados)} de baja o anulados`,
                               ]
                                 .filter(Boolean)
                                 .join(" · ") || "—"}

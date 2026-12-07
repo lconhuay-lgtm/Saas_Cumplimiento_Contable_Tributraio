@@ -1540,7 +1540,7 @@ class ClaveSolResponse(BaseModel):
 class CpeArchivoItem(BaseModel):
     """Un archivo de un comprobante (app/cpe.py): pdf | xml | cdr y su estado."""
     tipo: str
-    estado: str  # pendiente | ok | no_existe | antiguo | error | a_pedido | manual
+    estado: str  # pendiente | ok | no_existe | antiguo | error | a_pedido | manual | anulado (de baja o anulado en SUNAT)
     nombre: str | None = None
     tamano: int | None = None
     adjunto: bool = False  # lo subio el estudio (sustento manual), no vino de SUNAT
@@ -1626,6 +1626,7 @@ class CpePanelEmpresa(BaseModel):
     a_pedido: int = 0
     sin_sunat: int = 0
     sin_sustento: int = 0  # manuales (DAM, tickets, papel...) sin PDF adjunto
+    anulados: int = 0  # de baja o anulados en SUNAT: sus archivos no se bajan
     sin_ingreso: bool = False
     actividad: str | None = None  # trabajando | en_cola | pausa (cpe.actividad_por_ruc)
     masivo_estado: str | None = None  # pedido masivo de boletas del mes: en_cola | preparando

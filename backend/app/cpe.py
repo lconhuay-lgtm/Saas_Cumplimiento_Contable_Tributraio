@@ -301,6 +301,26 @@ def _fallo(obj, e: Exception) -> None:
         obj.estado_consulta = "error"
 
 
+# indEstadoCpe de SUNAT: "0" activo, "1" de baja, "2" anulado o revertido.
+ANULADOS = ("1", "2")
+SIN_ARCHIVO_ANULADO = "Comprobante de baja o anulado en SUNAT: no se baja para no confundir el análisis"
+
+
+def es_anulado(c: CpeComprobante) -> bool:
+    """El comprobante esta de baja o anulado en SUNAT: sus archivos no se bajan ni van al ZIP."""
+    return (c.estado_sunat or "") in ANULADOS
+
+
+def _marcar_anulado(c: CpeComprobante, ahora: datetime) -> bool:
+    """Deja como "anulado" los archivos aun no bajados. True si cambio alguno."""
+    cambio = False
+    for a in c.archivos:
+        if a.estado != "ok" and a.estado != "anulado":
+            a.estado, a.error, a.actualizado_en = "anulado", SIN_ARCHIVO_ANULADO, ahora
+            cambio = True
+    return cambio
+
+
 def procesar_comprobante(db: Session, cliente: ClienteCpe, c: CpeComprobante) -> bool:
     """
     Baja lo que le falte al comprobante (datos y archivos) y commitea. Deja
@@ -332,6 +352,10 @@ def procesar_comprobante(db: Session, cliente: ClienteCpe, c: CpeComprobante) ->
         if c.estado_consulta != "ok":
             db.commit()
             return avanzo
+    if es_anulado(c):
+        avanzo = _marcar_anulado(c, ahora) or avanzo
+        db.commit()
+        return avanzo
     archivos = {a.tipo: a for a in c.archivos}
     cdr_del_xml = None
     for tipo in ARCHIVOS:
@@ -402,10 +426,12 @@ def rescatar(db: Session, consulta: cpe_anterior.ConsultaAnterior, c: CpeComprob
         a.actualizado_en = ahora
         if a.estado == "ok":
             continue  # p. ej. un PDF que el estudio ya adjunto
-        if a.tipo == "pdf":
+        if a.tipo == "pdf":  # el reporte muestra el estado en SUNAT: sirve tambien si esta anulado
             a.referencia, a.nombre, a.tamano = referencia, nombre, len(contenido)
             a.sha256 = hashlib.sha256(contenido).hexdigest()
             a.estado, a.error = "ok", None
+        elif es_anulado(c):
+            a.estado, a.error = "anulado", SIN_ARCHIVO_ANULADO
         else:
             a.estado, a.error = "no_existe", SIN_ARCHIVO_REPORTE
     db.commit()
@@ -616,6 +642,8 @@ def revisar_baja(db: Session, cliente: ClienteCpe, c: CpeComprobante, emisor_cai
                             f"{datos['indEstadoCpe']}")
             c.datos = datos
             c.estado_sunat = str(datos.get("indEstadoCpe") or "")[:4]
+            if es_anulado(c):
+                _marcar_anulado(c, _ahora())
         except TokenVencido:
             raise
         except ErrorCpe as e:  # no existe, antiguo o sin respuesta: queda como estaba
@@ -1140,7 +1168,8 @@ CARPETAS = {"RVIE": "Ventas", "RCE": "Compras"}
 
 # Lo que pedia la primera version de la ventana "Descargar" (por si queda un trabajo encolado).
 _CONTENIDOS_VIEJOS = {"pdf_xml": "pdf,xml", "todo": "pdf,xml,cdr"}
-CABECERA_RESUMEN = "Periodo;Libro;Fecha;Tipo;Serie;Numero;RUC emisor;Contraparte;Nombre;Moneda;Total;PDF;XML;CDR"
+CABECERA_RESUMEN = ("Periodo;Libro;Fecha;Tipo;Serie;Numero;RUC emisor;Contraparte;Nombre;Moneda;Total;Estado SUNAT;"
+                    "PDF;XML;CDR")
 
 
 def periodos_del_anio(anio: int, hoy: date | None = None) -> list[str]:
@@ -1161,7 +1190,16 @@ def _del_periodo(db: Session, ruc: str, periodo: str, libro: str | None) -> list
                       CpeComprobante.numero).all()
 
 
+def estado_a_mostrar(c: CpeComprobante, a: CpeArchivo) -> str:
+    """Estado del archivo para la pantalla: los de un comprobante de baja o anulado se ven "anulado" (salvo el reporte de SUNAT)."""
+    if es_anulado(c) and not (a.estado == "ok" and es_reporte(a)):
+        return "anulado"
+    return a.estado
+
+
 def _estados_archivos(c: CpeComprobante) -> dict[str, str]:
+    if es_anulado(c):
+        return {a.tipo: "anulado" for a in c.archivos}
     return {a.tipo: ("reporte" if es_reporte(a) and a.estado == "ok" else a.estado) for a in c.archivos}
 
 
@@ -1170,7 +1208,8 @@ def _fila_resumen(c: CpeComprobante, estados: dict[str, str]) -> str:
     nombre = (c.nombre_contraparte or "").replace(";", ",")
     return ";".join([
         c.periodo, CARPETAS.get(c.libro, c.libro), fecha, c.tipo, c.serie, c.numero, c.ruc_emisor, c.doc_contraparte,
-        nombre, c.moneda, f"{float(c.total or 0):.2f}".replace(".", ","), *(estados.get(t, "") for t in ARCHIVOS),
+        nombre, c.moneda, f"{float(c.total or 0):.2f}".replace(".", ","), ESTADOS_SUNAT.get(c.estado_sunat or "", ""),
+        *(estados.get(t, "") for t in ARCHIVOS),
     ])
 
 
@@ -1248,7 +1287,7 @@ def _volcar_ruc(z: zipfile.ZipFile, puestos: dict[str, str], db: Session, ruc: s
                 carpeta = f"{periodo}/{carpeta}"
             carpeta = f"{prefijo}{carpeta}"
             estados = _estados_archivos(c)
-            for a in c.archivos:
+            for a in ([] if es_anulado(c) else c.archivos):  # los de baja o anulados van solo al resumen
                 if a.tipo not in tipos or a.estado != "ok" or not a.referencia:
                     continue
                 try:
@@ -1568,16 +1607,24 @@ def resumen_por_ruc(db: Session, rucs: list[str], periodo: str) -> dict[str, dic
     """
     Panel del modulo Comprobantes: por RUC, cuantos comprobantes del mes hay y
     en que situacion (las mismas de la pantalla): listos, por_bajar, a_pedido,
-    sin_sunat y sin_sustento (manuales sin PDF adjunto). Solo lee.
+    sin_sunat, sin_sustento (manuales sin PDF adjunto) y anulados (de baja o
+    anulados en SUNAT, que no se bajan). Solo lee.
     """
     if not rucs:
         return {}
-    vacio = {"total": 0, "listos": 0, "por_bajar": 0, "a_pedido": 0, "sin_sunat": 0, "sin_sustento": 0}
+    vacio = {"total": 0, "listos": 0, "por_bajar": 0, "a_pedido": 0, "sin_sunat": 0, "sin_sustento": 0, "anulados": 0}
     resultado = {r: dict(vacio) for r in rucs}
     del_mes = db.query(CpeComprobante).filter(CpeComprobante.ruc.in_(rucs), CpeComprobante.periodo == periodo)
+    anulado = func.coalesce(CpeComprobante.estado_sunat, "").in_(ANULADOS)
+    anulados = dict(
+        del_mes.filter(CpeComprobante.estado_consulta.in_(("ok", "reporte")), anulado)
+        .with_entities(CpeComprobante.ruc, func.count(CpeComprobante.id))
+        .group_by(CpeComprobante.ruc)
+        .all()
+    )
     incompletos = dict(
         del_mes.filter(
-            CpeComprobante.estado_consulta == "ok",
+            CpeComprobante.estado_consulta == "ok", ~anulado,
             CpeComprobante.id.in_(
                 db.query(CpeArchivo.comprobante_id).filter(CpeArchivo.estado.in_(("pendiente", "error")))
             ),
@@ -1606,6 +1653,9 @@ def resumen_por_ruc(db: Session, rucs: list[str], periodo: str) -> dict[str, dic
     for ruc, n in incompletos.items():
         resultado[ruc]["listos"] -= n
         resultado[ruc]["por_bajar"] += n
+    for ruc, n in anulados.items():
+        resultado[ruc]["listos"] -= n
+        resultado[ruc]["anulados"] += n
     con_adjunto = dict(
         del_mes.filter(
             CpeComprobante.estado_consulta == "manual",

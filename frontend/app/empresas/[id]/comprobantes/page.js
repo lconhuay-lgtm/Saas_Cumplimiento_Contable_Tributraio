@@ -49,12 +49,14 @@ const ESTADO_ARCHIVO = {
   no_existe: { chip: "bg-slate-50 text-slate-300 line-through", ayuda: "SUNAT no lo tiene" },
   antiguo: { chip: "bg-slate-50 text-slate-400", ayuda: "Antiguo: SUNAT lo entrega solo por pedido masivo (próximamente)" },
   manual: { chip: "border border-dashed border-amber-300 text-amber-600", ayuda: "SUNAT no lo entrega: adjunta su PDF" },
+  anulado: { chip: "bg-red-50 text-red-300 line-through", ayuda: "De baja o anulado en SUNAT: no se baja para no confundir el análisis" },
   // El "PDF" es el reporte armado con la consulta anterior de SUNAT (no es el comprobante original).
   reporte: { chip: "bg-sky-50 text-sky-700 hover:bg-sky-100", ayuda: "reporte de la consulta de SUNAT (sin validez tributaria): clic para ver" },
 };
 const SITUACIONES = [
   { id: "todos", texto: "Todos los estados" },
   { id: "listos", texto: "Con archivos" },
+  { id: "anulados", texto: "De baja o anulados" },
   { id: "por_bajar", texto: "Por bajar" },
   { id: "a_pedido", texto: "Boletas a pedido" },
   { id: "sin_sunat", texto: "No están en SUNAT" },
@@ -66,6 +68,7 @@ const NOTA = {
   a_pedido: (c) => (c.tipo === "03" ? "Llega con el pedido masivo del mes" : "Se baja cuando la pidas"),
   sin_sunat: (c) => (c.estado_consulta === "antiguo" ? "Antiguo: por pedido masivo" : "No está en SUNAT"),
   sin_sustento: () => "Sin sustento: adjunta el PDF",
+  anulados: () => "Sin archivos: anulado en SUNAT",
 };
 const ESTADO_SUNAT = {
   1: { texto: "De baja", chip: "bg-red-50 text-red-700" },
@@ -89,6 +92,8 @@ function tipo(c) {
 }
 
 function situacion(c) {
+  // De baja o anulado en SUNAT: sus archivos no se bajan ni van al ZIP (solo el reporte de SUNAT, si lo hay).
+  if (ESTADO_SUNAT[c.estado_sunat] && (c.estado_consulta === "ok" || c.estado_consulta === "reporte")) return "anulados";
   if (c.estado_consulta === "manual") return tienePdf(c) ? "listos" : "sin_sustento";
   if (c.estado_consulta === "reporte") return "listos";
   if (c.estado_consulta === "a_pedido") return "a_pedido";
@@ -100,7 +105,7 @@ function situacion(c) {
 
 /** Cuantos comprobantes del mes hay en cada situacion, para la barra de avance. */
 function contarAvance(comprobantes) {
-  const n = { total: comprobantes.length, listos: 0, por_bajar: 0, error: 0, masivo: 0, a_pedido: 0, sin_sunat: 0, sin_sustento: 0, de_masivo: 0 };
+  const n = { total: comprobantes.length, listos: 0, por_bajar: 0, error: 0, masivo: 0, a_pedido: 0, sin_sunat: 0, sin_sustento: 0, anulados: 0, de_masivo: 0 };
   comprobantes.forEach((c) => {
     const s = situacion(c);
     if (s === "a_pedido") n[c.tipo === "03" && c.libro === "RVIE" ? "masivo" : "a_pedido"] += 1;
@@ -120,6 +125,7 @@ const TRAMOS = [
   { id: "a_pedido", color: "bg-slate-300", texto: "a pedido" },
   { id: "sin_sunat", color: "bg-slate-400", texto: "no están en SUNAT" },
   { id: "sin_sustento", color: "bg-amber-200", texto: "sin sustento (adjuntar PDF)" },
+  { id: "anulados", color: "bg-red-300", texto: "de baja o anulados en SUNAT (sin archivos)" },
 ];
 
 function Etapa({ estado, titulo, children }) {
@@ -164,7 +170,9 @@ function AvanceDelMes({ comprobantes, datos }) {
     });
   }
   if (!n.total) return null;
-  const porcentaje = Math.floor((n.listos * 100) / n.total);
+  // Los anulados en SUNAT no se bajan: no cuentan para el avance.
+  const validos = n.total - n.anulados;
+  const porcentaje = validos ? Math.floor((n.listos * 100) / validos) : 100;
   const faltan = n.por_bajar + n.error;
   const trabajando = datos.bajando && !datos.sin_ingreso;
   let situacionGeneral;
@@ -184,7 +192,8 @@ function AvanceDelMes({ comprobantes, datos }) {
         <div className="flex flex-wrap items-center justify-between gap-2">
           <p className="text-sm text-slate-600">
             <span className="font-bold text-ink">{porcentaje} %</span> del mes con archivos ·{" "}
-            {CANTIDAD.format(n.listos)} de {CANTIDAD.format(n.total)} comprobantes
+            {CANTIDAD.format(n.listos)} de {CANTIDAD.format(validos)} comprobantes
+            {n.anulados > 0 && <span className="text-red-600"> · {CANTIDAD.format(n.anulados)} de baja o anulados en SUNAT</span>}
           </p>
           <p className={`inline-flex items-center gap-1.5 text-xs font-semibold ${situacionGeneral.color}`}>
             {trabajando && <Loader2 size={12} className="animate-spin" />}
@@ -386,7 +395,7 @@ function Comprobantes() {
 
   const delLibro = useMemo(() => (datos ? datos.comprobantes.filter((c) => !libro || c.libro === libro) : []), [datos, libro]);
   const cuenta = useMemo(() => {
-    const n = { listos: 0, por_bajar: 0, a_pedido: 0, sin_sunat: 0, sin_sustento: 0 };
+    const n = { listos: 0, anulados: 0, por_bajar: 0, a_pedido: 0, sin_sunat: 0, sin_sustento: 0 };
     delLibro.forEach((c) => (n[situacion(c)] += 1));
     return n;
   }, [delLibro]);
@@ -747,6 +756,12 @@ function PanelComprobante({ empresaId, base, onCerrar, onActualizado, onVerPdf }
             )}
           </div>
           {error && <div className="rounded-lg border border-red-100 bg-red-50 px-3 py-2.5 text-sm text-red-600">{error}</div>}
+          {anulado && (
+            <div className="rounded-lg border border-red-100 bg-red-50 px-3 py-2.5 text-sm text-red-700">
+              SUNAT tiene este comprobante como <b>{actual.estado_sunat === "1" ? "comunicado de baja" : "anulado o revertido"}</b>: no se
+              bajan su PDF, XML ni CDR y no entra al ZIP, para que no se tome en el análisis. Aparece en el resumen con su estado.
+            </div>
+          )}
           {actual.estado_consulta === "manual" && (
             <p className="text-sm text-slate-500">
               {adjunto
