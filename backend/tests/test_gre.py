@@ -276,3 +276,20 @@ def test_cliente_gre_codigos_de_sunat(monkeypatch):
         cliente.lista("2026-11-01", "2026-11-15", "09", emisor=RUC)
     respuestas[:] = [Resp(500, {}), Resp(200, {"paginacion": {"totalRegistros": 0}, "items": []})]
     assert cliente.lista("2026-11-01", "2026-11-15", "09", emisor=RUC) == []
+
+
+def test_recibidas_de_mas_de_100_se_parten_por_emisor_y_serie(client, db_session, disco):
+    sunat = FakeGre(tope=3)
+    # En octubre ya le mandaron guias PROVEEDOR (series T001 y T002) y CLIENTE.
+    sunat.agregar(PROVEEDOR, "09", "T001", "1", "2026-10-10T10:00:00", receptor=RUC)
+    sunat.agregar(PROVEEDOR, "09", "T002", "1", "2026-10-11T10:00:00", receptor=RUC)
+    sunat.agregar(CLIENTE, "09", "EG01", "1", "2026-10-12T10:00:00", receptor=RUC)
+    gre.leer_lista_mes(db_session, sunat, RUC, "2026-10", hoy=HOY)
+    # El 04/11 de 12 a 16 h recibe 5 (pasa el tope) y PROVEEDOR solo 4 (tambien).
+    for serie, n in (("T001", 2), ("T001", 3), ("T002", 2), ("T002", 3)):
+        sunat.agregar(PROVEEDOR, "09", serie, str(n), f"2026-11-04T13:{n:02d}:00", receptor=RUC)
+    sunat.agregar(CLIENTE, "09", "EG01", "2", "2026-11-04T14:00:00", receptor=RUC)
+    r = gre.leer_lista_mes(db_session, sunat, RUC, "2026-11", hoy=HOY)
+    assert (r["guias"], r["saturados"], r["completa"]) == (5, 0, True)
+    assert {g.rol for g in db_session.query(GreGuia).filter_by(periodo="2026-11")} == {"recibida"}
+    assert any(p[0] == "lista" and p[4] == PROVEEDOR and p[5] == RUC and p[6] == "T002" for p in sunat.pedidos)

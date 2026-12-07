@@ -239,6 +239,12 @@ Hecho y probado en el servidor de pruebas (240 pruebas, 5 nuevas en `tests/test_
 mes ni en lo guardado, esa serie no se ve en ese bloque (no hay forma de saber que existe). En noviembre solo
 CARTER satura, y sus series (EG07, TN01) aparecen en los demás días.
 
+**Recibidas de más de 100 (visto con PAME el 07/12):** PAME recibe más de 100 guías en un bloque de 4 horas
+los días fuertes de KALLPA y MISKY. Se parten por cada emisor conocido (`numRucEmisor` + `numRucReceptor`) y
+luego por su serie. No hay barrido de guías ajenas: un emisor nuevo en un bloque saturado no se vería.
+
+**422 en vez de 404:** una guía o un XML que no existe responde 422 cod 2047 / 2048 (arreglado en `7a93990`).
+
 **Al desplegar:** el primer recorrido arranca en la cadena nocturna siguiente (enero-diciembre 2026 de los RUC
 con Liquidación activa: ~7 horas repartidas en varias noches, más CARTER). No hay pantalla todavía, así que no
 cambia nada visible para el estudio.

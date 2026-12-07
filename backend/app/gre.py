@@ -7,6 +7,7 @@ bajados de la Consulta de GRE de SUNAT (app/gre_sunat.py).
   masiva de SUNAT por mes (leer_lista_mes), en tramos de 15 dias; si un tramo
   pasa de 100 guias se parte en dias, luego en bloques de 4 horas, luego por
   serie y, si aun asi pasa, se completa por barrido de numeros de esa serie.
+  Las recibidas se parten por emisor conocido y luego por su serie.
 - Cada guia se guarda UNA vez por RUC (como los comprobantes). Las propias
   (emisor = receptor) salen en emitidas y recibidas: quedan como "emitida".
 - Guias de baja (codEstado "02"): no se bajan sus archivos.
@@ -210,12 +211,22 @@ def _consultas(ruc: str) -> list[tuple[str, str, str]]:
     return [(t, ruc, "") for t in TIPOS] + [(t, "", ruc) for t in TIPOS]
 
 
-def _series_de(db: Session, ruc: str, tipo: str, items: list[dict]) -> list[str]:
-    """Series que el RUC uso como emisor de ese tipo (guardadas o vistas en esta lectura)."""
+def _series_de(db: Session, ruc: str, tipo: str, items: list[dict], emisor: str | None = None) -> list[str]:
+    """Series que uso el emisor (el RUC si no se dice) en guias de ese tipo del RUC (guardadas o vistas en esta lectura)."""
+    emisor = emisor or ruc
     series = {s for (s,) in db.query(GreGuia.serie).filter(
-        GreGuia.ruc == ruc, GreGuia.ruc_emisor == ruc, GreGuia.tipo == tipo).distinct()}
-    series |= {str(i.get("numSerie") or "").upper() for i in items if i.get("rucEmisor") == ruc and i.get("codCpe") == tipo}
+        GreGuia.ruc == ruc, GreGuia.ruc_emisor == emisor, GreGuia.tipo == tipo).distinct()}
+    series |= {str(i.get("numSerie") or "").upper() for i in items
+               if i.get("rucEmisor") == emisor and i.get("codCpe") == tipo}
     return sorted(s for s in series if s)
+
+
+def _emisores_de(db: Session, ruc: str, tipo: str, items: list[dict]) -> list[str]:
+    """Quienes le mandaron guias de ese tipo al RUC (guardadas o vistas en esta lectura)."""
+    emisores = {e for (e,) in db.query(GreGuia.ruc_emisor).filter(
+        GreGuia.ruc == ruc, GreGuia.rol == "recibida", GreGuia.tipo == tipo).distinct()}
+    emisores |= {str(i.get("rucEmisor") or "") for i in items if i.get("codCpe") == tipo and i.get("rucEmisor") != ruc}
+    return sorted(e for e in emisores if e)
 
 
 class _Lectura:
@@ -243,8 +254,21 @@ def _leer(cliente: ClienteGre, db: Session, ruc: str, lectura: _Lectura, tipo: s
         for r in RANGOS_HORAS:
             _leer(cliente, db, ruc, lectura, tipo, emisor, receptor, dias, r, serie)
         return
-    if not serie and emisor:
+    if not serie and emisor and not receptor:
         series = _series_de(db, ruc, tipo, lectura.items)
+        for s in series:
+            _leer(cliente, db, ruc, lectura, tipo, emisor, receptor, dias, rango, s)
+        if series:
+            return
+    # Recibidas: se parte por cada emisor conocido y luego por sus series (no hay barrido de guias ajenas).
+    if receptor and not emisor:
+        emisores = _emisores_de(db, ruc, tipo, lectura.items)
+        for e in emisores:
+            _leer(cliente, db, ruc, lectura, tipo, e, receptor, dias, rango, "")
+        if emisores:
+            return
+    if receptor and emisor and not serie:
+        series = _series_de(db, ruc, tipo, lectura.items, emisor)
         for s in series:
             _leer(cliente, db, ruc, lectura, tipo, emisor, receptor, dias, rango, s)
         if series:
@@ -324,14 +348,15 @@ def leer_lista_mes(db: Session, cliente: ClienteGre, ruc: str, periodo: str, has
             db.flush()  # la misma guia propia viene en emitidas y en recibidas
     db.commit()
     barridas, hechos = 0, set()
-    for dia, _rango, tipo, emisor, _receptor, serie in lectura.saturados:
+    for dia, _rango, tipo, emisor, receptor, serie in lectura.saturados:
         if (dia, tipo, emisor, serie) in hechos:
             continue
         hechos.add((dia, tipo, emisor, serie))
-        if emisor and serie:
+        if emisor and serie and not receptor:
             barridas += _barrido(db, cliente, ruc, tipo, serie, dia, hasta)
         else:
-            logger.warning(f"Guías de {ruc}: más de 100 el {dia} (tipo {tipo}) sin forma de acotar; quedan sin leer")
+            logger.warning(f"Guías de {ruc}: más de 100 el {dia} (tipo {tipo}, emisor {emisor or '-'}, serie {serie or '-'}) "
+                           "sin forma de acotar; quedan sin leer")
     guias = db.query(GreGuia).filter(GreGuia.ruc == ruc, GreGuia.periodo == periodo).count()
     fila = db.query(GreLista).filter_by(ruc=ruc, periodo=periodo).first()
     if not fila:
