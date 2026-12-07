@@ -20,9 +20,9 @@ from starlette.background import BackgroundTask
 from app.acceso import filtrar_empresas_visibles, obtener_empresa_visible
 from app.almacenamiento import AlmacenamientoError, leer_documento
 from app.cpe import (
-    CLAVE_CADENA, CLAVE_PAUSA, MAX_ADJUNTO, AdjuntoInvalido, archivo_suelto, avance_del_mes, descargar_a_pedido,
+    CLAVE_CADENA, MAX_ADJUNTO, AdjuntoInvalido, archivo_suelto, avance_del_mes, descargar_a_pedido,
     detalle_de, es_adjunto, es_reporte, estado_zip_anual, guardar_adjunto, pedir_lo_que_falta, pedir_zip_periodos,
-    periodos_entre, texto_rango, puede_adjuntar, quitar_adjunto, resumen_csv, resumen_por_ruc, sincronizar_lista, zip_del_mes, tipos_de_archivo,
+    periodos_entre, texto_rango, actividad_por_ruc, estado_zip_masivo, pedir_zip_masivo, puede_adjuntar, quitar_adjunto, resumen_csv, resumen_por_ruc, sincronizar_lista, zip_del_mes, tipos_de_archivo,
 )
 from app.cpe_sunat import ErrorIngreso
 from app.database import get_db
@@ -31,6 +31,7 @@ from app.hora_peru import hoy_peru
 from app.models import CpeComprobante, Empresa, LiquidacionEmpresa, Usuario
 from app.schemas import (
     CpeArchivoItem, CpeAvance, CpeComprobanteItem, CpeListaRespuesta, CpePanelEmpresa, CpePanelRespuesta, CpeZipAnual,
+    CpeZipMasivo,
 )
 
 router = APIRouter(prefix="/empresas/{empresa_id}/comprobantes", tags=["comprobantes"])
@@ -203,7 +204,7 @@ def bajar_zip_del_anio(empresa_id: str, usuario: Usuario = Depends(get_usuario_a
     ruta = estado.get("ruta") or ""
     if estado.get("estado") != "listo" or not os.path.exists(ruta):
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND,
-                            detail="El ZIP del año ya no está disponible: vuelve a pedirlo")
+                            detail="El ZIP ya no está disponible: vuelve a pedirlo")
     return FileResponse(ruta, media_type="application/zip", filename=estado.get("nombre") or os.path.basename(ruta),
                         headers={"Cache-Control": "no-store"})
 
@@ -332,32 +333,78 @@ def quitar(empresa_id: str, comprobante_id: str, usuario: Usuario = Depends(get_
 panel = APIRouter(prefix="/comprobantes", tags=["comprobantes"])
 
 
-@panel.get("/resumen", response_model=CpePanelRespuesta)
-def resumen_del_mes(periodo: str = Query(..., description="AAAA-MM"), usuario: Usuario = Depends(get_usuario_actual),
-                    db: Session = Depends(get_db)):
-    """Las empresas que ve el usuario con la situacion de sus comprobantes del mes. Solo lee.
-    Solo las que tienen la Liquidacion en vivo activada: el modulo es parte de ella."""
-    from app.queue_conn import redis_conn
-
-    _periodo(periodo)
-    empresas = (
+def _empresas_del_panel(db: Session, usuario: Usuario) -> list[Empresa]:
+    """Las que ve el usuario con la Liquidacion en vivo activada: el modulo es parte de ella."""
+    return (
         filtrar_empresas_visibles(db.query(Empresa), usuario)
         .join(LiquidacionEmpresa, LiquidacionEmpresa.empresa_id == Empresa.id)
         .filter(Empresa.activo.is_(True), LiquidacionEmpresa.activa.is_(True))
         .order_by(Empresa.razon_social)
         .all()
     )
+
+
+@panel.get("/resumen", response_model=CpePanelRespuesta)
+def resumen_del_mes(periodo: str = Query(..., description="AAAA-MM"), usuario: Usuario = Depends(get_usuario_actual),
+                    db: Session = Depends(get_db)):
+    """Las empresas que ve el usuario con la situacion de sus comprobantes del mes y que esta haciendo
+    el robot con cada una ahora (actividad). Solo lee."""
+    from app.queue_conn import redis_conn
+
+    _periodo(periodo)
+    empresas = _empresas_del_panel(db, usuario)
     validadas = [e for e in empresas if e.clave_sol_validada_en]
-    cifras = resumen_por_ruc(db, sorted({e.ruc for e in validadas}), periodo)
-    pausados = {e.ruc for e in validadas if redis_conn.exists(CLAVE_PAUSA.format(ruc=e.ruc))}
+    rucs = sorted({e.ruc for e in validadas})
+    cifras = resumen_por_ruc(db, rucs, periodo)
+    actividad = actividad_por_ruc(db, rucs, periodo)
+    pausados = {r for r, a in actividad.items() if a["actividad"] == "pausa"}
     return CpePanelRespuesta(
         periodo=periodo,
         bajando=bool(redis_conn.exists(CLAVE_CADENA)),
         empresas=[
             CpePanelEmpresa(
                 empresa_id=e.id, ruc=e.ruc, razon_social=e.razon_social, clave_validada=bool(e.clave_sol_validada_en),
-                sin_ingreso=e.ruc in pausados, **(cifras.get(e.ruc, {}) if e.clave_sol_validada_en else {}),
+                sin_ingreso=e.ruc in pausados,
+                **({**cifras.get(e.ruc, {}), **actividad.get(e.ruc, {})} if e.clave_sol_validada_en else {}),
             )
             for e in empresas
         ],
     )
+
+
+@panel.post("/zip-masivo", response_model=CpeZipMasivo)
+def pedir_zip_de_todas(
+    anio: int | None = Query(None, description="AAAA: el año completo"),
+    periodo: str | None = Query(None, description="AAAA-MM: un mes"),
+    desde: str | None = Query(None, description="AAAA-MM: primer mes de un rango"),
+    hasta: str | None = Query(None, description="AAAA-MM: ultimo mes de un rango"),
+    libro: str | None = Query(None, pattern=LIBRO),
+    archivos: str = Query("pdf,xml", description="pdf, xml y/o cdr separados por coma"),
+    resumen: bool = Query(True, description="con un resumen.csv por empresa"),
+    usuario: Usuario = Depends(get_usuario_actual),
+    db: Session = Depends(get_db),
+):
+    """Un ZIP con lo ya bajado de todas las empresas del panel (una carpeta por empresa), armado en segundo plano."""
+    desde, hasta = _rango(periodo, anio, desde, hasta)
+    _meses(desde, hasta)
+    tipos = _tipos(archivos)
+    empresas = [(e.ruc, e.razon_social) for e in _empresas_del_panel(db, usuario) if e.clave_sol_validada_en]
+    if not empresas:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="No hay empresas con comprobantes para descargar")
+    return CpeZipMasivo(**pedir_zip_masivo(db, usuario.id, empresas, desde, hasta, libro, tipos, resumen))
+
+
+@panel.get("/zip-masivo", response_model=CpeZipMasivo | None)
+def estado_zip_de_todas(usuario: Usuario = Depends(get_usuario_actual)):
+    estado = estado_zip_masivo(usuario.id)
+    return CpeZipMasivo(**estado) if estado else None
+
+
+@panel.get("/zip-masivo/archivo")
+def bajar_zip_de_todas(usuario: Usuario = Depends(get_usuario_actual)):
+    estado = estado_zip_masivo(usuario.id) or {}
+    ruta = estado.get("ruta") or ""
+    if estado.get("estado") != "listo" or not os.path.exists(ruta):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="El ZIP ya no está disponible: vuelve a pedirlo")
+    return FileResponse(ruta, media_type="application/zip", filename=estado.get("nombre") or os.path.basename(ruta),
+                        headers={"Cache-Control": "no-store"})

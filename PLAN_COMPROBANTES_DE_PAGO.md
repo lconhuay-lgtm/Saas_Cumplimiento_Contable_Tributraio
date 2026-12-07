@@ -347,3 +347,11 @@ Pantalla **Comprobantes de pago** (`/empresas/{id}/comprobantes`), con el estilo
   meses desde-hasta (hasta 24, una carpeta por mes) o un año, sin cambiar el mes de la pantalla. Varios meses y
   el año se arman en segundo plano con `armar_zip_periodos` (`armar_zip_anual` queda para trabajos ya encolados);
   `/resumen` y `POST /zip-anual` aceptan `desde`/`hasta`. Cualquier combinación de PDF, XML y CDR.
+- **Panel en vivo, descarga masiva y aviso global (07/12/2026):** el panel del módulo muestra por empresa qué hace
+  el robot ahora (`actividad`: trabajando / en cola / pausa, con la clave Redis `cpe:trabajando` que pone la
+  cadena), el mes queda fijo arriba al bajar por la lista y se actualiza solo (15 s si hay movimiento). "Descarga
+  masiva" arma en segundo plano un ZIP con lo ya traído de todas las empresas del panel con clave validada, una
+  carpeta por empresa (`armar_zip_masivo`, `/comprobantes/zip-masivo`, estado por usuario 24 h). Los ZIP en segundo
+  plano se siguen desde `TrabajosContext`: salen en "trabajos en curso" del menú y, al terminar, un aviso abajo a la
+  derecha con el botón para descargarlo, en cualquier pantalla. La barra de avance de la empresa se pliega (clic
+  para ver las etapas). La ventana Descargar pasó a `components/VentanaDescarga.js`.

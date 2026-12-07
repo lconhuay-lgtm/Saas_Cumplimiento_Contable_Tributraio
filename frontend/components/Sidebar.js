@@ -255,7 +255,8 @@ export default function Sidebar() {
             {trabajosActivos.length} trabajo{trabajosActivos.length === 1 ? "" : "s"} en curso
           </p>
           {trabajosActivos.map((t) => {
-            const { etiqueta, porcentaje } = infoEtapa(t.tipo, t.etapa);
+            // Los ZIP de comprobantes traen su propio avance (comprobantes armados de cuantos).
+            const { etiqueta, porcentaje } = t.etiqueta ? t : infoEtapa(t.tipo, t.etapa);
             return (
               <div key={`${t.tipo}:${t.empresaId}`} className="space-y-1">
                 <div className="flex items-center gap-1.5 text-[11px] text-slate-300">

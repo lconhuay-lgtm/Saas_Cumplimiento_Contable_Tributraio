@@ -45,6 +45,8 @@ export const TITULO_TIPO_TRABAJO = {
   ficha: "Generando Ficha RUC",
   reporte: "Solicitando Reporte Tributario",
   consulta: "Consultando el buzon",
+  zip: "Preparando ZIP de comprobantes",
+  zip_masivo: "Preparando ZIP de todas las empresas",
 };
 
 export function infoEtapa(tipo, etapa) {

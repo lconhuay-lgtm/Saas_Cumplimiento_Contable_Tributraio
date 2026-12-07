@@ -11,6 +11,27 @@ import { createContext, useCallback, useContext, useEffect, useRef, useState } f
 import { api, getToken } from "../lib/api";
 import { formatoResumenFinal } from "../components/BotonConsultarTodas";
 import InfoDialog from "../components/InfoDialog";
+import AvisosZip from "../components/AvisosZip";
+import { rangoDelZip } from "../lib/comprobantes";
+
+// ZIP de comprobantes que se arman en segundo plano (varios meses, un año o
+// todas las empresas): se siguen desde aca para avisar cuando esten listos
+// aunque el usuario cierre la ventana o cambie de pantalla. Se guardan en
+// localStorage para seguir despues de recargar la pagina.
+const CLAVE_ZIPS = "zips_comprobantes_en_curso";
+
+function leerZipsGuardados() {
+  try {
+    const lista = JSON.parse(window.localStorage.getItem(CLAVE_ZIPS) || "[]");
+    return Array.isArray(lista) ? lista.filter((z) => z && z.tipo && z.id) : [];
+  } catch {
+    return [];
+  }
+}
+
+function consultarZip(z) {
+  return z.tipo === "zip_masivo" ? api.estadoZipMasivoComprobantes() : api.estadoZipAnualComprobantes(z.id);
+}
 
 const TrabajosContext = createContext(null);
 
@@ -74,6 +95,34 @@ export function TrabajosProvider({ children }) {
     if (estadoMasiva) masivaEnCursoAnteriorRef.current = estadoMasiva.en_curso;
   }, [estadoMasiva]);
 
+  const [zips, setZips] = useState([]);
+  const [avisosZip, setAvisosZip] = useState([]);
+  const zipsCargados = useRef(false);
+
+  useEffect(() => {
+    setZips(leerZipsGuardados());
+    zipsCargados.current = true;
+  }, []);
+
+  useEffect(() => {
+    if (!zipsCargados.current) return;
+    try {
+      window.localStorage.setItem(CLAVE_ZIPS, JSON.stringify(zips));
+    } catch {
+      // sin almacenamiento solo se pierde el seguimiento al recargar
+    }
+  }, [zips]);
+
+  /** Sigue un ZIP que se arma en el servidor: {tipo: "zip" | "zip_masivo", id, nombre}. */
+  const seguirZip = useCallback((zip) => {
+    setZips((prev) => (prev.some((z) => z.tipo === zip.tipo && z.id === zip.id) ? prev : [...prev, zip]));
+    setAvisosZip((prev) => prev.filter((a) => !(a.tipo === zip.tipo && a.id === zip.id)));
+  }, []);
+
+  const cerrarAvisoZip = useCallback((aviso) => {
+    setAvisosZip((prev) => prev.filter((a) => a !== aviso));
+  }, []);
+
   const actualizar = useCallback((tipo, empresaId, datos) => {
     setTrabajos((prev) => ({ ...prev, [clave(tipo, empresaId)]: { tipo, empresaId, ...datos } }));
   }, []);
@@ -86,6 +135,41 @@ export function TrabajosProvider({ children }) {
       return copia;
     });
   }, []);
+
+  useEffect(() => {
+    if (!zips.length || !getToken()) return undefined;
+    let cancelado = false;
+    async function revisar() {
+      for (const z of zips) {
+        let estado;
+        try {
+          estado = await consultarZip(z);
+        } catch {
+          continue; // un poll fallido no corta el seguimiento
+        }
+        if (cancelado) return;
+        if (estado && ["en_cola", "armando"].includes(estado.estado)) {
+          const porcentaje = estado.total ? Math.min(99, Math.floor((estado.hechos * 100) / estado.total)) : 3;
+          actualizar(z.tipo, z.id, {
+            empresaNombre: z.nombre,
+            estado: "en_curso",
+            etiqueta: estado.estado === "en_cola" ? "En cola..." : `${porcentaje} % · ZIP ${rangoDelZip(estado)}`,
+            porcentaje: Math.max(porcentaje, 3),
+          });
+          continue;
+        }
+        quitar(z.tipo, z.id);
+        setZips((prev) => prev.filter((x) => !(x.tipo === z.tipo && x.id === z.id)));
+        if (estado) setAvisosZip((prev) => [...prev, { ...z, zip: estado }]);
+      }
+    }
+    revisar();
+    const intervalo = setInterval(revisar, 4000);
+    return () => {
+      cancelado = true;
+      clearInterval(intervalo);
+    };
+  }, [zips, actualizar, quitar]);
 
   // Polea el job cada 3s (200 intentos = 10 min, igual al job_timeout del
   // servidor) y va guardando la etapa en el estado global. Vive en este
@@ -125,11 +209,12 @@ export function TrabajosProvider({ children }) {
   );
 
   return (
-    <TrabajosContext.Provider value={{ trabajos, trabajosActivos, iniciarTrabajo, quitar, estadoMasiva }}>
+    <TrabajosContext.Provider value={{ trabajos, trabajosActivos, iniciarTrabajo, quitar, estadoMasiva, seguirZip }}>
       {children}
       {/* Vive aca (no en empresas/page.js ni dashboard/page.js) para que se
           vea sin importar en que pantalla este el usuario cuando la tanda
           termina -- ver el comentario de estadoMasiva mas arriba. */}
+      <AvisosZip avisos={avisosZip} onCerrar={cerrarAvisoZip} />
       {resumenMasivo && (
         <InfoDialog
           titulo={resumenMasivo.titulo}

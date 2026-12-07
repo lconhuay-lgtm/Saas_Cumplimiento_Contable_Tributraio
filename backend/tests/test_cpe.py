@@ -526,6 +526,20 @@ def test_panel_del_modulo_comprobantes(client, db_session, disco, monkeypatch):
     # F001 listo; boleta y nota de boleta a pedido; F002 no esta en SUNAT; la LC por bajar.
     assert (fila["total"], fila["listos"], fila["a_pedido"], fila["sin_sunat"], fila["por_bajar"]) == (7, 1, 2, 1, 1)
     assert fila["sin_sustento"] == 2
+    # Que esta haciendo el robot con cada empresa ahora.
+    assert (fila["actividad"], fila["masivo_estado"]) == (None, None)
+    redis_conn.set(cpe.CLAVE_CADENA, "1")
+    redis_conn.sadd(cpe.CLAVE_MASIVOS, f"{RUC}:2026-11")
+    actividad = lambda: client.get("/comprobantes/resumen?periodo=2026-11", headers=ha).json()["empresas"][0]
+    assert (actividad()["actividad"], actividad()["masivo_estado"]) == ("en_cola", "en_cola")  # la LC por bajar
+    redis_conn.set(cpe.CLAVE_TRABAJANDO, RUC)
+    redis_conn.set(cpe.CLAVE_PEDIDO.format(ruc=RUC, periodo="2026-11"), "123")
+    assert (actividad()["actividad"], actividad()["masivo_estado"]) == ("trabajando", "preparando")
+    redis_conn.set(cpe.CLAVE_PAUSA.format(ruc=RUC), "1")
+    assert actividad()["actividad"] == "pausa" and actividad()["sin_ingreso"] is True
+    redis_conn.delete(cpe.CLAVE_CADENA)
+    redis_conn.delete(cpe.CLAVE_PAUSA.format(ruc=RUC))
+    assert actividad()["actividad"] is None  # sin cadena no hay nadie trabajando
 
     # Otro estudio con el mismo RUC y la clave sin validar: ve la empresa, pero sin cifras.
     (otra,) = client.get("/comprobantes/resumen?periodo=2026-11", headers=hb).json()["empresas"]
@@ -1076,3 +1090,48 @@ def test_zip_de_un_rango_de_meses(client, db_session, disco, monkeypatch):
         nombres = z.namelist()
     assert "2026-10/Ventas/c.xml" in nombres and "2026-11/Compras/c.xml" in nombres
     assert "resumen.csv" not in nombres and not any(n.endswith(".pdf") for n in nombres)
+
+
+def test_zip_de_todas_las_empresas(client, db_session, disco, monkeypatch):
+    a, ha = _empresa(client, db_session)
+    b = _crear_empresa(client, ha, "20600000001")
+    c = _crear_empresa(client, ha, "20600000002")  # sin clave validada: no entra
+    _validar(db_session, b)
+    _activar_liquidacion(db_session, a, b, c)
+    _cargar_sire(db_session, a)
+    db_session.commit()
+    client.get(f"/empresas/{a}/comprobantes?periodo=2026-11", headers=ha)
+    _bajar_todo(db_session)
+    assert client.get("/comprobantes/zip-masivo", headers=ha).json() is None
+    assert client.get("/comprobantes/zip-masivo/archivo", headers=ha).status_code == 404
+    assert client.post("/comprobantes/zip-masivo", headers=ha).status_code == 422
+    assert client.post("/comprobantes/zip-masivo?desde=2026-11&hasta=2026-10", headers=ha).status_code == 422
+
+    r = client.post("/comprobantes/zip-masivo?periodo=2026-11&archivos=xml,pdf", headers=ha)
+    assert r.status_code == 200, r.text
+    assert (r.json()["empresas"], r.json()["estado"], r.json()["total"]) == (2, "en_cola", 7)
+    assert "rucs" not in r.json() and "ruta" not in r.json()
+    job = cola_comprobantes.jobs[0]
+    assert job.func_name == "app.cpe.armar_zip_masivo"
+    # El mismo pedido otra vez no encola otro.
+    antes = cola_comprobantes.count
+    client.post("/comprobantes/zip-masivo?periodo=2026-11&archivos=xml,pdf", headers=ha)
+    assert cola_comprobantes.count == antes
+
+    monkeypatch.setattr(cpe, "SessionLocal", sessionmaker(bind=db_session.get_bind(), autoflush=False))
+    hecho = cpe.armar_zip_masivo(*job.args)
+    assert hecho["estado"] == "listo" and (hecho["empresas_hechas"], hecho["empresas_con_archivos"]) == (2, 1)
+    assert hecho["nombre"] == "Comprobantes de todas las empresas 2026-11.zip"
+    estado = client.get("/comprobantes/zip-masivo", headers=ha).json()
+    assert estado["estado"] == "listo" and estado["archivos"] == hecho["archivos"]
+    r = client.get("/comprobantes/zip-masivo/archivo", headers=ha)
+    assert r.status_code == 200
+    carpeta = cpe.carpeta_de_empresa(RUC, db_session.get(Empresa, a).razon_social)
+    with zipfile.ZipFile(io.BytesIO(r.content)) as z:
+        nombres = z.namelist()
+    assert f"{carpeta}/Ventas/c.xml" in nombres and f"{carpeta}/Compras/c.pdf" in nombres
+    assert f"{carpeta}/resumen.csv" in nombres and all(n.startswith(f"{carpeta}/") for n in nombres)
+    # Otro usuario no ve ese ZIP.
+    _, hb = _empresa(client, db_session, "b@example.com", "Estudio B", validar=False)
+    assert client.get("/comprobantes/zip-masivo", headers=hb).json() is None
+    assert cpe.carpeta_de_empresa("20100000001", "A/B: C*D?  S.A.C.") == "20100000001 A B C D S.A.C"

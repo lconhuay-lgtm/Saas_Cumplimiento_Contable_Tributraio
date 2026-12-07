@@ -1607,6 +1607,13 @@ class CpeZipAnual(BaseModel):
     error: str | None = None
 
 
+class CpeZipMasivo(CpeZipAnual):
+    """Estado del ZIP de todas las empresas del panel (cpe.armar_zip_masivo)."""
+    empresas: int = 0
+    empresas_hechas: int = 0
+    empresas_con_archivos: int | None = None
+
+
 class CpePanelEmpresa(BaseModel):
     """Una empresa en el panel del modulo Comprobantes (cpe.resumen_por_ruc)."""
     empresa_id: str
@@ -1620,6 +1627,8 @@ class CpePanelEmpresa(BaseModel):
     sin_sunat: int = 0
     sin_sustento: int = 0  # manuales (DAM, tickets, papel...) sin PDF adjunto
     sin_ingreso: bool = False
+    actividad: str | None = None  # trabajando | en_cola | pausa (cpe.actividad_por_ruc)
+    masivo_estado: str | None = None  # pedido masivo de boletas del mes: en_cola | preparando
 
 
 class CpePanelRespuesta(BaseModel):

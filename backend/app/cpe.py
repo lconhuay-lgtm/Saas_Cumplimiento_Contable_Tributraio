@@ -34,6 +34,7 @@ import hashlib
 import io
 import logging
 import os
+import re
 import time
 import zipfile
 from calendar import monthrange
@@ -70,6 +71,7 @@ PAUSA_ENTRE_COMPROBANTES_SEG = 0.3
 # A pedido (desde la pantalla) se reintenta menos, para responder en segundos.
 INTENTOS_A_PEDIDO = 5
 CLAVE_CADENA = "cpe:cadena"
+CLAVE_TRABAJANDO = "cpe:trabajando"  # RUC que la cadena esta bajando ahora (para el panel)
 CLAVE_PAUSA = "cpe:pausa:{ruc}"  # RUC que no pudo entrar: se salta unas horas
 PAUSA_SIN_INGRESO_SEG = 6 * 60 * 60
 # La cadena puede esperar en la cola detras de los robots: su marca dura horas
@@ -499,6 +501,7 @@ def procesar_ruc(db: Session, ruc: str, hasta: float) -> dict:
         return caidos.get(emisor, 0) >= 2 or bool(redis_conn.exists(CLAVE_CAIDO.format(emisor=emisor)))
 
     revisados, terminado = 0, False
+    redis_conn.set(CLAVE_TRABAJANDO, ruc, ex=PRESUPUESTO_SEG + 5 * 60)
     try:
         cliente = cliente_del_ruc(db, ruc)
         while time.time() < hasta:
@@ -672,6 +675,7 @@ def procesar_pendientes() -> dict:
         redis_conn.delete(CLAVE_CADENA)
         raise
     finally:
+        redis_conn.delete(CLAVE_TRABAJANDO)
         db.close()
     if queda:
         redis_conn.set(CLAVE_CADENA, "1", ex=VIDA_CADENA_SEG)
@@ -817,6 +821,7 @@ def _procesar_masivos(db: Session, hasta: float) -> dict:
         ruc, _, periodo = entrada.partition(":")
         if redis_conn.exists(CLAVE_PAUSA.format(ruc=ruc)):
             continue
+        redis_conn.set(CLAVE_TRABAJANDO, ruc, ex=PRESUPUESTO_SEG + 5 * 60)
         try:
             if ruc not in clientes:
                 clientes[ruc] = cliente_del_ruc(db, ruc)
@@ -1150,12 +1155,24 @@ def zip_de_periodos(db: Session, ruc: str, periodos: list[str], libro: str | Non
     avance(hechos) se llama cada tanto. Devuelve cuantos archivos de
     comprobantes puso (sin contar el resumen).
     """
-    por_mes = len(periodos) > 1
-    puestos: dict[str, str] = {}  # ruta -> sha256
-    filas = [CABECERA_RESUMEN]
-    hechos = 0
+    with zipfile.ZipFile(destino, "w", zipfile.ZIP_DEFLATED) as z:
+        archivos, hechos = _volcar_ruc(z, {}, db, ruc, periodos, libro, tipos, resumen, "", avance, 0)
+    if avance:
+        avance(hechos)
+    return archivos
 
-    def poner(z, ruta: str, contenido: bytes):
+
+def _volcar_ruc(z: zipfile.ZipFile, puestos: dict[str, str], db: Session, ruc: str, periodos: list[str],
+                libro: str | None, tipos: tuple[str, ...], resumen: bool, prefijo: str, avance, hechos: int) -> tuple[int, int]:
+    """
+    Pone en el ZIP abierto los archivos de un RUC bajo `prefijo` (y su
+    resumen.csv). Devuelve (archivos puestos, comprobantes recorridos en total).
+    """
+    por_mes = len(periodos) > 1
+    antes = len(puestos)
+    filas = [CABECERA_RESUMEN]
+
+    def poner(ruta: str, contenido: bytes):
         firma = hashlib.sha256(contenido).hexdigest()
         base, ext = os.path.splitext(ruta)
         n = 1
@@ -1167,42 +1184,40 @@ def zip_de_periodos(db: Session, ruc: str, periodos: list[str], libro: str | Non
         puestos[ruta] = firma
         z.writestr(ruta, contenido)
 
-    with zipfile.ZipFile(destino, "w", zipfile.ZIP_DEFLATED) as z:
-        for periodo in periodos:
-            for c in _del_periodo(db, ruc, periodo, libro):
-                carpeta = CARPETAS.get(c.libro, c.libro)
-                if por_mes:
-                    carpeta = f"{periodo}/{carpeta}"
-                estados = _estados_archivos(c)
-                for a in c.archivos:
-                    if a.tipo not in tipos or a.estado != "ok" or not a.referencia:
-                        continue
-                    try:
-                        datos = leer_documento(a.referencia)
-                    except AlmacenamientoError:
-                        estados[a.tipo] = "error"
-                        continue
-                    try:
-                        with zipfile.ZipFile(io.BytesIO(datos)) as interno:
-                            for nombre in interno.namelist():
-                                es_cdr = os.path.basename(nombre).upper().startswith("R-")
-                                if nombre.endswith("/") or (es_cdr and "cdr" not in tipos):
-                                    continue  # el ZIP del XML trae tambien el CDR
-                                poner(z, f"{carpeta}/{os.path.basename(nombre)}", interno.read(nombre))
-                    except zipfile.BadZipFile:
-                        poner(z, f"{carpeta}/{os.path.basename(a.nombre or a.referencia)}", datos)
-                filas.append(_fila_resumen(c, estados))
-                hechos += 1
-                if avance and hechos % 200 == 0:
-                    avance(hechos)
+    for periodo in periodos:
+        for c in _del_periodo(db, ruc, periodo, libro):
+            carpeta = CARPETAS.get(c.libro, c.libro)
             if por_mes:
-                db.expunge_all()  # un año de QORI son decenas de miles de filas: no se guardan en la sesion
-        archivos = len(puestos)
-        if archivos and resumen:
-            z.writestr("resumen.csv", _csv(filas))
-    if avance:
-        avance(hechos)
-    return archivos
+                carpeta = f"{periodo}/{carpeta}"
+            carpeta = f"{prefijo}{carpeta}"
+            estados = _estados_archivos(c)
+            for a in c.archivos:
+                if a.tipo not in tipos or a.estado != "ok" or not a.referencia:
+                    continue
+                try:
+                    datos = leer_documento(a.referencia)
+                except AlmacenamientoError:
+                    estados[a.tipo] = "error"
+                    continue
+                try:
+                    with zipfile.ZipFile(io.BytesIO(datos)) as interno:
+                        for nombre in interno.namelist():
+                            es_cdr = os.path.basename(nombre).upper().startswith("R-")
+                            if nombre.endswith("/") or (es_cdr and "cdr" not in tipos):
+                                continue  # el ZIP del XML trae tambien el CDR
+                            poner(f"{carpeta}/{os.path.basename(nombre)}", interno.read(nombre))
+                except zipfile.BadZipFile:
+                    poner(f"{carpeta}/{os.path.basename(a.nombre or a.referencia)}", datos)
+            filas.append(_fila_resumen(c, estados))
+            hechos += 1
+            if avance and hechos % 200 == 0:
+                avance(hechos)
+        if por_mes or prefijo:
+            db.expunge_all()  # un año de QORI son decenas de miles de filas: no se guardan en la sesion
+    archivos = len(puestos) - antes
+    if archivos and resumen:
+        z.writestr(f"{prefijo}resumen.csv", _csv(filas))
+    return archivos, hechos
 
 
 # ---------------------------------------------------------------- ZIP de varios meses o del año (en segundo plano)
@@ -1362,6 +1377,117 @@ def armar_zip_periodos(empresa_id: str, ruc: str, desde: str, hasta: str, libro:
     return {k: v for k, v in estado.items() if k != "ruta"}
 
 
+# ---------------------------------------------------------------- ZIP de todas las empresas (modulo Comprobantes)
+
+CLAVE_ZIP_MASIVO = "cpe:zip_masivo:{usuario_id}"  # JSON con el estado del ultimo ZIP de todas sus empresas
+_RARO_EN_CARPETA = re.compile(r"[^\w .,&()-]+")
+
+
+def estado_zip_masivo(usuario_id: str) -> dict | None:
+    import json
+
+    from app.queue_conn import redis_conn
+
+    valor = redis_conn.get(CLAVE_ZIP_MASIVO.format(usuario_id=usuario_id))
+    return json.loads(valor) if valor else None
+
+
+def _anotar_zip_masivo(usuario_id: str, estado: dict) -> None:
+    import json
+
+    from app.queue_conn import redis_conn
+
+    redis_conn.set(CLAVE_ZIP_MASIVO.format(usuario_id=usuario_id), json.dumps(estado), ex=VIDA_ZIP_ANUAL_SEG)
+
+
+def carpeta_de_empresa(ruc: str, razon_social: str) -> str:
+    """"20100000001 EMPRESA DEMO SAC": sin caracteres que Windows no acepta en una carpeta."""
+    nombre = " ".join(_RARO_EN_CARPETA.sub(" ", razon_social or "").split()).strip(" .")[:60].strip(" .")
+    return f"{ruc} {nombre}".strip()
+
+
+def pedir_zip_masivo(db: Session, usuario_id: str, empresas: list[tuple[str, str]], desde: str, hasta: str,
+                     libro: str | None, tipos: tuple[str, ...], resumen: bool = True) -> dict:
+    """
+    Encola el ZIP con lo ya bajado de todas esas empresas ((ruc, razon social),
+    una carpeta por empresa) en esos meses. Si ya hay uno igual armandose o listo, lo devuelve.
+    """
+    from app.queue_conn import cola_comprobantes
+
+    periodos = periodos_entre(desde, hasta)
+    hasta = periodos[-1]
+    unicas = sorted({ruc: nombre for ruc, nombre in empresas}.items(), key=lambda e: e[1])
+    rucs = [r for r, _ in unicas]
+    actual = estado_zip_masivo(usuario_id)
+    pedido = {"desde": desde, "hasta": hasta, "libro": libro or "", "tipos": ",".join(tipos), "resumen": resumen,
+              "rucs": ",".join(rucs)}
+    if actual and {k: actual.get(k) for k in pedido} == pedido and actual["estado"] in ("en_cola", "armando", "listo"):
+        if actual["estado"] != "listo" or os.path.exists(actual.get("ruta") or ""):
+            return actual
+    total = db.query(CpeComprobante).filter(CpeComprobante.ruc.in_(rucs), CpeComprobante.periodo.in_(periodos))
+    if libro:
+        total = total.filter(CpeComprobante.libro == libro)
+    estado = {**pedido, "anio": int(desde[:4]), "empresas": len(unicas), "estado": "en_cola", "hechos": 0,
+              "total": total.count(), "creado": _ahora().isoformat()}
+    _anotar_zip_masivo(usuario_id, estado)
+    cola_comprobantes.enqueue(armar_zip_masivo, usuario_id, [list(e) for e in unicas], desde, hasta, libro,
+                              pedido["tipos"], resumen, job_timeout=3 * 60 * 60, at_front=True)
+    return estado
+
+
+def armar_zip_masivo(usuario_id: str, empresas: list[list[str]], desde: str, hasta: str, libro: str | None,
+                     tipos: str, resumen: bool = True) -> dict:
+    """Trabajo en segundo plano: un ZIP con una carpeta por empresa (y por mes si son varios)."""
+    import uuid
+
+    elegidos = tipos_de_archivo(tipos)
+    rango = texto_rango(desde, hasta)
+    estado = estado_zip_masivo(usuario_id) or {"desde": desde, "hasta": hasta, "anio": int(desde[:4]), "libro": libro or "",
+                                                "tipos": ",".join(elegidos), "resumen": resumen, "total": 0,
+                                                "empresas": len(empresas)}
+    carpeta = carpeta_exportaciones()
+    _limpiar_exportaciones(carpeta)
+    ruta = os.path.join(carpeta, f"cpe-todas-{desde}-{hasta}-{uuid.uuid4().hex}.zip")
+    estado.update(estado="armando", hechos=0, empresas_hechas=0)
+    _anotar_zip_masivo(usuario_id, estado)
+
+    def avance(hechos: int):
+        estado["hechos"] = hechos
+        _anotar_zip_masivo(usuario_id, estado)
+
+    periodos = periodos_entre(desde, hasta)
+    db = SessionLocal()
+    archivos, hechos, con_archivos = 0, 0, 0
+    try:
+        with open(ruta, "wb") as destino, zipfile.ZipFile(destino, "w", zipfile.ZIP_DEFLATED) as z:
+            puestos: dict[str, str] = {}
+            for i, (ruc, nombre) in enumerate(empresas, 1):
+                n, hechos = _volcar_ruc(z, puestos, db, ruc, periodos, libro, elegidos, resumen,
+                                        f"{carpeta_de_empresa(ruc, nombre)}/", avance, hechos)
+                archivos += n
+                con_archivos += int(n > 0)
+                estado["empresas_hechas"] = i
+                avance(hechos)
+    except Exception as e:
+        logger.exception(f"ZIP de todas las empresas ({rango}) de {usuario_id}: falló")
+        if os.path.exists(ruta):
+            os.remove(ruta)
+        estado.update(estado="error", error=str(e)[:300])
+        _anotar_zip_masivo(usuario_id, estado)
+        raise
+    finally:
+        db.close()
+    if not archivos:
+        os.remove(ruta)
+        estado.update(estado="vacio")
+    else:
+        parte = {"RVIE": " ventas", "RCE": " compras"}.get(libro or "", "")
+        estado.update(estado="listo", ruta=ruta, archivos=archivos, tamano=os.path.getsize(ruta),
+                      empresas_con_archivos=con_archivos, nombre=f"Comprobantes de todas las empresas {rango}{parte}.zip")
+    _anotar_zip_masivo(usuario_id, estado)
+    return {k: v for k, v in estado.items() if k != "ruta"}
+
+
 def archivo_suelto(contenido: bytes, tipo: str) -> tuple[bytes, str] | None:
     """El PDF, el XML o el CDR que viene dentro del ZIP de SUNAT: (contenido, nombre)."""
     try:
@@ -1437,6 +1563,42 @@ def resumen_por_ruc(db: Session, rucs: list[str], periodo: str) -> dict[str, dic
     for ruc, n in con_adjunto.items():
         resultado[ruc]["sin_sustento"] -= n
         resultado[ruc]["listos"] += n
+    return resultado
+
+
+def actividad_por_ruc(db: Session, rucs: list[str], periodo: str) -> dict[str, dict]:
+    """
+    Panel: que esta pasando ahora con cada RUC. actividad: "trabajando" (la
+    cadena lo esta bajando), "en_cola" (la cadena esta viva y tiene algo por
+    bajar o un pedido masivo), "pausa" (SUNAT no dejo entrar) o None; y el
+    estado del pedido masivo de boletas del mes.
+    """
+    from app.queue_conn import redis_conn
+
+    if not rucs:
+        return {}
+    cadena = bool(redis_conn.exists(CLAVE_CADENA))
+    trabajando = _texto_redis(redis_conn.get(CLAVE_TRABAJANDO)) if cadena else ""
+    masivos = {_texto_redis(e) for e in redis_conn.smembers(CLAVE_MASIVOS)}
+    con_masivo = {e.partition(":")[0] for e in masivos}
+    con_pendientes = set()
+    if cadena:
+        con_pendientes = {r for (r,) in _pendientes(db, None).filter(CpeComprobante.ruc.in_(rucs))
+                          .with_entities(CpeComprobante.ruc).distinct()}
+    resultado = {}
+    for ruc in rucs:
+        if redis_conn.exists(CLAVE_PAUSA.format(ruc=ruc)):
+            actividad = "pausa"
+        elif ruc == trabajando:
+            actividad = "trabajando"
+        elif cadena and (ruc in con_pendientes or ruc in con_masivo):
+            actividad = "en_cola"
+        else:
+            actividad = None
+        masivo_estado = None
+        if f"{ruc}:{periodo}" in masivos:
+            masivo_estado = "preparando" if redis_conn.exists(CLAVE_PEDIDO.format(ruc=ruc, periodo=periodo)) else "en_cola"
+        resultado[ruc] = {"actividad": actividad, "masivo_estado": masivo_estado}
     return resultado
 
 

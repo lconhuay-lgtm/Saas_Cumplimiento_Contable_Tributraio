@@ -538,6 +538,13 @@ export const api = {
       { method: "POST" },
     ),
   estadoZipAnualComprobantes: (empresaId) => apiFetch(`/empresas/${empresaId}/comprobantes/zip-anual`),
+  /** ZIP de todas las empresas del panel (una carpeta por empresa), armado en segundo plano. */
+  pedirZipMasivoComprobantes: (rango, libro, archivos, resumen) =>
+    apiFetch(`/comprobantes/zip-masivo?${paramsPeriodo(rango)}&archivos=${archivos}&resumen=${resumen}${libro ? `&libro=${libro}` : ""}`, {
+      method: "POST",
+    }),
+  estadoZipMasivoComprobantes: () => apiFetch("/comprobantes/zip-masivo"),
+  zipMasivoComprobantes: (onProgreso) => blobConAvance("/comprobantes/zip-masivo/archivo", "No se pudo bajar el ZIP", onProgreso),
   zipAnualComprobantes: (empresaId, onProgreso) =>
     blobConAvance(`/empresas/${empresaId}/comprobantes/zip-anual/archivo`, "No se pudo bajar el ZIP", onProgreso),
 
