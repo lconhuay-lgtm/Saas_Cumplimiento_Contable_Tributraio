@@ -343,3 +343,7 @@ Pantalla **Comprobantes de pago** (`/empresas/{id}/comprobantes`), con el estilo
   y sus etapas (lista del SIRE, uno por uno, pedido masivo, lo que SUNAT no entrega). El reporte de la consulta
   anterior se guarda en PDF (Chromium de la imagen, `app/html_pdf.py`, ~1 s); los HTML de antes se convierten
   solos en la cadena de descargas.
+- **Cualquier periodo en Descargar (07/12/2026):** la ventana deja elegir un mes cualquiera (al momento), varios
+  meses desde-hasta (hasta 24, una carpeta por mes) o un año, sin cambiar el mes de la pantalla. Varios meses y
+  el año se arman en segundo plano con `armar_zip_periodos` (`armar_zip_anual` queda para trabajos ya encolados);
+  `/resumen` y `POST /zip-anual` aceptan `desde`/`hasta`. Cualquier combinación de PDF, XML y CDR.

@@ -962,6 +962,16 @@ def test_descarga_con_opciones_resumen_y_zip_del_anio(client, db_session, disco,
     assert "2026 ventas" in r.headers["content-disposition"]
     assert client.get(f"{base}/resumen", headers=ha).status_code == 422
     assert client.get(f"{base}/resumen?anio=1999", headers=ha).status_code == 422
+    # Un rango de meses (cualquier mes, no solo el de la pantalla).
+    r = client.get(f"{base}/resumen?desde=2026-10&hasta=2026-11&libro=RVIE", headers=ha)
+    assert len(r.content.decode("utf-8-sig").splitlines()) == 1 + 4 and "2026-10 a 2026-11 ventas" in r.headers["content-disposition"]
+    r = client.get(f"{base}/resumen?periodo=2026-10", headers=ha)
+    assert len(r.content.decode("utf-8-sig").splitlines()) == 1 + 1
+    for malo in ("desde=2026-11&hasta=2026-10", "desde=2026-10", "periodo=2026-10&anio=2026", "desde=2024-01&hasta=2026-11"):
+        assert client.get(f"{base}/resumen?{malo}", headers=ha).status_code == 422, malo
+    assert cpe.periodos_entre("2025-11", "2026-02") == ["2025-11", "2025-12", "2026-01", "2026-02"]
+    assert cpe.periodos_entre("2026-11", "2027-05", hoy=date(2026, 12, 7)) == ["2026-11", "2026-12"]
+    assert cpe.texto_rango("2026-01", "2026-12") == "2026" and cpe.texto_rango("2026-08", "2026-11") == "2026-08 a 2026-11"
 
     # El año: se encola adelante, se arma en segundo plano y queda para bajar.
     assert client.get(f"{base}/zip-anual", headers=ha).json() is None
@@ -971,7 +981,7 @@ def test_descarga_con_opciones_resumen_y_zip_del_anio(client, db_session, disco,
     assert r.status_code == 200, r.text
     assert (r.json()["estado"], r.json()["total"]) == ("en_cola", 4)
     assert cola_comprobantes.count == antes + 1
-    assert cola_comprobantes.jobs[0].func_name == "app.cpe.armar_zip_anual"  # adelante en la cola
+    assert cola_comprobantes.jobs[0].func_name == "app.cpe.armar_zip_periodos"  # adelante en la cola
     # Pedir lo mismo otra vez no encola otro.
     client.post(f"{base}/zip-anual?anio=2026&libro=RVIE&archivos=xml,pdf", headers=ha)
     assert cola_comprobantes.count == antes + 1
@@ -1037,3 +1047,32 @@ def test_chromium_de_la_imagen_pasa_el_reporte_a_pdf():
     detalle = cpe_anterior.leer_reporte(REPORTE_HTML) | {"estado": "Activo"}
     pdf = HTML_A_PDF_REAL(cpe_anterior.html_reporte(detalle, "FV11-1"))
     assert pdf and pdf.startswith(b"%PDF") and len(pdf) > 1000
+
+
+def test_zip_de_un_rango_de_meses(client, db_session, disco, monkeypatch):
+    a, ha = _empresa(client, db_session)
+    _cargar_sire(db_session, a)
+    _sire(db_session, a, "V9", periodo="2026-10", libro="RVIE", serie="F001", numero="250", doc_contraparte="20111111111")
+    db_session.commit()
+    base = f"/empresas/{a}/comprobantes"
+    client.get(f"{base}?periodo=2026-11", headers=ha)
+    client.get(f"{base}?periodo=2026-10", headers=ha)
+    _bajar_todo(db_session)
+    # Otro mes que el de la pantalla, al momento.
+    r = client.get(f"{base}/zip?periodo=2026-10&archivos=pdf", headers=ha)
+    assert r.status_code == 200 and "2026-10" in r.headers["content-disposition"]
+    # Varios meses: en segundo plano, con su rango en el estado y en el nombre.
+    r = client.post(f"{base}/zip-anual?desde=2026-10&hasta=2026-11&archivos=xml", headers=ha)
+    assert r.status_code == 200, r.text
+    assert (r.json()["desde"], r.json()["hasta"], r.json()["anio"], r.json()["total"]) == ("2026-10", "2026-11", 2026, 8)
+    assert cola_comprobantes.jobs[0].args[2:4] == ("2026-10", "2026-11")
+    assert client.post(f"{base}/zip-anual?desde=2026-11&hasta=2026-10", headers=ha).status_code == 422
+    assert client.post(f"{base}/zip-anual?anio=2026&desde=2026-10&hasta=2026-11", headers=ha).status_code == 422
+    monkeypatch.setattr(cpe, "SessionLocal", sessionmaker(bind=db_session.get_bind(), autoflush=False))
+    hecho = cpe.armar_zip_periodos(a, RUC, "2026-10", "2026-11", None, "xml", False)
+    assert hecho["estado"] == "listo" and hecho["nombre"] == f"Comprobantes {RUC} 2026-10 a 2026-11.zip"
+    r = client.get(f"{base}/zip-anual/archivo", headers=ha)
+    with zipfile.ZipFile(io.BytesIO(r.content)) as z:
+        nombres = z.namelist()
+    assert "2026-10/Ventas/c.xml" in nombres and "2026-11/Compras/c.xml" in nombres
+    assert "resumen.csv" not in nombres and not any(n.endswith(".pdf") for n in nombres)

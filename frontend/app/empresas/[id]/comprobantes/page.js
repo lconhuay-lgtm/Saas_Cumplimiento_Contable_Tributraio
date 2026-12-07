@@ -3,7 +3,7 @@ import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from "rea
 import Link from "next/link";
 import { useParams, useRouter, useSearchParams } from "next/navigation";
 import {
-  AlertTriangle, ArrowLeft, CalendarDays, CalendarRange, Check, CheckCircle2, ChevronLeft, ChevronRight, Circle, CloudDownload, Download,
+  AlertTriangle, ArrowLeft, Calendar, CalendarDays, CalendarRange, Check, CheckCircle2, ChevronLeft, ChevronRight, Circle, CloudDownload, Download,
   ExternalLink, FileArchive, FileCode2, FileSpreadsheet, FileText, Loader2, Lock, ShieldCheck, Upload, X,
 } from "lucide-react";
 import Sidebar from "../../../../components/Sidebar";
@@ -248,6 +248,34 @@ const ARCHIVOS_DESCARGA = [
 ];
 const NOMBRE_LIBRO = { "": "ventas y compras", RVIE: "ventas", RCE: "compras" };
 
+/** Mes AAAA-MM movido n meses (n puede ser negativo). */
+function moverMes(periodo, n) {
+  const total = Number(periodo.slice(0, 4)) * 12 + Number(periodo.slice(5, 7)) - 1 + n;
+  return `${Math.floor(total / 12)}-${String((total % 12) + 1).padStart(2, "0")}`;
+}
+
+function cuentaMeses(desde, hasta) {
+  return indiceMes(hasta) - indiceMes(desde) + 1;
+}
+
+function indiceMes(periodo) {
+  return Number(periodo.slice(0, 4)) * 12 + Number(periodo.slice(5, 7));
+}
+
+/** Periodo de un ZIP en segundo plano, para leer: "del año 2026", "de agosto 2026 a noviembre 2026". */
+function rangoDelZip(z) {
+  if (!z) return "";
+  const { desde, hasta } = z;
+  if (!desde || !hasta) return `del año ${z.anio}`;
+  const anioDesde = desde.slice(0, 4);
+  if (desde.endsWith("-01") && hasta.slice(0, 4) === anioDesde && (hasta.endsWith("-12") || hasta === ultimosMeses(1)[0])) {
+    return `del año ${anioDesde}`;
+  }
+  return desde === hasta ? `de ${textoPeriodo(desde)}` : `de ${textoPeriodo(desde)} a ${textoPeriodo(hasta)}`;
+}
+
+const MAX_MESES = 24;
+
 function megas(bytes) {
   if (bytes < 1024 * 1024) return `${Math.max(1, Math.round(bytes / 1024))} KB`;
   return `${(bytes / (1024 * 1024)).toLocaleString("es-PE", { maximumFractionDigits: 1 })} MB`;
@@ -295,8 +323,14 @@ function Dato({ children }) {
 }
 
 function VentanaDescarga({ empresaId, ruc, periodo, libroInicial, comprobantes, onCerrar, onDescargado }) {
-  const anio = Number(periodo.slice(0, 4));
+  const meses = useMemo(() => ultimosMeses(MAX_MESES + 1), []);
+  const anios = useMemo(() => [...new Set(meses.map((m) => Number(m.slice(0, 4))))], [meses]);
+  // Que periodo: un mes (cualquiera), varios meses (desde-hasta) o el año.
   const [alcance, setAlcance] = useState("mes");
+  const [mes, setMes] = useState(periodo);
+  const [desde, setDesde] = useState(() => (meses.includes(moverMes(periodo, -2)) ? moverMes(periodo, -2) : meses[meses.length - 1]));
+  const [hasta, setHasta] = useState(periodo);
+  const [anio, setAnio] = useState(Number(periodo.slice(0, 4)));
   const [libro, setLibro] = useState(libroInicial);
   const [tipos, setTipos] = useState({ pdf: true, xml: true, cdr: false });
   const [resumen, setResumen] = useState(true);
@@ -331,10 +365,22 @@ function VentanaDescarga({ empresaId, ruc, periodo, libroInicial, comprobantes, 
   const elegidos = ARCHIVOS_DESCARGA.filter((a) => tipos[a.id]).map((a) => a.id);
   const soloResumen = !elegidos.length && resumen;
   const nada = !elegidos.length && !resumen;
+  // Los numeros se conocen solo del mes que esta en pantalla.
+  const conCuentas = alcance === "mes" && mes === periodo;
   const delLibro = comprobantes.filter((c) => !libro || c.libro === libro);
   const disponibles = (t) => delLibro.filter((c) => c.archivos.some((a) => a.tipo === t && a.estado === "ok")).length;
-  const sinArchivosDelMes = alcance === "mes" && elegidos.length > 0 && elegidos.every((t) => !disponibles(t));
-  const cuando = alcance === "mes" ? textoPeriodo(periodo) : `todo ${anio}`;
+  const sinArchivosDelMes = conCuentas && elegidos.length > 0 && elegidos.every((t) => !disponibles(t));
+  const rangoMalo = alcance === "varios" && (desde > hasta ? "El mes inicial va antes del final." : cuentaMeses(desde, hasta) > MAX_MESES ? `Elige hasta ${MAX_MESES} meses.` : "");
+  const rango = alcance === "mes" ? { periodo: mes } : alcance === "varios" ? { desde, hasta } : { anio };
+  const cuando =
+    alcance === "mes"
+      ? textoPeriodo(mes)
+      : alcance === "varios"
+        ? desde === hasta
+          ? textoPeriodo(desde)
+          : `${textoPeriodo(desde)} a ${textoPeriodo(hasta)} (${cuentaMeses(desde, hasta)} meses)`
+        : `todo ${anio}`;
+  const textoArchivo = alcance === "mes" ? mes : alcance === "varios" ? (desde === hasta ? desde : `${desde} a ${hasta}`) : anio;
   const parte = PARTE_LIBRO[libro] || "";
   const porcentajeAnual = anual?.total ? Math.min(100, Math.floor((anual.hechos * 100) / anual.total)) : 0;
 
@@ -359,19 +405,19 @@ function VentanaDescarga({ empresaId, ruc, periodo, libroInicial, comprobantes, 
   async function descargar() {
     if (soloResumen) {
       return bajar(
-        (p) => api.resumenExcelComprobantes(empresaId, alcance === "mes" ? { periodo } : { anio }, libro, p),
-        `Resumen comprobantes ${ruc} ${alcance === "mes" ? periodo : anio}${parte}.csv`,
+        (p) => api.resumenExcelComprobantes(empresaId, rango, libro, p),
+        `Resumen comprobantes ${ruc} ${textoArchivo}${parte}.csv`,
       );
     }
     if (alcance === "mes") {
       return bajar(
-        (p) => api.zipComprobantes(empresaId, periodo, libro, elegidos.join(","), resumen, p),
-        `Comprobantes ${ruc} ${periodo}${parte}.zip`,
+        (p) => api.zipComprobantes(empresaId, mes, libro, elegidos.join(","), resumen, p),
+        `Comprobantes ${ruc} ${mes}${parte}.zip`,
       );
     }
     setError("");
     try {
-      setAnual(await api.pedirZipAnualComprobantes(empresaId, anio, libro, elegidos.join(","), resumen));
+      setAnual(await api.pedirZipAnualComprobantes(empresaId, rango, libro, elegidos.join(","), resumen));
       setFase("anual");
     } catch (err) {
       setError(err.message);
@@ -381,7 +427,7 @@ function VentanaDescarga({ empresaId, ruc, periodo, libroInicial, comprobantes, 
   }
 
   const descripcionAnual = anual
-    ? `${listaHumana((anual.tipos || "").split(",").filter(Boolean).map((t) => t.toUpperCase()))} de ${NOMBRE_LIBRO[anual.libro || ""]} de ${anual.anio}`
+    ? `${listaHumana((anual.tipos || "").split(",").filter(Boolean).map((t) => t.toUpperCase()))} de ${NOMBRE_LIBRO[anual.libro || ""]} ${rangoDelZip(anual)}`
     : "";
   const etiqueta = "mb-2 text-xs font-semibold uppercase tracking-wide text-slate-500";
   let pie;
@@ -439,7 +485,7 @@ function VentanaDescarga({ empresaId, ruc, periodo, libroInicial, comprobantes, 
     );
     pie = (
       <>
-        <button onClick={() => setFase(anual && alcance === "anio" ? "anual" : "elegir")} className={BOTON}>
+        <button onClick={() => setFase(anual && alcance !== "mes" ? "anual" : "elegir")} className={BOTON}>
           Descargar otra cosa
         </button>
         <button onClick={onCerrar} className={PRIMARIO}>
@@ -487,11 +533,11 @@ function VentanaDescarga({ empresaId, ruc, periodo, libroInicial, comprobantes, 
         <h3 className="mt-4 text-lg font-bold text-ink">
           {{
             en_cola: "En cola",
-            armando: `Preparando el ZIP del año ${anual.anio}`,
-            listo: `Tu ZIP del año ${anual.anio} está listo`,
+            armando: `Preparando el ZIP ${rangoDelZip(anual)}`,
+            listo: `Tu ZIP ${rangoDelZip(anual)} está listo`,
             vacio: "No hay archivos para ese pedido",
             error: "No se pudo preparar el ZIP",
-          }[anual.estado] || "ZIP del año"}
+          }[anual.estado] || "ZIP de comprobantes"}
         </h3>
         <p className="mt-1 text-sm text-slate-500">{descripcionAnual}</p>
         {anual.estado === "armando" && (
@@ -516,7 +562,7 @@ function VentanaDescarga({ empresaId, ruc, periodo, libroInicial, comprobantes, 
             lo encontrarás aquí al volver a “Descargar”.
           </p>
         )}
-        {anual.estado === "vacio" && <p className="mt-3 max-w-sm text-sm text-slate-600">Todavía no hay archivos de ese tipo traídos de SUNAT en {anual.anio}.</p>}
+        {anual.estado === "vacio" && <p className="mt-3 max-w-sm text-sm text-slate-600">Todavía no hay archivos de ese tipo traídos de SUNAT {rangoDelZip(anual).replace(/^del? /, "en ")}.</p>}
       </div>
     );
     pie = (
@@ -528,7 +574,7 @@ function VentanaDescarga({ empresaId, ruc, periodo, libroInicial, comprobantes, 
         {listo ? (
           <button onClick={() => bajar((p) => api.zipAnualComprobantes(empresaId, p), anual.nombre || `Comprobantes ${ruc} ${anual.anio}.zip`)} className={PRIMARIO}>
             <Download size={15} strokeWidth={1.75} />
-            Descargar ZIP del año
+            Descargar ZIP
           </button>
         ) : (
           <button onClick={onCerrar} className={PRIMARIO}>Cerrar</button>
@@ -551,7 +597,7 @@ function VentanaDescarga({ empresaId, ruc, periodo, libroInicial, comprobantes, 
               <Loader2 size={18} className="shrink-0 animate-spin text-emerald-600" />
             )}
             <span className="flex-1 text-emerald-800">
-              ZIP del año {anual.anio}: {anual.estado === "listo" ? "listo para descargar" : `preparándose (${porcentajeAnual} %)`}
+              ZIP {rangoDelZip(anual)}: {anual.estado === "listo" ? "listo para descargar" : `preparándose (${porcentajeAnual} %)`}
             </span>
             <span className="text-xs font-semibold text-emerald-700">Ver</span>
           </button>
@@ -559,21 +605,73 @@ function VentanaDescarga({ empresaId, ruc, periodo, libroInicial, comprobantes, 
 
         <div>
           <p className={etiqueta}>1. ¿Qué periodo?</p>
-          <div className="grid gap-2 sm:grid-cols-2">
+          <div className="grid gap-2 sm:grid-cols-3">
             <TarjetaOpcion
               activa={alcance === "mes"}
               onClick={() => setAlcance("mes")}
               Icono={CalendarDays}
-              titulo={mayuscula(textoPeriodo(periodo))}
-              detalle={`${CANTIDAD.format(comprobantes.length)} comprobantes · se descarga al momento`}
+              titulo="Un mes"
+              detalle="Se descarga al momento"
+            />
+            <TarjetaOpcion
+              activa={alcance === "varios"}
+              onClick={() => setAlcance("varios")}
+              Icono={CalendarRange}
+              titulo="Varios meses"
+              detalle="Una carpeta por mes"
             />
             <TarjetaOpcion
               activa={alcance === "anio"}
               onClick={() => setAlcance("anio")}
-              Icono={CalendarRange}
-              titulo={`Todo el año ${anio}`}
-              detalle="Se prepara en segundo plano y te avisamos aquí"
+              Icono={Calendar}
+              titulo="Todo el año"
+              detalle="De enero a diciembre"
             />
+          </div>
+          <div className="mt-3 flex flex-wrap items-center gap-2 rounded-xl bg-slate-50 px-4 py-3 text-sm">
+            {alcance === "mes" && (
+              <>
+                <label htmlFor="descarga-mes" className="font-semibold text-slate-600">Mes</label>
+                <select id="descarga-mes" value={mes} onChange={(e) => setMes(e.target.value)} className={SELECT}>
+                  {meses.map((m) => (
+                    <option key={m} value={m}>{mayuscula(textoPeriodo(m))}</option>
+                  ))}
+                </select>
+                <span className="text-xs text-slate-500">
+                  {conCuentas ? `${CANTIDAD.format(comprobantes.length)} comprobantes (el mes que tienes abierto)` : "Puedes elegir cualquier mes"}
+                </span>
+              </>
+            )}
+            {alcance === "varios" && (
+              <>
+                <label htmlFor="descarga-desde" className="font-semibold text-slate-600">Desde</label>
+                <select id="descarga-desde" value={desde} onChange={(e) => setDesde(e.target.value)} className={SELECT}>
+                  {meses.map((m) => (
+                    <option key={m} value={m}>{mayuscula(textoPeriodo(m))}</option>
+                  ))}
+                </select>
+                <label htmlFor="descarga-hasta" className="font-semibold text-slate-600">hasta</label>
+                <select id="descarga-hasta" value={hasta} onChange={(e) => setHasta(e.target.value)} className={SELECT}>
+                  {meses.map((m) => (
+                    <option key={m} value={m}>{mayuscula(textoPeriodo(m))}</option>
+                  ))}
+                </select>
+                <span className={`text-xs ${rangoMalo ? "font-semibold text-amber-700" : "text-slate-500"}`}>
+                  {rangoMalo || `${cuentaMeses(desde, hasta)} ${cuentaMeses(desde, hasta) === 1 ? "mes" : "meses"} · se prepara en segundo plano`}
+                </span>
+              </>
+            )}
+            {alcance === "anio" && (
+              <>
+                <label htmlFor="descarga-anio" className="font-semibold text-slate-600">Año</label>
+                <select id="descarga-anio" value={anio} onChange={(e) => setAnio(Number(e.target.value))} className={SELECT}>
+                  {anios.map((a) => (
+                    <option key={a} value={a}>{a}</option>
+                  ))}
+                </select>
+                <span className="text-xs text-slate-500">Se prepara en segundo plano y te avisamos aquí</span>
+              </>
+            )}
           </div>
         </div>
 
@@ -584,8 +682,8 @@ function VentanaDescarga({ empresaId, ruc, periodo, libroInicial, comprobantes, 
             onCambiar={setLibro}
             opciones={[
               { id: "", texto: "Ventas y compras" },
-              { id: "RVIE", texto: alcance === "mes" ? `Solo ventas (${CANTIDAD.format(ventas)})` : "Solo ventas" },
-              { id: "RCE", texto: alcance === "mes" ? `Solo compras (${CANTIDAD.format(compras)})` : "Solo compras" },
+              { id: "RVIE", texto: conCuentas ? `Solo ventas (${CANTIDAD.format(ventas)})` : "Solo ventas" },
+              { id: "RCE", texto: conCuentas ? `Solo compras (${CANTIDAD.format(compras)})` : "Solo compras" },
             ]}
           />
         </div>
@@ -602,7 +700,7 @@ function VentanaDescarga({ empresaId, ruc, periodo, libroInicial, comprobantes, 
                 activa={tipos[a.id]}
                 onClick={() => setTipos((t) => ({ ...t, [a.id]: !t[a.id] }))}
                 Icono={a.Icono}
-                titulo={alcance === "mes" ? `${a.texto} · ${CANTIDAD.format(disponibles(a.id))} disponibles` : a.texto}
+                titulo={conCuentas ? `${a.texto} · ${CANTIDAD.format(disponibles(a.id))} disponibles` : a.texto}
                 detalle={a.ayuda}
               />
             ))}
@@ -617,9 +715,11 @@ function VentanaDescarga({ empresaId, ruc, periodo, libroInicial, comprobantes, 
           </div>
         </div>
 
-        <div className={`rounded-xl px-4 py-3 text-sm ${nada || sinArchivosDelMes ? "bg-amber-50 text-amber-800" : "bg-slate-50 text-slate-700"}`}>
+        <div className={`rounded-xl px-4 py-3 text-sm ${nada || sinArchivosDelMes || rangoMalo ? "bg-amber-50 text-amber-800" : "bg-slate-50 text-slate-700"}`}>
           {nada
             ? "Marca al menos una opción para descargar."
+            : rangoMalo
+              ? rangoMalo
             : soloResumen
               ? `Vas a descargar un archivo Excel con el resumen de ${NOMBRE_LIBRO[libro]} de ${cuando}.`
               : sinArchivosDelMes
@@ -633,9 +733,9 @@ function VentanaDescarga({ empresaId, ruc, periodo, libroInicial, comprobantes, 
     pie = (
       <>
         <button onClick={onCerrar} className={BOTON}>Cancelar</button>
-        <button onClick={descargar} disabled={nada || sinArchivosDelMes} className={PRIMARIO}>
+        <button onClick={descargar} disabled={nada || sinArchivosDelMes || !!rangoMalo} className={PRIMARIO}>
           {soloResumen ? <FileSpreadsheet size={15} strokeWidth={1.75} /> : <Download size={15} strokeWidth={1.75} />}
-          {soloResumen ? "Descargar Excel" : alcance === "mes" ? "Descargar ZIP" : "Preparar ZIP del año"}
+          {soloResumen ? "Descargar Excel" : alcance === "mes" ? "Descargar ZIP" : "Preparar ZIP"}
         </button>
       </>
     );

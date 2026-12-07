@@ -1591,8 +1591,10 @@ class CpeAvance(BaseModel):
 
 
 class CpeZipAnual(BaseModel):
-    """Estado del ZIP del año que se arma en segundo plano (cpe.armar_zip_anual)."""
-    anio: int
+    """Estado del ZIP de varios meses o del año que se arma en segundo plano (cpe.armar_zip_periodos)."""
+    anio: int | None = None
+    desde: str = ""  # AAAA-MM
+    hasta: str = ""
     libro: str = ""
     tipos: str = ""  # pdf,xml,cdr
     resumen: bool = True

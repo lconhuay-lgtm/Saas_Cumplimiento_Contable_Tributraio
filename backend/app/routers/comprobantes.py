@@ -21,8 +21,8 @@ from app.acceso import filtrar_empresas_visibles, obtener_empresa_visible
 from app.almacenamiento import AlmacenamientoError, leer_documento
 from app.cpe import (
     CLAVE_CADENA, CLAVE_PAUSA, MAX_ADJUNTO, AdjuntoInvalido, archivo_suelto, avance_del_mes, descargar_a_pedido,
-    detalle_de, es_adjunto, es_reporte, estado_zip_anual, guardar_adjunto, pedir_lo_que_falta, pedir_zip_anual,
-    periodos_del_anio, puede_adjuntar, quitar_adjunto, resumen_csv, resumen_por_ruc, sincronizar_lista, zip_del_mes, tipos_de_archivo,
+    detalle_de, es_adjunto, es_reporte, estado_zip_anual, guardar_adjunto, pedir_lo_que_falta, pedir_zip_periodos,
+    periodos_entre, texto_rango, puede_adjuntar, quitar_adjunto, resumen_csv, resumen_por_ruc, sincronizar_lista, zip_del_mes, tipos_de_archivo,
 )
 from app.cpe_sunat import ErrorIngreso
 from app.database import get_db
@@ -116,6 +116,25 @@ def _tipos(archivos: str) -> tuple[str, ...]:
         raise HTTPException(status_code=422, detail=str(e))
 
 
+def _rango(periodo: str | None, anio: int | None, desde: str | None, hasta: str | None) -> tuple[str, str]:
+    """Un mes (periodo), un año (anio) o un rango (desde y hasta): (desde, hasta) en AAAA-MM."""
+    if sum(bool(x) for x in (periodo, anio, desde or hasta)) != 1 or bool(desde) != bool(hasta):
+        raise HTTPException(status_code=422, detail="Indica un mes, un año o un rango de meses (desde y hasta)")
+    if periodo:
+        return _periodo(periodo), periodo
+    if anio:
+        _anio(anio)
+        return f"{anio}-01", f"{anio}-12"
+    return _periodo(desde), _periodo(hasta)
+
+
+def _meses(desde: str, hasta: str) -> list[str]:
+    try:
+        return periodos_entre(desde, hasta)
+    except ValueError as e:
+        raise HTTPException(status_code=422, detail=str(e))
+
+
 def _anio(anio: int) -> int:
     if not 2000 <= anio <= hoy_peru().year:
         raise HTTPException(status_code=422, detail="Año fuera de rango")
@@ -127,20 +146,21 @@ def resumen_para_excel(
     empresa_id: str,
     periodo: str | None = Query(None, description="AAAA-MM"),
     anio: int | None = Query(None, description="AAAA: el año completo"),
+    desde: str | None = Query(None, description="AAAA-MM: primer mes de un rango"),
+    hasta: str | None = Query(None, description="AAAA-MM: ultimo mes de un rango"),
     libro: str | None = Query(None, pattern=LIBRO),
     usuario: Usuario = Depends(get_usuario_actual),
     db: Session = Depends(get_db),
 ):
-    """Solo el resumen (CSV para Excel) del mes o del año, sin archivos."""
-    if bool(periodo) == bool(anio):
-        raise HTTPException(status_code=422, detail="Indica el mes (periodo) o el año")
-    periodos = [_periodo(periodo)] if periodo else periodos_del_anio(_anio(anio))
+    """Solo el resumen (CSV para Excel) de un mes, un año o un rango de meses, sin archivos."""
+    desde, hasta = _rango(periodo, anio, desde, hasta)
+    periodos = _meses(desde, hasta)
     empresa = _empresa(empresa_id, usuario, db)
     contenido, filas = resumen_csv(db, empresa.ruc, periodos, libro)
     if not filas:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="No hay comprobantes en ese periodo")
     parte = {"RVIE": " ventas", "RCE": " compras"}.get(libro or "", "")
-    nombre = f"Resumen comprobantes {empresa.ruc} {periodo or anio}{parte}.csv"
+    nombre = f"Resumen comprobantes {empresa.ruc} {texto_rango(desde, periodos[-1])}{parte}.csv"
     return Response(content=contenido, media_type="text/csv; charset=utf-8",
                     headers={"Content-Disposition": f'attachment; filename="{nombre}"', "Cache-Control": "no-store"})
 
@@ -148,16 +168,24 @@ def resumen_para_excel(
 @router.post("/zip-anual", response_model=CpeZipAnual)
 def pedir_zip_del_anio(
     empresa_id: str,
-    anio: int = Query(..., description="AAAA"),
+    anio: int | None = Query(None, description="AAAA: el año completo"),
+    desde: str | None = Query(None, description="AAAA-MM: primer mes de un rango"),
+    hasta: str | None = Query(None, description="AAAA-MM: ultimo mes de un rango"),
     libro: str | None = Query(None, pattern=LIBRO),
     archivos: str = Query("pdf,xml", description="pdf, xml y/o cdr separados por coma"),
     resumen: bool = Query(True, description="con el resumen.csv para Excel"),
     usuario: Usuario = Depends(get_usuario_actual),
     db: Session = Depends(get_db),
 ):
-    """El ZIP del año se arma en segundo plano (pueden ser miles de archivos); la pantalla consulta su estado."""
+    """
+    El ZIP de varios meses o del año se arma en segundo plano (pueden ser miles
+    de archivos); la pantalla consulta su estado.
+    """
+    desde, hasta = _rango(None, anio, desde, hasta)
+    _meses(desde, hasta)
+    tipos = _tipos(archivos)
     empresa = _empresa(empresa_id, usuario, db)
-    return CpeZipAnual(**pedir_zip_anual(db, empresa.id, empresa.ruc, _anio(anio), libro, _tipos(archivos), resumen))
+    return CpeZipAnual(**pedir_zip_periodos(db, empresa.id, empresa.ruc, desde, hasta, libro, tipos, resumen))
 
 
 @router.get("/zip-anual", response_model=CpeZipAnual | None)
