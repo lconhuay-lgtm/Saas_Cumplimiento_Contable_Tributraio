@@ -1540,10 +1540,11 @@ class ClaveSolResponse(BaseModel):
 class CpeArchivoItem(BaseModel):
     """Un archivo de un comprobante (app/cpe.py): pdf | xml | cdr y su estado."""
     tipo: str
-    estado: str  # pendiente | ok | no_existe | antiguo | error | a_pedido
+    estado: str  # pendiente | ok | no_existe | antiguo | error | a_pedido | manual
     nombre: str | None = None
     tamano: int | None = None
     adjunto: bool = False  # lo subio el estudio (sustento manual), no vino de SUNAT
+    reporte: bool = False  # reporte armado con la consulta anterior de SUNAT (no es el PDF original)
 
 
 class CpeComprobanteItem(BaseModel):

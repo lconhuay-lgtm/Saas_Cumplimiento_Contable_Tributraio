@@ -50,6 +50,8 @@ const ESTADO_ARCHIVO = {
   no_existe: { chip: "bg-slate-50 text-slate-300 line-through", ayuda: "SUNAT no lo tiene" },
   antiguo: { chip: "bg-slate-50 text-slate-400", ayuda: "Antiguo: SUNAT lo entrega solo por pedido masivo (próximamente)" },
   manual: { chip: "border border-dashed border-amber-300 text-amber-600", ayuda: "SUNAT no lo entrega: adjunta su PDF" },
+  // El "PDF" es el reporte armado con la consulta anterior de SUNAT (no es el comprobante original).
+  reporte: { chip: "bg-sky-50 text-sky-700 hover:bg-sky-100", ayuda: "reporte de la consulta de SUNAT (sin validez tributaria): clic para ver" },
 };
 const SITUACIONES = [
   { id: "todos", texto: "Todos los estados" },
@@ -89,6 +91,7 @@ function tipo(c) {
 
 function situacion(c) {
   if (c.estado_consulta === "manual") return tienePdf(c) ? "listos" : "sin_sustento";
+  if (c.estado_consulta === "reporte") return "listos";
   if (c.estado_consulta === "a_pedido") return "a_pedido";
   if (c.estado_consulta === "no_existe" || c.estado_consulta === "antiguo") return "sin_sunat";
   if (c.estado_consulta === "ok" && c.archivos.every((a) => a.estado !== "pendiente" && a.estado !== "error")) return "listos";
@@ -133,13 +136,24 @@ function tienePdf(c) {
   return c.archivos.some((a) => a.tipo === "pdf" && a.estado === "ok");
 }
 
+function esReporte(c) {
+  return c.archivos.some((a) => a.tipo === "pdf" && a.estado === "ok" && a.reporte);
+}
+
+/** Nota corta bajo los archivos de la fila. */
+function nota(c) {
+  if (esReporte(c)) return "Solo el reporte de SUNAT, sin XML";
+  return NOTA[situacion(c)]?.(c) || "";
+}
+
 function ChipsArchivos({ empresaId, c, onError, onVerPdf }) {
   return (
     <div className="flex gap-1">
       {ARCHIVOS.filter(({ tipo: t }) => c.archivos.some((x) => x.tipo === t)).map(({ tipo: t, texto }) => {
         const a = c.archivos.find((x) => x.tipo === t);
-        const estilo = ESTADO_ARCHIVO[a?.estado] || ESTADO_ARCHIVO.pendiente;
         const listo = a?.estado === "ok";
+        const reporte = listo && a.reporte;
+        const estilo = (reporte ? ESTADO_ARCHIVO.reporte : ESTADO_ARCHIVO[a?.estado]) || ESTADO_ARCHIVO.pendiente;
         return (
           <button
             key={t}
@@ -153,7 +167,7 @@ function ChipsArchivos({ empresaId, c, onError, onVerPdf }) {
             }}
             className={`rounded px-1.5 py-0.5 text-[11px] font-bold transition-colors disabled:cursor-default ${estilo.chip}`}
           >
-            {texto}
+            {reporte ? "Reporte" : texto}
           </button>
         );
       })}
@@ -453,7 +467,7 @@ function Comprobantes() {
                         </td>
                         <td className="px-4 py-2.5">
                           <ChipsArchivos empresaId={id} c={c} onError={setAviso} onVerPdf={setVisor} />
-                          {NOTA[situacion(c)] && <div className="mt-1 text-[11px] text-slate-400">{NOTA[situacion(c)](c)}</div>}
+                          {nota(c) && <div className="mt-1 text-[11px] text-slate-400">{nota(c)}</div>}
                         </td>
                       </tr>
                     );
@@ -627,6 +641,13 @@ function PanelComprobante({ empresaId, base, onCerrar, onActualizado, onVerPdf }
                 : "SUNAT no entrega este comprobante (DAM, ticket, recibo, documento en papel o proveedor sin RUC): adjunta su PDF o una foto como sustento."}
             </p>
           )}
+          {actual.estado_consulta === "reporte" && (
+            <p className="text-sm text-slate-500">
+              {adjunto
+                ? "PDF original adjuntado por el estudio."
+                : "SUNAT no entrega el PDF ni el XML de este comprobante: se armó un reporte con los datos de su consulta anterior (Menú SOL). Sirve de referencia pero no tiene validez tributaria; si tienes el PDF original, adjúntalo."}
+            </p>
+          )}
           {actual.estado_consulta === "no_existe" && (
             <p className="text-sm text-slate-500">SUNAT no tiene este comprobante en su consulta (puede ser de un emisor no electrónico).</p>
           )}
@@ -635,7 +656,7 @@ function PanelComprobante({ empresaId, base, onCerrar, onActualizado, onVerPdf }
           )}
           {!c && !error && <p className="text-sm text-slate-500">Cargando...</p>}
 
-          {c && !d && actual.estado_consulta !== "no_existe" && actual.estado_consulta !== "antiguo" && actual.estado_consulta !== "manual" && (
+          {c && !d && !["no_existe", "antiguo", "manual", "reporte"].includes(actual.estado_consulta) && (
             <p className="text-sm text-slate-500">
               {actual.estado_consulta === "a_pedido"
                 ? "Las boletas de venta se bajan cuando las pides: usa “Bajar ahora de SUNAT”."
@@ -655,7 +676,7 @@ function PanelComprobante({ empresaId, base, onCerrar, onActualizado, onVerPdf }
                 <div className="rounded-xl border border-slate-100 p-3">
                   <p className="text-xs font-semibold text-slate-500">Receptor</p>
                   <p className="mt-1 text-sm font-semibold text-ink">{d.receptor.nombre || "Sin nombre"}</p>
-                  {d.receptor.numero && <p className="text-xs text-slate-500">{d.receptor.tipo_doc === "6" ? "RUC" : "Doc."} {d.receptor.numero}</p>}
+                  {d.receptor.numero && <p className="text-xs text-slate-500">{["6", "RUC"].includes(d.receptor.tipo_doc) ? "RUC" : "Doc."} {d.receptor.numero}</p>}
                 </div>
               </div>
 
@@ -741,6 +762,8 @@ function PanelComprobante({ empresaId, base, onCerrar, onActualizado, onVerPdf }
 function VisorPdf({ empresaId, lista, actual, onCambiar, onCerrar }) {
   const [url, setUrl] = useState(null);
   const [error, setError] = useState("");
+  // Si SUNAT no entrego el PDF, el archivo es el reporte HTML de su consulta anterior: se muestra aislado.
+  const reporte = actual.archivos.some((a) => a.tipo === "pdf" && a.estado === "ok" && a.reporte);
   const posicion = lista.findIndex((c) => c.id === actual.id);
   const anterior = posicion > 0 ? lista[posicion - 1] : null;
   const siguiente = posicion >= 0 && posicion < lista.length - 1 ? lista[posicion + 1] : null;
@@ -806,7 +829,7 @@ function VisorPdf({ empresaId, lista, actual, onCambiar, onCerrar }) {
             </div>
           )}
           <button
-            onClick={() => url && guardarComo(url, `${actual.ruc_emisor}-${actual.tipo}-${actual.serie}-${actual.numero}.pdf`, false)}
+            onClick={() => url && guardarComo(url, `${actual.ruc_emisor}-${actual.tipo}-${actual.serie}-${actual.numero}${reporte ? "-reporte-sunat.html" : ".pdf"}`, false)}
             disabled={!url}
             className={BOTON}
           >
@@ -824,7 +847,9 @@ function VisorPdf({ empresaId, lista, actual, onCambiar, onCerrar }) {
         <div className="flex flex-1 items-center justify-center bg-slate-100">
           {error && <div className="rounded-lg border border-red-100 bg-red-50 px-3 py-2.5 text-sm text-red-600">{error}</div>}
           {!url && !error && <Loader2 size={24} className="animate-spin text-slate-400" />}
-          {url && <iframe key={url} src={url} title={`PDF ${actual.serie}-${actual.numero}`} className="h-full w-full border-0" />}
+          {url && (reporte
+            ? <iframe key={url} src={url} sandbox="" title={`Reporte ${actual.serie}-${actual.numero}`} className="h-full w-full border-0 bg-white" />
+            : <iframe key={url} src={url} title={`PDF ${actual.serie}-${actual.numero}`} className="h-full w-full border-0" />)}
         </div>
       </div>
     </div>

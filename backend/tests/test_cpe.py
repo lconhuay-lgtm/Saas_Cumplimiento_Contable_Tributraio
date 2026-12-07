@@ -15,6 +15,7 @@ from sqlalchemy.orm import sessionmaker
 
 import app.almacenamiento as almacenamiento
 import app.cpe as cpe
+import app.cpe_anterior as cpe_anterior
 import app.cpe_sunat as cpe_sunat
 from app.cpe_sunat import ClienteCpe, ErrorIngreso, NoExiste, clave_comprobante, codigo_api
 from app.models import CpeArchivo, CpeComprobante, Empresa, LiquidacionComprobante, LiquidacionEmpresa
@@ -377,6 +378,11 @@ def test_antiguo_y_emisor_que_siempre_falla(client, db_session, disco, monkeypat
 
     sunat = Sunat()
     monkeypatch.setattr(cpe, "cliente_del_ruc", lambda db, ruc, renovar=False, intentos=None: sunat)
+
+    def sin_consulta_anterior(db, ruc):
+        raise ErrorIngreso("SUNAT no respondió al ingresar")
+
+    monkeypatch.setattr(cpe, "consulta_anterior_del_ruc", sin_consulta_anterior)
     r = cpe.procesar_ruc(db_session, RUC, cpe.time.time() + 60)
     assert len([p for p in sunat.pedidos if p[0].startswith(PROVEEDOR)]) == 2  # tras 2 fallas, el resto espera
     vieja = db_session.query(CpeComprobante).filter_by(serie="F001").one()
@@ -527,3 +533,126 @@ def test_sustento_manual_adjuntar_y_quitar(client, db_session, disco, monkeypatc
     r = client.delete(f"{base}/{rh['id']}/adjunto", headers=ha)
     assert r.status_code == 200 and r.json()["archivos"][0]["estado"] == "manual"
     assert client.delete(f"{base}/{rh['id']}/adjunto", headers=ha).status_code == 400
+
+
+# Reporte de la consulta anterior (ol-ti-itconscpegem), con la forma real y datos ficticios.
+REPORTE_HTML = """<html><body><table>
+<tr><td><b>REPORTE DE COMPROBANTE ELECTR&Oacute;NICO</b></td></tr>
+<tr><td><b>DATOS DEL COMPROBANTE:</b></td></tr>
+<tr><td><table><tr><td>TIPO DE COMPROBANTE </td><td>: Factura </td><td></td><td>N&Uacute;MERO </td><td>: FV11-00000001 </td></tr>
+<tr><td>FECHA DE EMISI&Oacute;N </td><td>: 2026-11-02 </td><td></td><td>MONEDA </td><td>: DOLAR AMERICANO </td></tr></table></td></tr>
+<tr><td><b>DATOS DEL EMISOR:</b></td></tr>
+<tr><td><table><tr><td>RUC </td><td>: 20888888881</td></tr><tr><td>RAZ&Oacute;N SOCIAL </td><td>: BANCO DEMO SA</td></tr>
+<tr><td>DOMICILIO FISCAL</td><td>: AV. DEMO 1</td></tr></table></td></tr>
+<tr><td><b>DATOS DEL CLIENTE:</b></td></tr>
+<tr><td><table><tr><td>TIPO DE DOCUMENTO </td><td>: RUC </td></tr><tr><td>NUMERO DE DOCUMENTO </td><td>: 20494056934 </td></tr>
+<tr><td>RAZ&Oacute;N SOCIAL </td><td>: CLIENTE DEMO SAC </td></tr></table></td></tr>
+<tr><td><b>DETALLE:</b></td></tr>
+<tr><td><table>
+<tr><td><b>Cant.<br>(a)</b></td><td><b>U.M.</b></td><td><b>C&oacute;digo</b></td><td><b>Descripci&oacute;n</b></td>
+<td><b>Valor Unit.</b></td><td><b>Precio Unit.</b></td><td><b>Valor V.</b></td><td><b>ICBPER</b></td></tr>
+<tr><td> 1.00</td><td> UNIDAD</td><td></td><td>COMISION &lt;script&gt;x&lt;/script&gt;</td><td>69.00</td><td>69.00</td><td>69.00</td><td>0.00</td></tr>
+</table></td></tr>
+<tr><td><table><tr><td class="gamma"><b>Total valor venta inafecto</b></td><td class="totales">&#36; &nbsp; 69.00</td></tr>
+<tr><td class="gamma"><b>Sumatoria IGV</b></td><td class="totales">&#36; &nbsp; 0</td></tr>
+<tr><td class="gamma"><b>Importe total</b></td><td class="totales">&#36; &nbsp; 69.00</td></tr></table></td></tr>
+<tr><td><table><tr><td class="gamma"><b>LEYENDA</b></td></tr><tr><td>-Giros y Transferencias</td></tr><tr><td>-</td></tr></table></td></tr>
+</table></body></html>"""
+
+
+def test_consulta_anterior_lee_la_busqueda_y_el_reporte():
+    assert cpe_anterior.tipo_consulta("recibido", "01", "FV11") == "11"
+    assert cpe_anterior.tipo_consulta("recibido", "07", "FC01") == "14"
+    assert cpe_anterior.tipo_consulta("emitido", "03", "B001") == "17"
+    assert cpe_anterior.tipo_consulta("emitido", "07", "BC01") == "20"
+    assert cpe_anterior.tipo_consulta("recibido", "03", "B001") is None  # boletas recibidas: no estan aqui
+    assert cpe_anterior.tipo_consulta("recibido", "50", "118") is None
+
+    fila = json.dumps({"codeError": 0, "data": json.dumps([{"indEstado": "0", "estadoDesc": "Activo", "nroSerie": "FV11"}])})
+    assert cpe_anterior.leer_fila(f"<html><body><textarea>{fila}</textarea></body></html>")[0]["indEstado"] == "0"
+    vacio = json.dumps({"codeError": 1, "messageError": "No existe el comprobante consultado"})
+    assert cpe_anterior.leer_fila(f"<textarea>{vacio}</textarea>") == []
+    with pytest.raises(cpe_sunat.ErrorCpe):
+        cpe_anterior.leer_fila("<html>Error</html>")
+
+    d = cpe_anterior.leer_reporte(REPORTE_HTML)
+    assert d["emisor"] == {"ruc": PROVEEDOR, "nombre": "BANCO DEMO SA", "nombre_comercial": "", "direccion": "AV. DEMO 1"}
+    assert d["receptor"]["numero"] == RUC and d["receptor"]["nombre"] == "CLIENTE DEMO SAC"
+    assert (d["fecha"], d["moneda"], d["numero"], d["total"]) == ("02/11/2026", "USD", "FV11-00000001", 69.0)
+    assert d["items"][0]["cantidad"] == 1.0 and d["items"][0]["importe"] == 69.0
+    assert d["totales"] == [{"etiqueta": "Total valor venta inafecto", "monto": 69.0}]
+    assert d["observacion"] == "Giros y Transferencias"
+    pagina = cpe_anterior.html_reporte(d, "FV11-1")
+    assert b"<script" not in pagina and b"&lt;script&gt;" in pagina and b"validez tributaria" in pagina
+    with pytest.raises(cpe_sunat.ErrorCpe):
+        cpe_anterior.leer_reporte("<html>Sesion vencida</html>")
+
+
+def test_rescate_por_la_consulta_anterior(client, db_session, disco, monkeypatch):
+    a, ha = _empresa(client, db_session)
+    for n in range(1, 6):  # 5 compras de un emisor que la API nunca responde (como el BCP)
+        _sire(db_session, a, f"C{n}", serie="FV11", numero=str(n))
+    db_session.commit()
+    cpe.sincronizar_lista(db_session, RUC)
+    db_session.commit()
+
+    class Sunat(FakeSunat):
+        def comprobante(self, clave):
+            self.pedidos.append((clave, "datos"))
+            raise cpe_sunat.ErrorCpe("SUNAT no respondió después de 8 intentos (último: 500)")
+
+    class Anterior:
+        def __init__(self):
+            self.pedidos = []
+
+        def reporte(self, rol, ruc_emisor, tipo, serie, numero):
+            self.pedidos.append((rol, ruc_emisor, tipo, serie, numero))
+            if numero == "5":
+                return None  # tampoco esta en la consulta anterior
+            return cpe_anterior.leer_reporte(REPORTE_HTML) | {"estado": "Activo", "ind_estado": "0"}
+
+    sunat, anterior, abiertas = Sunat(), Anterior(), []
+    monkeypatch.setattr(cpe, "cliente_del_ruc", lambda db, ruc, renovar=False, intentos=None: sunat)
+    monkeypatch.setattr(cpe, "consulta_anterior_del_ruc", lambda db, ruc: abiertas.append(ruc) or anterior)
+    r = cpe.procesar_ruc(db_session, RUC, cpe.time.time() + 60)
+    assert abiertas == [RUC]  # se abre una sola vez por eslabon
+    assert len(sunat.pedidos) == 2  # tras 2 fallas, el resto del emisor va directo a la consulta anterior
+    assert len(anterior.pedidos) == 5 and anterior.pedidos[0] == ("recibido", PROVEEDOR, "01", "FV11", "1")
+    assert r["rescatados"] == 4 and r["avances"] == 4
+
+    db_session.expire_all()
+    c1 = db_session.query(CpeComprobante).filter_by(numero="1").one()
+    assert (c1.estado_consulta, c1.estado_sunat) == ("reporte", "0")
+    archivos = {x.tipo: x for x in c1.archivos}
+    assert archivos["pdf"].estado == "ok" and cpe.es_reporte(archivos["pdf"])
+    assert archivos["xml"].estado == archivos["cdr"].estado == "no_existe"
+    assert db_session.query(CpeComprobante).filter_by(numero="5").one().estado_consulta != "reporte"
+
+    base = f"/empresas/{a}/comprobantes"
+    lista = client.get(f"{base}?periodo=2026-11", headers=ha).json()["comprobantes"]
+    item = next(x for x in lista if x["numero"] == "1")
+    pdf = next(x for x in item["archivos"] if x["tipo"] == "pdf")
+    assert pdf["reporte"] is True and pdf["adjunto"] is False and item["puede_adjuntar"] is True
+    detalle = client.get(f"{base}/{item['id']}", headers=ha).json()["detalle"]
+    assert detalle["de_reporte"] is True and detalle["total"] == 69.0 and detalle["estado"] == "Activo"
+    r = client.get(f"{base}/{item['id']}/archivos/pdf?suelto=true", headers=ha)
+    assert r.headers["content-type"].startswith("text/html") and r.headers["content-security-policy"] == "sandbox"
+    assert b"<script" not in r.content and b"BANCO DEMO SA" in r.content
+
+    # Cuenta como completo en el panel y va al ZIP.
+    _activar_liquidacion(db_session, a)
+    (fila,) = client.get("/comprobantes/resumen?periodo=2026-11", headers=ha).json()["empresas"]
+    assert (fila["listos"], fila["por_bajar"]) == (4, 1)
+    r = client.get(f"{base}/zip?periodo=2026-11", headers=ha)
+    with zipfile.ZipFile(io.BytesIO(r.content)) as z:
+        assert f"Compras/{PROVEEDOR}-01-FV11-1-reporte-sunat.html" in z.namelist()
+        assert ";reporte;no_existe;no_existe" in z.read("resumen.csv").decode("utf-8")
+
+    # El estudio puede adjuntar el PDF original; si lo quita, vuelve el reporte.
+    r = client.post(f"{base}/{item['id']}/adjunto", headers=ha, files={"archivo": ("bcp.pdf", b"%PDF-1.4 bcp", "application/pdf")})
+    assert r.status_code == 200, r.text
+    pdf = next(x for x in r.json()["archivos"] if x["tipo"] == "pdf")
+    assert pdf["adjunto"] is True and pdf["reporte"] is False
+    r = client.delete(f"{base}/{item['id']}/adjunto", headers=ha)
+    pdf = next(x for x in r.json()["archivos"] if x["tipo"] == "pdf")
+    assert r.status_code == 200 and pdf["estado"] == "ok" and pdf["reporte"] is True

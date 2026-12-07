@@ -126,8 +126,8 @@ def _continuar_sin_codigo(s: requests.Session, url: str, ruc: str):
     return s.get(destino, timeout=30)
 
 
-def obtener_token(ruc: str, usuario: str, clave: str) -> str:
-    """Token de la Nueva Consulta para ese RUC (ver arriba). Lanza ErrorIngreso."""
+def sesion_sol(ruc: str, usuario: str, clave: str) -> requests.Session:
+    """Sesion del Menu SOL ya ingresada con la Clave SOL (pasos 1 de arriba). Lanza ErrorIngreso."""
     info = descubrir_login("clasico")
     if not info["ok"]:
         raise ErrorIngreso(info["error"] or "SUNAT no mostró la pantalla de inicio de sesión")
@@ -140,8 +140,17 @@ def obtener_token(ruc: str, usuario: str, clave: str) -> str:
         }, timeout=30)
         if "oauth2/proceso-seguridad" in r.url:
             r = _continuar_sin_codigo(s, r.url, ruc)
-        if "oauth2/login" in r.url or "j_security_check" in r.url or 'id="btnVolver"' in r.text:
-            raise ErrorIngreso("SUNAT no aceptó el usuario o la Clave SOL", rechazada=True)
+    except requests.RequestException as e:
+        raise ErrorIngreso(f"SUNAT no respondió al ingresar ({e.__class__.__name__})") from e
+    if "oauth2/login" in r.url or "j_security_check" in r.url or 'id="btnVolver"' in r.text:
+        raise ErrorIngreso("SUNAT no aceptó el usuario o la Clave SOL", rechazada=True)
+    return s
+
+
+def obtener_token(ruc: str, usuario: str, clave: str) -> str:
+    """Token de la Nueva Consulta para ese RUC (ver arriba). Lanza ErrorIngreso."""
+    s = sesion_sol(ruc, usuario, clave)
+    try:
         r2 = s.get(URL_OPCION, timeout=30)
     except requests.RequestException as e:
         raise ErrorIngreso(f"SUNAT no respondió al ingresar ({e.__class__.__name__})") from e

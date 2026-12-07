@@ -16,6 +16,9 @@ CpeArchivo): la misma empresa en dos estudios se baja una sola vez.
      queda algo. La programa el scheduler cada madrugada
      (encolar_descargas_nocturnas) para los ultimos MESES_NOCTURNO meses.
   4. descargar_a_pedido: un comprobante en el momento (desde la pantalla).
+  5. rescatar: si la API no lo entrega (500 siempre, como las facturas del BCP,
+     o "antiguo"), los datos salen de la consulta anterior del Menu SOL
+     (app/cpe_anterior.py): estado "reporte", con un HTML propio en lugar del PDF.
 Solo consultas en SUNAT.
 """
 import hashlib
@@ -31,6 +34,7 @@ from sqlalchemy.orm import Session
 
 from app.almacenamiento import AlmacenamientoError, guardar_bytes, leer_documento
 from app.comprobantes_vigentes import FUENTE_LC
+from app import cpe_anterior
 from app.cpe_sunat import (
     VIDA_TOKEN_SEG, Antiguo, ClienteCpe, ErrorCpe, ErrorIngreso, NoExiste, TokenVencido, clave_comprobante, codigo_api,
     obtener_token,
@@ -183,6 +187,14 @@ def cliente_del_ruc(db: Session, ruc: str, renovar: bool = False, intentos: int 
     return ClienteCpe(token, intentos)
 
 
+def consulta_anterior_del_ruc(db: Session, ruc: str) -> cpe_anterior.ConsultaAnterior:
+    """La consulta anterior del Menu SOL abierta para el RUC. Lanza ErrorIngreso o ErrorCpe."""
+    cred = credencial_del_ruc(db, ruc)
+    if not cred:
+        raise ErrorIngreso("No hay una Clave SOL validada para este RUC")
+    return cpe_anterior.abrir_consulta(ruc, *cred)
+
+
 # ---------------------------------------------------------------- descarga
 
 def _cdr_del_xml(contenido: bytes) -> tuple[bytes, str] | None:
@@ -278,6 +290,56 @@ def procesar_comprobante(db: Session, cliente: ClienteCpe, c: CpeComprobante) ->
     return avanzo
 
 
+# ---------------------------------------------------------------- respaldo: consulta anterior
+
+SIN_ARCHIVO_REPORTE = "SUNAT no entrega este archivo; hay solo el reporte de su consulta"
+
+
+def se_puede_rescatar(c: CpeComprobante) -> bool:
+    """La consulta anterior tiene este tipo de comprobante (facturas y notas; boletas solo las emitidas)."""
+    return cpe_anterior.tipo_consulta(c.rol, c.tipo, c.serie) is not None
+
+
+def rescatar(db: Session, consulta: cpe_anterior.ConsultaAnterior, c: CpeComprobante) -> bool:
+    """
+    Trae los datos del comprobante de la consulta anterior y guarda un HTML
+    propio con ellos como su "PDF". Commitea. True si lo resolvio; si la
+    consulta anterior tampoco lo tiene o falla, deja el comprobante como estaba.
+    """
+    try:
+        detalle = consulta.reporte(c.rol, c.ruc_emisor, c.tipo, c.serie, c.numero)
+    except ErrorCpe as e:
+        logger.info(f"Comprobante {c.ruc_emisor}-{c.tipo}-{c.serie}-{c.numero}: la consulta anterior falló ({e})")
+        return False
+    if not detalle:
+        return False
+    nombre = f"{c.ruc_emisor}-{c.tipo}-{c.serie}-{c.numero}-reporte-sunat.html"
+    contenido = cpe_anterior.html_reporte(detalle, f"{c.serie}-{c.numero}")
+    try:
+        referencia = guardar_bytes(f"cpe/{c.ruc}/{c.periodo}/reporte/{nombre}", contenido)
+    except AlmacenamientoError as e:
+        logger.warning(f"Comprobante {c.serie}-{c.numero}: no se pudo guardar el reporte ({e})")
+        return False
+    ahora = _ahora()
+    c.datos = {"reporte_sunat": detalle, "reporte_ref": referencia, "reporte_nombre": nombre}
+    c.estado_sunat = str(detalle.get("ind_estado") or "")[:4]
+    c.estado_consulta, c.error, c.consultado_en = "reporte", None, ahora
+    if not any(a.tipo == "pdf" for a in c.archivos):
+        c.archivos.append(CpeArchivo(tipo="pdf", estado="pendiente"))
+    for a in c.archivos:
+        a.actualizado_en = ahora
+        if a.estado == "ok":
+            continue  # p. ej. un PDF que el estudio ya adjunto
+        if a.tipo == "pdf":
+            a.referencia, a.nombre, a.tamano = referencia, nombre, len(contenido)
+            a.sha256 = hashlib.sha256(contenido).hexdigest()
+            a.estado, a.error = "ok", None
+        else:
+            a.estado, a.error = "no_existe", SIN_ARCHIVO_REPORTE
+    db.commit()
+    return True
+
+
 def _pendientes(db: Session, ruc: str | None = None):
     """Comprobantes con datos o archivos por bajar (no los "a_pedido")."""
     con_archivos = db.query(CpeArchivo.comprobante_id).filter(
@@ -300,8 +362,19 @@ def procesar_ruc(db: Session, ruc: str, hasta: float) -> dict:
     """Baja lo pendiente de un RUC hasta el instante `hasta` (time.time())."""
     from app.queue_conn import redis_conn
 
-    hechos, avances, vistos, cliente = 0, 0, set(), None
+    hechos, avances, rescatados, vistos, cliente = 0, 0, 0, set(), None
     caidos: dict[str, int] = {}  # emisor -> comprobantes que fallaron del todo en este eslabon
+    anterior: list = []  # la consulta anterior, abierta solo si hace falta (False: no se pudo)
+
+    def respaldo():
+        if not anterior:
+            try:
+                anterior.append(consulta_anterior_del_ruc(db, ruc))
+            except (ErrorIngreso, ErrorCpe) as e:
+                logger.warning(f"Comprobantes de {ruc}: no se pudo abrir la consulta anterior ({e})")
+                anterior.append(False)
+        return anterior[0] or None
+
     try:
         cliente = cliente_del_ruc(db, ruc)
         while time.time() < hasta:
@@ -316,10 +389,14 @@ def procesar_ruc(db: Session, ruc: str, hasta: float) -> dict:
                 if time.time() >= hasta:
                     break
                 vistos.add(c.id)
-                # Algunos emisores dan 500 siempre (p. ej. las series FV.. de un emisor
-                # grande, 05/12/2026): tras 2 fallas completas, lo demas de ese emisor
-                # espera al siguiente eslabon en vez de gastar 8 intentos cada uno.
+                # Algunos emisores dan 500 siempre (el BCP, 05/12/2026): tras 2 fallas
+                # completas, lo demas de ese emisor va directo a la consulta anterior
+                # en vez de gastar 8 intentos cada uno (o espera al siguiente eslabon).
                 if caidos.get(c.ruc_emisor, 0) >= 2:
+                    consulta = respaldo() if se_puede_rescatar(c) else None
+                    if consulta and rescatar(db, consulta, c):
+                        hechos, avances, rescatados = hechos + 1, avances + 1, rescatados + 1
+                        time.sleep(PAUSA_ENTRE_COMPROBANTES_SEG)
                     continue
                 try:
                     avanzo = procesar_comprobante(db, cliente, c)
@@ -327,10 +404,14 @@ def procesar_ruc(db: Session, ruc: str, hasta: float) -> dict:
                     db.rollback()
                     cliente = cliente_del_ruc(db, ruc, renovar=True)
                     avanzo = procesar_comprobante(db, cliente, c)
-                hechos += 1
-                avances += int(avanzo)
                 if not avanzo and c.estado_consulta == "error":
                     caidos[c.ruc_emisor] = caidos.get(c.ruc_emisor, 0) + 1
+                if c.estado_consulta in ("error", "antiguo") and se_puede_rescatar(c):
+                    consulta = respaldo()
+                    if consulta and rescatar(db, consulta, c):
+                        avanzo, rescatados = True, rescatados + 1
+                hechos += 1
+                avances += int(avanzo)
                 time.sleep(PAUSA_ENTRE_COMPROBANTES_SEG)
     except (ErrorIngreso, TokenVencido) as e:
         db.rollback()
@@ -338,10 +419,11 @@ def procesar_ruc(db: Session, ruc: str, hasta: float) -> dict:
         redis_conn.set(CLAVE_PAUSA.format(ruc=ruc), "1", ex=PAUSA_SIN_INGRESO_SEG)
         return {"ruc": ruc, "hechos": hechos, "avances": avances, "error": str(e)}
     logger.info(
-        f"Comprobantes de {ruc}: {hechos} procesados, {avances} resueltos "
+        f"Comprobantes de {ruc}: {hechos} procesados, {avances} resueltos, {rescatados} por la consulta anterior "
         f"({cliente.llamadas} llamadas, {cliente.fallas} fallas)"
     )
-    return {"ruc": ruc, "hechos": hechos, "avances": avances, "llamadas": cliente.llamadas, "fallas": cliente.fallas}
+    return {"ruc": ruc, "hechos": hechos, "avances": avances, "rescatados": rescatados,
+            "llamadas": cliente.llamadas, "fallas": cliente.fallas}
 
 
 # ---------------------------------------------------------------- trabajos
@@ -453,6 +535,11 @@ def descargar_a_pedido(db: Session, comprobante: CpeComprobante) -> CpeComproban
         db.rollback()
         cliente = cliente_del_ruc(db, comprobante.ruc, renovar=True, intentos=INTENTOS_A_PEDIDO)
         procesar_comprobante(db, cliente, comprobante)
+    if comprobante.estado_consulta in ("error", "antiguo") and se_puede_rescatar(comprobante):
+        try:
+            rescatar(db, consulta_anterior_del_ruc(db, comprobante.ruc), comprobante)
+        except (ErrorIngreso, ErrorCpe) as e:
+            logger.warning(f"Comprobante {comprobante.serie}-{comprobante.numero}: sin consulta anterior ({e})")
     db.refresh(comprobante)
     return comprobante
 
@@ -496,6 +583,8 @@ def detalle_de(datos: dict | None) -> dict | None:
     """El JSON de SUNAT ordenado para la pantalla: emisor, receptor, items, totales y relacionados."""
     if not datos:
         return None
+    if isinstance(datos.get("reporte_sunat"), dict):  # vino de la consulta anterior (rescatar)
+        return {**datos["reporte_sunat"], "de_reporte": True}
     emisor, receptor = datos.get("datosEmisor") or {}, datos.get("datosReceptor") or {}
     bloque, campos = datos.get("procedenciaMasiva"), TOTALES_OSE
     if not isinstance(bloque, dict) or not bloque:
@@ -609,7 +698,7 @@ def zip_del_mes(db: Session, ruc: str, periodo: str, libro: str | None, destino)
     with zipfile.ZipFile(destino, "w", zipfile.ZIP_DEFLATED) as z:
         for c in filas:
             carpeta = CARPETAS.get(c.libro, c.libro)
-            estados = {a.tipo: a.estado for a in c.archivos}
+            estados = {a.tipo: ("reporte" if es_reporte(a) and a.estado == "ok" else a.estado) for a in c.archivos}
             for a in c.archivos:
                 if a.estado != "ok" or not a.referencia:
                     continue
@@ -691,7 +780,7 @@ def resumen_por_ruc(db: Session, rucs: list[str], periodo: str) -> dict[str, dic
             fila["sin_sustento"] += n
         elif estado in ("no_existe", "antiguo"):
             fila["sin_sunat"] += n
-        elif estado == "ok":
+        elif estado in ("ok", "reporte"):
             fila["listos"] += n
         else:
             fila["por_bajar"] += n
@@ -730,11 +819,19 @@ def es_adjunto(a: CpeArchivo) -> bool:
     return bool(a.referencia and "/manual/" in a.referencia)
 
 
+def es_reporte(a: CpeArchivo) -> bool:
+    """El "PDF" es el reporte armado con la consulta anterior de SUNAT (rescatar), no el original."""
+    return bool(a.referencia and "/reporte/" in a.referencia)
+
+
 def puede_adjuntar(c: CpeComprobante) -> bool:
-    """Se adjunta el sustento cuando SUNAT no lo da: manuales, "no existe" o antiguos, o para cambiar un adjunto."""
+    """
+    Se adjunta el sustento cuando SUNAT no lo da: manuales, "no existe" o
+    antiguos, los que solo tienen el reporte de SUNAT, o para cambiar un adjunto.
+    """
     pdf = next((a for a in c.archivos if a.tipo == "pdf"), None)
     if pdf is not None and pdf.estado == "ok":
-        return es_adjunto(pdf)
+        return es_adjunto(pdf) or es_reporte(pdf)
     return c.estado_consulta in ("manual", "no_existe", "antiguo") or (pdf is not None and pdf.estado in ("no_existe", "antiguo"))
 
 
@@ -768,7 +865,13 @@ def quitar_adjunto(db: Session, c: CpeComprobante) -> None:
     pdf = next((a for a in c.archivos if a.tipo == "pdf"), None)
     if pdf is None or not es_adjunto(pdf):
         raise AdjuntoInvalido("Este comprobante no tiene un PDF adjuntado por el estudio.")
-    vuelve = c.estado_consulta if c.estado_consulta in ("manual", "no_existe", "antiguo") else "no_existe"
-    pdf.estado, pdf.referencia, pdf.nombre, pdf.tamano, pdf.sha256 = vuelve, None, None, None, None
+    datos = c.datos or {}
+    if c.estado_consulta == "reporte" and datos.get("reporte_ref"):
+        # Vuelve el reporte de SUNAT que estaba antes del adjunto.
+        pdf.referencia, pdf.nombre, pdf.estado = datos["reporte_ref"], datos.get("reporte_nombre"), "ok"
+        pdf.tamano = pdf.sha256 = None
+    else:
+        vuelve = c.estado_consulta if c.estado_consulta in ("manual", "no_existe", "antiguo") else "no_existe"
+        pdf.estado, pdf.referencia, pdf.nombre, pdf.tamano, pdf.sha256 = vuelve, None, None, None, None
     pdf.actualizado_en = _ahora()
     db.commit()

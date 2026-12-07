@@ -21,7 +21,7 @@ from app.acceso import filtrar_empresas_visibles, obtener_empresa_visible
 from app.almacenamiento import AlmacenamientoError, leer_documento
 from app.cpe import (
     CLAVE_CADENA, CLAVE_PAUSA, MAX_ADJUNTO, AdjuntoInvalido, archivo_suelto, avance_del_mes, descargar_a_pedido,
-    detalle_de, es_adjunto, guardar_adjunto, pedir_lo_que_falta, puede_adjuntar, quitar_adjunto, resumen_por_ruc,
+    detalle_de, es_adjunto, es_reporte, guardar_adjunto, pedir_lo_que_falta, puede_adjuntar, quitar_adjunto, resumen_por_ruc,
     sincronizar_lista, zip_del_mes,
 )
 from app.cpe_sunat import ErrorIngreso
@@ -67,7 +67,7 @@ def _item(c: CpeComprobante, con_detalle: bool = False) -> CpeComprobanteItem:
         fecha_emision=c.fecha_emision, ruc_emisor=c.ruc_emisor, doc_contraparte=c.doc_contraparte,
         nombre_contraparte=c.nombre_contraparte, moneda=c.moneda, total=c.total, origen=c.origen,
         estado_sunat=c.estado_sunat, estado_consulta=c.estado_consulta, error=c.error,
-        archivos=[CpeArchivoItem(tipo=a.tipo, estado=a.estado, nombre=a.nombre, tamano=a.tamano, adjunto=es_adjunto(a))
+        archivos=[CpeArchivoItem(tipo=a.tipo, estado=a.estado, nombre=a.nombre, tamano=a.tamano, adjunto=es_adjunto(a), reporte=es_reporte(a))
                   for a in c.archivos],
         detalle=detalle_de(c.datos) if con_detalle else None,
         puede_adjuntar=puede_adjuntar(c),
@@ -172,8 +172,10 @@ def archivo(empresa_id: str, comprobante_id: str, tipo: str, suelto: bool = Fals
     if not zipfile.is_zipfile(io.BytesIO(contenido)):  # adjuntado por el estudio: PDF o imagen tal cual
         nombre = re.sub(r"[^\w.\-]", "_", a.nombre or f"{c.serie}-{c.numero}.pdf")
         tipo_mime = mimetypes.guess_type(nombre)[0] or "application/octet-stream"
-        return Response(content=contenido, media_type=tipo_mime,
-                        headers={"Content-Disposition": f'inline; filename="{nombre}"', "Cache-Control": "no-store"})
+        cabeceras = {"Content-Disposition": f'inline; filename="{nombre}"', "Cache-Control": "no-store"}
+        if tipo_mime == "text/html":  # reporte de la consulta anterior: sin scripts aunque se abra suelto
+            cabeceras["Content-Security-Policy"] = "sandbox"
+        return Response(content=contenido, media_type=tipo_mime, headers=cabeceras)
     adentro = archivo_suelto(contenido, tipo) if suelto else None
     if adentro:
         nombre = re.sub(r"[^\w.\-]", "_", adentro[1])
