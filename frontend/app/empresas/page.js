@@ -749,7 +749,7 @@ function EmpresasPageContenido() {
                     onEntrarRentaAnual={() => entrarDirectoARentaAnual(e.id)}
                     entrandoRemype={!!entrandoRemype[e.id]}
                     onEntrarRemype={() => entrarDirectoARemype(e.id)}
-                    onClavePlame={puedeClave ? () => setClavePlame({ empresa_id: e.id, ruc: e.ruc, razon_social: e.razon_social }) : null}
+                    onClavePlame={puedeClave ? (motivo = "plame") => setClavePlame({ empresa_id: e.id, ruc: e.ruc, razon_social: e.razon_social, motivo }) : null}
                     cci={cciBono.porEmpresa[e.id]}
                     onRevisarCci={() => cciBono.revisar(e.id)}
                     bonoOficial={cciBono.bono ? cciBono.bono[e.id] : undefined}
@@ -774,6 +774,7 @@ function EmpresasPageContenido() {
         <VentanaClaveSol
           empresa={clavePlame}
           tienePin={tienePin}
+          motivo={clavePlame.motivo}
           onPinCreado={() => setTienePin(true)}
           onCerrar={() => setClavePlame(null)}
         />
@@ -1020,11 +1021,24 @@ function TarjetaEmpresa({
           {entrandoRemype ? "Entrando..." : "REMYPE"}
         </button>
 
+        {/* Todas las empresas, para quien tiene el permiso: con el PIN se ve la Clave SOL para
+            cualquier uso (pide el motivo; queda en el historial que ve el administrador). */}
+        {onClavePlame && (
+          <button
+            onClick={() => onClavePlame(null)}
+            title="Con tu PIN ves el RUC, el usuario y la Clave SOL para copiarlos (otro programa de SUNAT o para compartirla). Pide el motivo y queda registrado."
+            className="inline-flex items-center gap-1.5 rounded-lg bg-accent-light px-2.5 py-1.5 text-xs font-bold text-accent transition-all duration-300 ease-out hover:-translate-y-0.5"
+          >
+            <KeyRound size={13} strokeWidth={2} />
+            Clave SOL
+          </button>
+        )}
+
         {/* Solo empresas obligadas a la PLAME (por su historial, sus recibos por
             honorarios recibidos o la obligacion marcada): copia su clave SOL con el PIN. */}
         {e.obligada_plame && onClavePlame && (
           <button
-            onClick={onClavePlame}
+            onClick={() => onClavePlame("plame")}
             title={LEYENDA_PLAME}
             className="inline-flex items-center gap-1.5 rounded-lg bg-accent-light px-2.5 py-1.5 text-xs font-bold text-accent transition-all duration-300 ease-out hover:-translate-y-0.5"
           >
