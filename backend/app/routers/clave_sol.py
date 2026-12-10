@@ -1,16 +1,22 @@
 """
-Clave SOL para la PLAME.
+Clave SOL de una empresa, con el PIN de cada usuario.
 
-La PLAME (PDT 601) se presenta en un programa de SUNAT que pide el RUC, el
-usuario y la clave SOL a mano. Con un PIN de 4 digitos propio, cada usuario
-ve esos datos de una empresa que ya puede ver (admin: todas; miembro: las
-asignadas) y los copia.
+Nacio para la PLAME (un programa de SUNAT que pide el RUC, el usuario y la
+clave SOL a mano) y desde el 10/12/2026 sirve para cualquier uso: otro
+programa de SUNAT, compartirla con una persona u otro. Con un PIN de 4 digitos
+propio, cada usuario ve esos datos de una empresa que ya puede ver (admin:
+todas; miembro: las de su cartera) y los copia.
+
+- Permiso: un admin siempre; un miembro solo si un admin se lo dio en Mi
+  equipo (Membresia.puede_ver_clave_sol).
+- Cada vista pide un motivo (plame | programa | compartir | otro; con quien o
+  para que en los dos ultimos) y queda en VistaClaveSol; el admin ve el
+  historial de cada empresa.
 
 - El PIN se crea o cambia con la contrasena de la cuenta: una sesion abierta
   olvidada no basta para crear un PIN y sacar claves.
 - Tras PIN_INTENTOS_MAX PIN errados seguidos el PIN queda bloqueado
   PIN_MINUTOS_BLOQUEO minutos.
-- Cada vista queda registrada en VistaClaveSol.
 - Un PIN errado responde 400 (no 401): el tablero cierra la sesion ante un 401.
 """
 import logging
@@ -21,9 +27,10 @@ from sqlalchemy.orm import Session
 
 from app.acceso import obtener_empresa_visible
 from app.database import get_db
-from app.deps import get_usuario_actual
+from app.deps import get_admin_actual, get_usuario_actual
+from app.membresias import puede_ver_clave_sol
 from app.models import CredencialSol, Usuario, VistaClaveSol
-from app.schemas import ClaveSolResponse, EstadoPinResponse, GuardarPinRequest, VerClaveSolRequest
+from app.schemas import ClaveSolResponse, EstadoPinResponse, GuardarPinRequest, VerClaveSolRequest, VistaClaveSolItem
 from app.security import descifrar_clave_sol, hash_password, verify_password
 
 logger = logging.getLogger("app.routers.clave_sol")
@@ -44,8 +51,9 @@ def _bloqueado_hasta(usuario: Usuario, ahora: datetime) -> datetime | None:
 
 
 @router.get("/auth/pin", response_model=EstadoPinResponse)
-def estado_pin(usuario: Usuario = Depends(get_usuario_actual)):
-    return EstadoPinResponse(tiene_pin=usuario.tiene_pin, bloqueado_hasta=_bloqueado_hasta(usuario, datetime.now(timezone.utc)))
+def estado_pin(usuario: Usuario = Depends(get_usuario_actual), db: Session = Depends(get_db)):
+    return EstadoPinResponse(tiene_pin=usuario.tiene_pin, bloqueado_hasta=_bloqueado_hasta(usuario, datetime.now(timezone.utc)),
+                             puede_ver_clave_sol=puede_ver_clave_sol(db, usuario))
 
 
 @router.post("/auth/pin", response_model=EstadoPinResponse)
@@ -62,7 +70,7 @@ def guardar_pin(
     usuario.pin_bloqueado_hasta = None
     db.commit()
     logger.info(f"PIN de clave SOL guardado por {usuario.email}")
-    return EstadoPinResponse(tiene_pin=True)
+    return EstadoPinResponse(tiene_pin=True, puede_ver_clave_sol=puede_ver_clave_sol(db, usuario))
 
 
 @router.post("/empresas/{empresa_id}/clave-sol/ver", response_model=ClaveSolResponse)
@@ -74,6 +82,17 @@ def ver_clave_sol(
     db: Session = Depends(get_db),
 ):
     empresa = obtener_empresa_visible(empresa_id, usuario, db)
+    # Antes del PIN: sin permiso no se gasta ningun intento.
+    if not puede_ver_clave_sol(db, usuario):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="No tienes permiso para ver la Clave SOL. Pideselo a un administrador del estudio (Mi equipo).",
+        )
+    if data.motivo in ("compartir", "otro") and not data.detalle:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Escribe con quien la compartes" if data.motivo == "compartir" else "Escribe para que la necesitas",
+        )
     if not usuario.pin_hash:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Primero crea tu PIN de 4 digitos.")
     ahora = datetime.now(timezone.utc)
@@ -109,9 +128,10 @@ def ver_clave_sol(
         db.commit()
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Esta empresa no tiene credenciales SOL guardadas.")
     clave = descifrar_clave_sol(credencial.clave_cifrada, credencial.dek_cifrada)
-    db.add(VistaClaveSol(tenant_id=usuario.tenant_id, usuario_id=usuario.id, empresa_id=empresa.id, motivo="plame"))
+    db.add(VistaClaveSol(tenant_id=usuario.tenant_id, usuario_id=usuario.id, empresa_id=empresa.id,
+                         motivo=data.motivo, detalle=data.detalle))
     db.commit()
-    logger.info(f"Clave SOL de {empresa.ruc} vista por {usuario.email} (PLAME)")
+    logger.info(f"Clave SOL de {empresa.ruc} vista por {usuario.email} (motivo: {data.motivo})")
     response.headers["Cache-Control"] = "no-store"
     return ClaveSolResponse(
         ruc=empresa.ruc,
@@ -120,3 +140,27 @@ def ver_clave_sol(
         clave_sol=clave,
         visible_seg=SEGUNDOS_VISIBLE,
     )
+
+
+@router.get("/empresas/{empresa_id}/clave-sol/vistas", response_model=list[VistaClaveSolItem])
+def historial_clave_sol(
+    empresa_id: str,
+    usuario: Usuario = Depends(get_admin_actual),
+    db: Session = Depends(get_db),
+):
+    """Quien vio la Clave SOL de la empresa, cuando y para que (solo admin; las 100 ultimas de este estudio)."""
+    empresa = obtener_empresa_visible(empresa_id, usuario, db)
+    filas = (
+        db.query(VistaClaveSol, Usuario)
+        .join(Usuario, Usuario.id == VistaClaveSol.usuario_id)
+        .filter(VistaClaveSol.empresa_id == empresa.id, VistaClaveSol.tenant_id == usuario.tenant_id)
+        .order_by(VistaClaveSol.creado_en.desc())
+        .limit(100)
+    )
+    return [
+        VistaClaveSolItem(
+            creado_en=v.creado_en, motivo=v.motivo, detalle=v.detalle,
+            usuario=" ".join(p for p in (u.nombre, u.apellidos) if p) or u.email,
+        )
+        for v, u in filas
+    ]

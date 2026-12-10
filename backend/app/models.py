@@ -7,7 +7,7 @@ import uuid
 from datetime import date, datetime, timezone
 
 from sqlalchemy import (
-    String, Boolean, Date, DateTime, ForeignKey, UniqueConstraint, Integer, JSON, LargeBinary, Float, Text
+    String, Boolean, Date, DateTime, ForeignKey, UniqueConstraint, Integer, JSON, LargeBinary, Float, Text, false as sa_false
 )
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
@@ -250,14 +250,16 @@ class CredencialSol(Base):
 
 
 class VistaClaveSol(Base):
-    """Cada vez que un usuario vio la clave SOL de una empresa con su PIN (boton PLAME)."""
+    """Cada vez que un usuario vio la Clave SOL de una empresa con su PIN, con el motivo que dio."""
     __tablename__ = "vistas_clave_sol"
 
     id: Mapped[str] = mapped_column(UUID(as_uuid=False), primary_key=True, default=_uuid)
     tenant_id: Mapped[str] = mapped_column(UUID(as_uuid=False), ForeignKey("tenants.id"), nullable=False, index=True)
     usuario_id: Mapped[str] = mapped_column(UUID(as_uuid=False), ForeignKey("usuarios.id"), nullable=False, index=True)
     empresa_id: Mapped[str] = mapped_column(UUID(as_uuid=False), ForeignKey("empresas.id"), nullable=False, index=True)
+    # plame | programa (otro programa de SUNAT) | compartir (con una persona) | otro
     motivo: Mapped[str] = mapped_column(String(20), default="plame", nullable=False)
+    detalle: Mapped[str | None] = mapped_column(String(200), nullable=True)  # con quien o para que
     creado_en: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now, nullable=False)
 
 
@@ -1417,6 +1419,9 @@ class Membresia(Base):
     tenant_id: Mapped[str] = mapped_column(UUID(as_uuid=False), ForeignKey("tenants.id"), nullable=False, index=True)
     rol: Mapped[str] = mapped_column(String(20), nullable=False, default="miembro")
     activo: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    # Ver la Clave SOL de sus empresas con su PIN (app/routers/clave_sol.py). Un admin siempre puede;
+    # a un miembro se lo da o quita el admin en Mi equipo.
+    puede_ver_clave_sol: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default=sa_false())
     creado_en: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now, nullable=False)
     desactivado_en: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 

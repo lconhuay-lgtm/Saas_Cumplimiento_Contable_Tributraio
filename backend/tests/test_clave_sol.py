@@ -1,7 +1,7 @@
 """
-Clave SOL para la PLAME (app/routers/clave_sol.py): PIN de 4 digitos por
-usuario, ver RUC/usuario/clave de una empresa visible, bloqueo tras PIN
-errados y registro de cada vista.
+Clave SOL con PIN (app/routers/clave_sol.py): PIN de 4 digitos por usuario,
+ver RUC/usuario/clave de una empresa visible, bloqueo tras PIN errados,
+permiso por miembro (Mi equipo), motivo de cada vista e historial del admin.
 """
 from datetime import datetime, timedelta, timezone
 
@@ -15,10 +15,17 @@ def _crear_pin(client, headers, pin="2580"):
     return client.post("/auth/pin", json={"pin": pin, "password": CLAVE_CUENTA}, headers=headers)
 
 
+def _permiso(client, db, ctx, puede=True):
+    miembro = db.query(Usuario).filter(Usuario.email == "miembro@example.com").one()
+    r = client.put(f"/equipo/miembros/{miembro.id}/clave-sol", json={"puede": puede}, headers=ctx["headers_admin"])
+    assert r.status_code == 200, r.text
+    return r.json()
+
+
 def test_crear_pin_pide_la_contrasena_y_rechaza_pins_obvios(client, db_session):
     ctx = _armar_tenant_con_miembro(client, db_session)
     h = ctx["headers_miembro"]
-    assert client.get("/auth/pin", headers=h).json() == {"tiene_pin": False, "bloqueado_hasta": None}
+    assert client.get("/auth/pin", headers=h).json() == {"tiene_pin": False, "bloqueado_hasta": None, "puede_ver_clave_sol": False}
     assert client.get("/auth/me", headers=h).json()["tiene_pin"] is False
 
     assert client.post("/auth/pin", json={"pin": "2580", "password": "otra"}, headers=h).status_code == 400
@@ -34,6 +41,7 @@ def test_crear_pin_pide_la_contrasena_y_rechaza_pins_obvios(client, db_session):
 
 def test_ver_clave_sol_con_pin_solo_de_empresas_visibles(client, db_session):
     ctx = _armar_tenant_con_miembro(client, db_session)
+    _permiso(client, db_session, ctx)
     h = ctx["headers_miembro"]
     url = f"/empresas/{ctx['empresa_asignada_id']}/clave-sol/ver"
 
@@ -59,6 +67,7 @@ def test_ver_clave_sol_con_pin_solo_de_empresas_visibles(client, db_session):
 
 def test_pin_errado_bloquea_y_no_cierra_la_sesion(client, db_session):
     ctx = _armar_tenant_con_miembro(client, db_session)
+    _permiso(client, db_session, ctx)
     h = ctx["headers_miembro"]
     url = f"/empresas/{ctx['empresa_asignada_id']}/clave-sol/ver"
     _crear_pin(client, h)
@@ -82,3 +91,48 @@ def test_pin_errado_bloquea_y_no_cierra_la_sesion(client, db_session):
     db_session.commit()
     assert _crear_pin(client, h, "8642").status_code == 200
     assert client.post(url, json={"pin": "8642"}, headers=h).status_code == 200
+
+
+def test_permiso_por_miembro_y_motivo(client, db_session):
+    ctx = _armar_tenant_con_miembro(client, db_session)
+    h, ha = ctx["headers_miembro"], ctx["headers_admin"]
+    url = f"/empresas/{ctx['empresa_asignada_id']}/clave-sol/ver"
+    _crear_pin(client, h)
+
+    # Sin permiso: 403 antes del PIN (no gasta intentos) y el tablero no ofrece el boton.
+    assert client.get("/auth/me", headers=h).json()["puede_ver_clave_sol"] is False
+    r = client.post(url, json={"pin": "0000"}, headers=h)
+    assert r.status_code == 403 and "administrador" in r.json()["detail"]
+    assert db_session.query(Usuario).filter(Usuario.email == "miembro@example.com").one().pin_intentos_fallidos == 0
+    # El admin siempre puede, y en Mi equipo se ve asi.
+    assert client.get("/auth/me", headers=ha).json()["puede_ver_clave_sol"] is True
+    equipo = {m["email"]: m for m in client.get("/equipo", headers=ha).json()}
+    assert equipo["miembro@example.com"]["puede_ver_clave_sol"] is False
+    assert all(m["puede_ver_clave_sol"] for m in equipo.values() if m["rol"] == "admin")
+    # Solo un admin da el permiso.
+    miembro = db_session.query(Usuario).filter(Usuario.email == "miembro@example.com").one()
+    assert client.put(f"/equipo/miembros/{miembro.id}/clave-sol", json={"puede": True}, headers=h).status_code == 403
+
+    assert _permiso(client, db_session, ctx)["puede_ver_clave_sol"] is True
+    assert client.get("/auth/pin", headers=h).json()["puede_ver_clave_sol"] is True
+    # Compartir u otro piden con quien o para que; PLAME y otro programa no.
+    for motivo in ("compartir", "otro"):
+        r = client.post(url, json={"pin": "2580", "motivo": motivo, "detalle": "  "}, headers=h)
+        assert r.status_code == 400, motivo
+    assert client.post(url, json={"pin": "2580", "motivo": "nada"}, headers=h).status_code == 422
+    assert client.post(url, json={"pin": "2580", "motivo": "programa"}, headers=h).status_code == 200
+    assert client.post(url, json={"pin": "2580", "motivo": "compartir", "detalle": "Ana Ruiz (auditora)"},
+                       headers=h).status_code == 200
+    assert client.post(url, json={"pin": "2580"}, headers=h).status_code == 200  # el boton PLAME de siempre
+
+    # Historial: solo el admin, lo mas nuevo primero, con nombre o correo.
+    hist = f"/empresas/{ctx['empresa_asignada_id']}/clave-sol/vistas"
+    assert client.get(hist, headers=h).status_code == 403
+    vistas = client.get(hist, headers=ha).json()
+    assert [(v["motivo"], v["detalle"]) for v in vistas] == [
+        ("plame", None), ("compartir", "Ana Ruiz (auditora)"), ("programa", None)]
+    assert vistas[0]["usuario"]
+
+    # Quitado el permiso, ya no.
+    _permiso(client, db_session, ctx, puede=False)
+    assert client.post(url, json={"pin": "2580"}, headers=h).status_code == 403

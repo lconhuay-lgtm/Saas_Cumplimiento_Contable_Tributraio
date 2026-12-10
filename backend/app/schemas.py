@@ -32,6 +32,7 @@ class UsuarioResponse(BaseModel):
     nombre: str | None = None
     apellidos: str | None = None
     tiene_pin: bool = False
+    puede_ver_clave_sol: bool = False  # admin, o miembro con el permiso (Mi equipo)
 
     class Config:
         from_attributes = True
@@ -61,10 +62,15 @@ class MiembroEquipoResponse(BaseModel):
     empresa_ids: list[str] = []
     otros_estudios: int = 0  # en cuantos estudios mas trabaja esta persona
     responsable_ids: list[str] = []  # de su cartera, las que tiene como responsable
+    puede_ver_clave_sol: bool = False  # admin siempre; miembro si se lo dio un admin
 
 
 class CambiarRolMiembroRequest(BaseModel):
     rol: str
+
+
+class PermisoClaveSolRequest(BaseModel):
+    puede: bool
 
 
 class CarteraMiembroRequest(BaseModel):
@@ -1524,10 +1530,26 @@ class GuardarPinRequest(BaseModel):
 class EstadoPinResponse(BaseModel):
     tiene_pin: bool
     bloqueado_hasta: datetime | None = None
+    puede_ver_clave_sol: bool = False
 
 
 class VerClaveSolRequest(BaseModel):
     pin: str = Field(pattern=r"^\d{4}$")
+    # plame | programa (otro programa de SUNAT) | compartir (con una persona) | otro
+    motivo: str = Field(default="plame", pattern=r"^(plame|programa|compartir|otro)$")
+    detalle: str | None = Field(default=None, max_length=200)
+
+    @field_validator("detalle")
+    @classmethod
+    def _sin_espacios(cls, valor: str | None) -> str | None:
+        return (valor or "").strip() or None
+
+
+class VistaClaveSolItem(BaseModel):
+    creado_en: datetime
+    usuario: str  # nombre y apellidos, o el correo
+    motivo: str
+    detalle: str | None = None
 
 
 class ClaveSolResponse(BaseModel):

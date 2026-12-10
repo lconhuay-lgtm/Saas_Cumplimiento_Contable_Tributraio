@@ -11,6 +11,7 @@ import {
   Crown,
   Loader2,
   Mail,
+  KeyRound,
   Pencil,
   RefreshCw,
   Send,
@@ -411,6 +412,32 @@ export default function EquipoPage() {
                         </div>
                       )}
                     </div>
+
+                    {/* Clave SOL con su PIN: un admin siempre; a un usuario se la da o quita el admin. */}
+                    <label
+                      className={`mt-2 flex items-center justify-between gap-2 rounded-xl bg-slate-50 px-3 py-2.5 text-xs font-semibold text-slate-600 ${
+                        m.rol === "admin" ? "" : "cursor-pointer"
+                      }`}
+                      title="Con su PIN puede ver la Clave SOL de las empresas que ve (PLAME, otro programa de SUNAT o para compartirla). Cada vista queda en el historial de la empresa."
+                    >
+                      <span className="flex items-center gap-1.5">
+                        <KeyRound size={13} strokeWidth={2} />
+                        {m.rol === "admin" ? "Ve la Clave SOL (administrador)" : "Puede ver la Clave SOL"}
+                      </span>
+                      <input
+                        type="checkbox"
+                        className="h-4 w-4 accent-accent"
+                        checked={m.puede_ver_clave_sol}
+                        disabled={m.rol === "admin"}
+                        onChange={(e) => {
+                          const puede = e.target.checked;
+                          accion(
+                            () => api.permisoClaveSol(m.usuario_id, puede),
+                            `${nombreDe(m)} ${puede ? "ya puede" : "ya no puede"} ver la Clave SOL.`,
+                          );
+                        }}
+                      />
+                    </label>
 
                     <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
                       <SelectorRol

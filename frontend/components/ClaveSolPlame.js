@@ -13,6 +13,14 @@ export const LEYENDA_PLAME =
 
 const SEGUNDOS_POR_DEFECTO = 60;
 
+// Para que se pide la clave (queda en el historial que ve el administrador).
+export const MOTIVOS_CLAVE_SOL = [
+  { valor: "plame", texto: "Presentar la PLAME" },
+  { valor: "programa", texto: "Otro programa de SUNAT (PDT, PDB...)" },
+  { valor: "compartir", texto: "Compartirla con una persona", pide: "¿Con quién?" },
+  { valor: "otro", texto: "Otro", pide: "¿Para qué?" },
+];
+
 // Boton chico al lado del nombre de la empresa.
 export function BotonPlame({ onClick, className = "" }) {
   return (
@@ -95,7 +103,11 @@ function FilaDato({ etiqueta, valor, secreto }) {
  * - "aviso": novedad (se abre sola desde el Sidebar mientras el usuario no tenga PIN).
  * - "pedir": viene del boton PLAME de una empresa; si el usuario no tiene PIN, pasa a "crear".
  */
-export default function VentanaClaveSol({ empresa = null, modo: modoInicial = "pedir", tienePin = true, onCerrar, onPinCreado }) {
+// motivo: "plame" desde los botones PLAME; null desde "Ver Clave SOL" (el usuario elige para qué).
+export default function VentanaClaveSol({ empresa = null, modo: modoInicial = "pedir", tienePin = true, motivo: motivoFijo = "plame", onCerrar, onPinCreado }) {
+  const [motivo, setMotivo] = useState(motivoFijo || "");
+  const [detalle, setDetalle] = useState("");
+  const pideDetalle = MOTIVOS_CLAVE_SOL.find((m) => m.valor === motivo)?.pide;
   const [modo, setModo] = useState(modoInicial === "pedir" && !tienePin ? "crear" : modoInicial);
   const [pin, setPin] = useState("");
   const [pin2, setPin2] = useState("");
@@ -160,11 +172,13 @@ export default function VentanaClaveSol({ empresa = null, modo: modoInicial = "p
 
   async function verClave(e) {
     e.preventDefault();
+    if (!motivo) return setError("Elige para qué necesitas la clave.");
+    if (pideDetalle && !detalle.trim()) return setError(pideDetalle);
     if (pin.length !== 4) return setError("Escribe tu PIN de 4 digitos.");
     setEnviando(true);
     setError("");
     try {
-      const r = await api.verClaveSol(empresa.empresa_id, pin);
+      const r = await api.verClaveSol(empresa.empresa_id, pin, motivo, pideDetalle ? detalle.trim() : null);
       setPin("");
       setDatos(r);
       setRestante(r.visible_seg || SEGUNDOS_POR_DEFECTO);
@@ -177,11 +191,12 @@ export default function VentanaClaveSol({ empresa = null, modo: modoInicial = "p
     }
   }
 
+  const deLaPlame = motivoFijo === "plame";
   const titulo = {
     aviso: "Novedad: clave SOL para la PLAME",
     crear: "Crea tu PIN de 4 digitos",
-    pedir: "Clave SOL para la PLAME",
-    ver: "Clave SOL para la PLAME",
+    pedir: deLaPlame ? "Clave SOL para la PLAME" : "Ver Clave SOL",
+    ver: deLaPlame ? "Clave SOL para la PLAME" : "Clave SOL",
     listo: "Tu PIN quedo creado",
   }[modo];
   const Icono = modo === "aviso" ? Sparkles : modo === "listo" ? ShieldCheck : modo === "crear" ? Lock : KeyRound;
@@ -257,7 +272,7 @@ export default function VentanaClaveSol({ empresa = null, modo: modoInicial = "p
           {modo === "crear" && (
             <form onSubmit={crearPin} className="space-y-3">
               <p className="text-sm text-slate-600">
-                Con este PIN veras la clave SOL de tus empresas para la PLAME. Evita PIN obvios como 1111 o 1234.
+                Con este PIN veras la clave SOL de tus empresas (para la PLAME u otro uso). Evita PIN obvios como 1111 o 1234.
               </p>
               <div className="grid grid-cols-2 gap-3">
                 <CampoPin etiqueta="PIN nuevo" valor={pin} onCambio={setPin} autoFocus />
@@ -286,10 +301,53 @@ export default function VentanaClaveSol({ empresa = null, modo: modoInicial = "p
               {pinRecienCreado && (
                 <p className="rounded-lg bg-emerald-50 px-3 py-2 text-xs text-emerald-700">Tu PIN quedo guardado. Escribelo para ver la clave.</p>
               )}
-              <p className="text-sm text-slate-600">Escribe tu PIN para ver el RUC, el usuario y la clave SOL de esta empresa.</p>
-              <CampoPin etiqueta="Tu PIN" valor={pin} onCambio={setPin} autoFocus />
+              {!motivoFijo && (
+                <>
+                  <div className="rounded-xl bg-slate-50 px-3.5 py-3 text-xs leading-relaxed text-slate-600">
+                    <p>
+                      <strong>¿Solo quieres entrar a SUNAT?</strong> Usa el botón de ingreso directo de la empresa: entra sin mostrar la clave.
+                    </p>
+                    <p className="mt-1.5">
+                      <strong>¿Para otra persona?</strong> Lo más seguro es que el cliente le cree un usuario secundario SOL con permisos
+                      limitados. Si quien la recibe cambia la clave, los robots dejan de entrar hasta que la actualices aquí.
+                    </p>
+                  </div>
+                  <label className="block text-xs font-semibold text-slate-500">
+                    ¿Para qué la necesitas?
+                    <select
+                      value={motivo}
+                      onChange={(e) => {
+                        setMotivo(e.target.value);
+                        setError("");
+                      }}
+                      className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm text-ink focus:border-accent focus:outline-none"
+                    >
+                      <option value="">Elige un motivo</option>
+                      {MOTIVOS_CLAVE_SOL.map((m) => (
+                        <option key={m.valor} value={m.valor}>
+                          {m.texto}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  {pideDetalle && (
+                    <label className="block text-xs font-semibold text-slate-500">
+                      {pideDetalle}
+                      <input
+                        value={detalle}
+                        maxLength={200}
+                        onChange={(e) => setDetalle(e.target.value)}
+                        placeholder={motivo === "compartir" ? "Nombre y empresa de la persona" : "Para qué la usarás"}
+                        className="mt-1 w-full rounded-lg border border-slate-200 px-3 py-2 text-sm text-ink focus:border-accent focus:outline-none"
+                      />
+                    </label>
+                  )}
+                </>
+              )}
+              <p className="text-sm text-slate-600">Escribe tu PIN para ver el RUC, el usuario y la clave SOL de esta empresa. Queda registrado, con el motivo.</p>
+              <CampoPin etiqueta="Tu PIN" valor={pin} onCambio={setPin} autoFocus={Boolean(motivoFijo)} />
               {error && <p className="rounded-lg bg-red-50 px-3 py-2 text-xs text-red-600">{error}</p>}
-              <button type="submit" disabled={enviando || pin.length !== 4} className={botonPrincipal}>
+              <button type="submit" disabled={enviando || pin.length !== 4 || !motivo || (pideDetalle && !detalle.trim())} className={botonPrincipal}>
                 {enviando && <Loader2 size={15} strokeWidth={2} className="animate-spin" />}
                 Ver clave SOL
               </button>

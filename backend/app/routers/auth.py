@@ -8,7 +8,7 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.orm import Session
 
 from app.database import get_db
-from app.membresias import elegir_estudio_al_entrar, estudios_activos, membresia, recordar_estudio
+from app.membresias import elegir_estudio_al_entrar, estudios_activos, membresia, puede_ver_clave_sol, recordar_estudio
 from app.models import Membresia, Tenant, Usuario
 from app.schemas import (
     RegistroRequest,
@@ -127,8 +127,10 @@ def cambiar_estudio(
 
 
 @router.get("/me", response_model=UsuarioResponse)
-def me(usuario: Usuario = Depends(get_usuario_actual)):
-    return usuario
+def me(usuario: Usuario = Depends(get_usuario_actual), db: Session = Depends(get_db)):
+    r = UsuarioResponse.model_validate(usuario)
+    r.puede_ver_clave_sol = puede_ver_clave_sol(db, usuario)
+    return r
 
 
 @router.put("/perfil", response_model=UsuarioResponse)

@@ -151,3 +151,11 @@ def admins_activos(db: Session, tenant_id: str) -> int:
 
 def desactivar(m: Membresia) -> None:
     m.activo, m.desactivado_en = False, _ahora()
+
+
+def puede_ver_clave_sol(db: Session, usuario: Usuario) -> bool:
+    """Admin del estudio de la sesion: siempre. Miembro: si un admin le dio el permiso (Mi equipo)."""
+    if usuario.rol == "admin":
+        return True
+    m = membresia(db, usuario.id, usuario.tenant_id)
+    return bool(m and m.activo and m.puede_ver_clave_sol)

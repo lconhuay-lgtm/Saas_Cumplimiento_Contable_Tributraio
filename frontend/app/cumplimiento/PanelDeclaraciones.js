@@ -106,9 +106,10 @@ export default function PanelDeclaraciones() {
   const [detalle, setDetalle] = useState(null); // {fila, mes}
   const [clavePlame, setClavePlame] = useState(null); // fila de la empresa
   const [tienePin, setTienePin] = useState(true);
+  const [puedeClave, setPuedeClave] = useState(false);
 
   useEffect(() => {
-    api.estadoPin().then((r) => setTienePin(r.tiene_pin)).catch(() => {});
+    api.estadoPin().then((r) => { setTienePin(r.tiene_pin); setPuedeClave(Boolean(r.puede_ver_clave_sol)); }).catch(() => {});
   }, []);
 
   useEffect(() => {
@@ -446,7 +447,7 @@ export default function PanelDeclaraciones() {
                     </Link>
                     <div className="flex items-center gap-2">
                       <span className="text-xs text-slate-500">{f.ruc}</span>
-                      {presentaPlame(f) && <BotonPlame onClick={() => setClavePlame(f)} />}
+                      {puedeClave && presentaPlame(f) && <BotonPlame onClick={() => setClavePlame(f)} />}
                     </div>
                   </td>
                   {MESES_LARGOS.map((nombreMes, i) => {
@@ -534,7 +535,7 @@ export default function PanelDeclaraciones() {
           nombrePeriodo={`${MESES_LARGOS[detalle.mes - 1]} ${anioActivo}`}
           ultimo={ultimo}
           onCambiarControl={(formulario, controlar) => cambiarControl(detalle.fila, formulario, controlar)}
-          onClavePlame={() => setClavePlame(detalle.fila)}
+          onClavePlame={puedeClave ? () => setClavePlame(detalle.fila) : null}
           onCerrar={() => setDetalle(null)}
         />
       )}
@@ -608,7 +609,7 @@ function PanelDetallePeriodo({ fila, periodo, periodoTexto, nombrePeriodo, ultim
                       presentoPlame={formularios.some((f) => f.formulario === "0601")}
                     />
                   )}
-                  {codigo === "0601" && presentaPlame(fila) && (
+                  {codigo === "0601" && onClavePlame && presentaPlame(fila) && (
                     <div className="mt-2.5 border-t border-slate-100 pt-2.5">
                       <BotonPlame onClick={onClavePlame} />
                       <p className="mt-1 text-[10px] leading-snug text-slate-400">{LEYENDA_PLAME}</p>

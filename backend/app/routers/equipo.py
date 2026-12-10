@@ -11,6 +11,8 @@ Mi equipo: las personas del estudio, su rol y su cartera de empresas.
   compartian.
 - Siempre queda al menos un administrador.
 """
+import logging
+
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.orm import Session
 
@@ -19,7 +21,11 @@ from app.database import get_db
 from app.deps import get_admin_actual
 from app.membresias import admins_activos, desactivar, es_miembro_activo, membresia, miembros_activos
 from app.models import Empresa, Membresia, Usuario
-from app.schemas import CambiarRolMiembroRequest, CarteraMiembroRequest, MiembroEquipoResponse, QuitarMiembroRequest
+from app.schemas import (
+    CambiarRolMiembroRequest, CarteraMiembroRequest, MiembroEquipoResponse, PermisoClaveSolRequest, QuitarMiembroRequest,
+)
+
+logger = logging.getLogger("app.routers.equipo")
 
 router = APIRouter(prefix="/equipo", tags=["equipo"])
 
@@ -38,6 +44,7 @@ def _miembro(db: Session, usuario: Usuario, u: Usuario, m: Membresia) -> Miembro
         ultimo_login=u.ultimo_login, miembro_desde=m.creado_en, otros_estudios=otros,
         empresa_ids=[e.id for e in suyas],
         responsable_ids=[e.id for e in suyas if e.asignado_a_usuario_id == u.id],
+        puede_ver_clave_sol=m.rol == "admin" or bool(m.puede_ver_clave_sol),
     )
 
 
@@ -73,6 +80,21 @@ def cambiar_rol(
             {Usuario.rol: data.rol}, synchronize_session=False
         )
     db.commit()
+    return _miembro(db, usuario, u, m)
+
+
+@router.put("/miembros/{usuario_id}/clave-sol", response_model=MiembroEquipoResponse)
+def cambiar_permiso_clave_sol(
+    usuario_id: str,
+    data: PermisoClaveSolRequest,
+    usuario: Usuario = Depends(get_admin_actual),
+    db: Session = Depends(get_db),
+):
+    """Da o quita a un miembro el permiso de ver la Clave SOL con su PIN (un admin siempre puede)."""
+    u, m = _membresia_activa(db, usuario, usuario_id)
+    m.puede_ver_clave_sol = data.puede
+    db.commit()
+    logger.info(f"Clave SOL: {usuario.email} {'dio' if data.puede else 'quito'} el permiso a {u.email}")
     return _miembro(db, usuario, u, m)
 
 

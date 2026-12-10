@@ -201,6 +201,7 @@ function EmpresasPageContenido() {
   const [empresas, setEmpresas] = useState([]);
   const [clavePlame, setClavePlame] = useState(null); // empresa de la que se pide la clave SOL
   const [tienePin, setTienePin] = useState(true);
+  const [puedeClave, setPuedeClave] = useState(false);
   const [cargando, setCargando] = useState(true);
   const [error, setError] = useState("");
   // Trabajos en curso (consulta, ficha RUC, reporte tributario) viven en
@@ -245,7 +246,7 @@ function EmpresasPageContenido() {
       return;
     }
     cargar();
-    api.estadoPin().then((r) => setTienePin(r.tiene_pin)).catch(() => {});
+    api.estadoPin().then((r) => { setTienePin(r.tiene_pin); setPuedeClave(Boolean(r.puede_ver_clave_sol)); }).catch(() => {});
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -748,7 +749,7 @@ function EmpresasPageContenido() {
                     onEntrarRentaAnual={() => entrarDirectoARentaAnual(e.id)}
                     entrandoRemype={!!entrandoRemype[e.id]}
                     onEntrarRemype={() => entrarDirectoARemype(e.id)}
-                    onClavePlame={() => setClavePlame({ empresa_id: e.id, ruc: e.ruc, razon_social: e.razon_social })}
+                    onClavePlame={puedeClave ? () => setClavePlame({ empresa_id: e.id, ruc: e.ruc, razon_social: e.razon_social }) : null}
                     cci={cciBono.porEmpresa[e.id]}
                     onRevisarCci={() => cciBono.revisar(e.id)}
                     bonoOficial={cciBono.bono ? cciBono.bono[e.id] : undefined}
@@ -1021,7 +1022,7 @@ function TarjetaEmpresa({
 
         {/* Solo empresas obligadas a la PLAME (por su historial, sus recibos por
             honorarios recibidos o la obligacion marcada): copia su clave SOL con el PIN. */}
-        {e.obligada_plame && (
+        {e.obligada_plame && onClavePlame && (
           <button
             onClick={onClavePlame}
             title={LEYENDA_PLAME}

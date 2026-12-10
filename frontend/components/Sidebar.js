@@ -100,7 +100,7 @@ export default function Sidebar() {
   }, [usuario?.email_verificado]);
 
   useEffect(() => {
-    if (avisosRevisados && usuario && !usuario.tiene_pin && !avisoPinApartado()) setAvisoPin(true);
+    if (avisosRevisados && usuario?.puede_ver_clave_sol && !usuario.tiene_pin && !avisoPinApartado()) setAvisoPin(true);
   }, [avisosRevisados, usuario]);
 
   function cerrarAvisoPin() {
