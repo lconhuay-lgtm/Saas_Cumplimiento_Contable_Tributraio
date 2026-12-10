@@ -56,7 +56,7 @@ from app.scheduler_job import (
     encolar_deudas_diario, encolar_sire_programado, encolar_declaraciones_programado, encolar_detracciones_semanal,
     encolar_detracciones_carga_inicial, encolar_rxh_semanal, encolar_detracciones_diaria,
 )
-from app.jobs_liquidacion import encolar_liquidacion_automatica
+from app.jobs_liquidacion import encolar_historia_sire, encolar_liquidacion_automatica
 from app.cpe import encolar_descargas_nocturnas
 from app.huerfanos import marcar_jobs_huerfanos
 from app.database import SessionLocal
@@ -108,6 +108,11 @@ DECLARACIONES_MINUTO_UTC = int(os.environ.get("DECLARACIONES_MINUTO_UTC", "30"))
 #                                termina antes de la consulta masiva de las 6:00 a.m.
 LIQUIDACION_HORA_UTC = int(os.environ.get("LIQUIDACION_HORA_UTC", "6"))
 LIQUIDACION_MINUTO_UTC = int(os.environ.get("LIQUIDACION_MINUTO_UTC", "30"))
+#   HISTORIA_SIRE_HORA_UTC=23:00 -> 6:00 p.m. hora Peru: meses del SIRE que faltan de
+#                                   los 12 anteriores (~170 min, termina antes del
+#                                   chequeo del buzon de las 02:15 UTC).
+HISTORIA_SIRE_HORA_UTC = int(os.environ.get("HISTORIA_SIRE_HORA_UTC", "23"))
+HISTORIA_SIRE_MINUTO_UTC = int(os.environ.get("HISTORIA_SIRE_MINUTO_UTC", "0"))
 # Comprobantes de pago (app/cpe.py): despues de la Liquidacion en vivo, que
 # trae el SIRE del que sale la lista. 8:30 UTC = 3:30 a.m. hora Peru.
 CPE_HORA_UTC = int(os.environ.get("CPE_HORA_UTC", "8"))
@@ -218,6 +223,14 @@ def job_liquidacion_automatica():
         logger.info(f"Lectura automatica de la Liquidacion en vivo encolada: {encolar_liquidacion_automatica()}")
     except Exception:
         logger.exception("Fallo la lectura automatica de la Liquidacion en vivo")
+
+
+def job_historia_sire():
+    logger.info("Encolando la historia del SIRE (12 meses para Comprobantes de pago)...")
+    try:
+        logger.info(f"Historia del SIRE encolada: {encolar_historia_sire()}")
+    except Exception:
+        logger.exception("Fallo la historia del SIRE")
 
 
 def job_comprobantes_nocturno():
@@ -434,6 +447,11 @@ if __name__ == "__main__":
         job_comprobantes_nocturno,
         CronTrigger(hour=CPE_HORA_UTC, minute=CPE_MINUTO_UTC),
         id="comprobantes_nocturno",
+    )
+    scheduler.add_job(
+        job_historia_sire,
+        CronTrigger(hour=HISTORIA_SIRE_HORA_UTC, minute=HISTORIA_SIRE_MINUTO_UTC),
+        id="historia_sire",
     )
     # Sabado 2:00 p.m. de Peru: sin consultas masivas ni lecturas diarias cerca.
     scheduler.add_job(

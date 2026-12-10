@@ -367,3 +367,19 @@ Pantalla **Comprobantes de pago** (`/empresas/{id}/comprobantes`), con el estilo
   abrir, porque muestra el estado en SUNAT. El resumen CSV suma la columna "Estado SUNAT" (después de Total). En
   pantalla: situación "De baja o anulados" (filtro, tramo rojo de la barra, aviso en el detalle) y no cuentan
   para el porcentaje de avance; el panel los cuenta en `anulados` (columna Otros).
+- **12 meses para toda la cartera (09/12/2026):** la meta de la Fase 4. Medido ese día con consultas de solo
+  lectura: la API entrega bien comprobantes de hace 12 meses (lo más antiguo bajado es del 01/12/2025; un solo
+  "antiguo", suelto), pero de las 50 empresas con Liquidación en vivo solo 10 tenían 11-12 meses del SIRE leídos;
+  29 tenían 2 meses y 8 uno o ninguno. Faltaba el SIRE, de donde sale la lista. Dos cambios:
+  - **Historia del SIRE** (`encolar_historia_sire`, cada tarde a las 6:00 p.m. de Lima, 23:00 UTC): a cada
+    empresa (una por RUC, con API del SIRE y clave) se le lee el tramo más reciente de hasta 3 meses que le
+    faltan de los 12 anteriores (`meses_sin_sire`: sin lectura del SIRE completada ni comprobantes guardados).
+    Primero las que más meses deben, espaciadas 3 minutos por mes, hasta 170 minutos (~55 meses por tarde):
+    termina antes del chequeo del buzón de las 02:15 UTC. Lo que no entra o falla va la tarde siguiente (a esa
+    hora no hay reintentos automáticos). Con ~400 meses faltantes, la cartera completa tarda una semana.
+  - **Comprobantes de 13 meses** (`MESES_HISTORIA`): la lista de la madrugada cubre el mes en curso y los 12
+    anteriores. La cadena baja primero los últimos 2 meses de todos los RUC y después la historia, que no se
+    baja en las horas de los robots (`VENTANAS_ROBOTS_UTC`: 02:00-05:00, 06:15-09:30 y 10:45-13:30 UTC); si la
+    ventana la corta, la cadena se programa para cuando termine (sin bloquear un "Bajar lo que falta", que baja
+    todo lo de su RUC a cualquier hora). Las boletas de meses de más de 6 meses con más de 50 al mes siguen a
+    pedido (SUNAT da pedidos masivos solo de 6 meses).

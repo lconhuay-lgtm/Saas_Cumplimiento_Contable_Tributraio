@@ -26,6 +26,7 @@ from tests.test_rbac_miembro import _crear_empresa, _registrar
 
 RUC = "20494056934"
 HTML_A_PDF_REAL = html_pdf.html_a_pdf  # antes de que la fixture lo reemplace
+VENTANA_REAL = cpe.segundos_para_salir_de_ventana
 PROVEEDOR = "20888888881"
 
 
@@ -129,6 +130,8 @@ def _boletas_por_masivo(monkeypatch):
     monkeypatch.setattr(cpe, "_dormir_pedido", lambda s: None)
     # Sin Chromium por defecto: el reporte queda en HTML (test_reporte_en_pdf prueba el PDF).
     monkeypatch.setattr(cpe.html_pdf, "html_a_pdf", lambda html: None)
+    # Fuera de las ventanas de los robots, sea la hora que sea al correr las pruebas.
+    monkeypatch.setattr(cpe, "segundos_para_salir_de_ventana", lambda ahora=None: 0)
 
 
 @pytest.fixture()
@@ -1234,3 +1237,73 @@ def test_anulados_en_sunat_no_bajan_sus_archivos(client, db_session, disco, monk
     db_session.commit()
     cpe.revisar_baja(db_session, Baja(), otra)
     assert otra.estado_sunat == "1" and {x.estado for x in otra.archivos} == {"anulado"}
+
+
+def test_ventanas_de_los_robots():
+    utc = timezone.utc
+    assert VENTANA_REAL(datetime(2026, 12, 9, 2, 30, tzinfo=utc)) == 150 * 60  # chequeo del buzon: hasta las 5:00
+    assert VENTANA_REAL(datetime(2026, 12, 9, 13, 29, 30, tzinfo=utc)) == 30
+    assert VENTANA_REAL(datetime(2026, 12, 9, 7, 0, tzinfo=utc)) == 150 * 60  # Liquidacion en vivo
+    for hora in (0, 5, 10, 14, 23):
+        assert VENTANA_REAL(datetime(2026, 12, 9, hora, 0, tzinfo=utc)) == 0
+
+
+def test_historia_despues_de_lo_reciente_y_fuera_de_las_ventanas(client, db_session, disco, monkeypatch):
+    """12 meses: la cadena baja primero los meses recientes de todos los RUC y despues la historia."""
+    otro = "20600759893"
+    monkeypatch.setattr(cpe, "SessionLocal", sessionmaker(bind=db_session.get_bind(), autoflush=False))
+    desde = {cpe.MESES_NOCTURNO: "2026-11", cpe.MESES_HISTORIA: "2025-12", cpe.MESES_MASIVO: "2026-07"}
+    monkeypatch.setattr(cpe, "_periodo_desde", lambda meses, hoy=None: desde[meses])
+
+    def fila(ruc, numero, periodo):
+        c = CpeComprobante(ruc=ruc, rol="recibido", libro="RCE", ruc_emisor=PROVEEDOR, tipo="01", serie="F001",
+                           numero=numero, periodo=periodo, fecha_emision=date.fromisoformat(f"{periodo}-05"), datos={},
+                           estado_consulta="pendiente")
+        c.archivos = [CpeArchivo(tipo=t, estado="pendiente") for t in cpe.ARCHIVOS]
+        db_session.add(c)
+
+    fila(RUC, "1", "2026-03")  # historia: el RUC va primero por orden, pero esto espera
+    fila(RUC, "2", "2026-11")
+    fila(otro, "3", "2026-12")
+    fila(otro, "4", "2026-01")
+    db_session.commit()
+    sunat = FakeSunat()
+    monkeypatch.setattr(cpe, "cliente_del_ruc", lambda db, ruc, renovar=False, intentos=None: sunat)
+    orden = lambda: [p[0].split("-")[3] for p in sunat.pedidos if p[1] == "datos"]  # noqa: E731
+    estado = lambda n: db_session.query(CpeComprobante).filter_by(numero=n).one().estado_consulta  # noqa: E731
+
+    # En la ventana de los robots: solo lo reciente; la historia queda para cuando termine.
+    monkeypatch.setattr(cpe, "segundos_para_salir_de_ventana", lambda ahora=None: 600)
+    r = cpe.procesar_pendientes()
+    assert orden() == ["2", "3"]
+    assert (r["sigue"], r["historia_en"]) == (False, 600)
+    assert len(cola_comprobantes.scheduled_job_registry) == 1  # iniciar_cadena al terminar la ventana
+    assert not redis_conn.exists(cpe.CLAVE_CADENA)  # un "Bajar lo que falta" puede arrancarla antes
+    db_session.expire_all()
+    assert (estado("1"), estado("4")) == ("pendiente", "pendiente")
+
+    # "Bajar lo que falta" de un RUC: todo lo suyo, aunque sea historia y estemos en la ventana.
+    redis_conn.sadd(cpe.CLAVE_PRIORIDAD, otro)
+    cpe.procesar_pendientes()
+    assert orden() == ["2", "3", "4"]
+    assert not redis_conn.sismember(cpe.CLAVE_PRIORIDAD, otro)
+
+    # Fuera de la ventana: la historia que falta.
+    monkeypatch.setattr(cpe, "segundos_para_salir_de_ventana", lambda ahora=None: 0)
+    r = cpe.procesar_pendientes()
+    assert orden() == ["2", "3", "4", "1"] and r["historia_en"] == 0
+    db_session.expire_all()
+    assert cpe._pendientes(db_session).count() == 0
+
+
+def test_la_lista_de_la_noche_cubre_13_meses(client, db_session, disco, monkeypatch):
+    monkeypatch.setattr(cpe, "SessionLocal", sessionmaker(bind=db_session.get_bind(), autoflush=False))
+    monkeypatch.setattr(cpe, "hoy_peru", lambda: date(2026, 12, 9))
+    a, _ = _empresa(client, db_session)
+    _activar_liquidacion(db_session, a)
+    for n, periodo in enumerate(("2025-11", "2025-12", "2026-06", "2026-12")):
+        _sire(db_session, a, f"H{n}", libro="RCE", serie="F002", numero=str(100 + n), periodo=periodo)
+    db_session.commit()
+    r = cpe.encolar_descargas()
+    assert (r["desde"], r["nuevos"]) == ("2025-12", 3)  # 2025-11 queda fuera de los 12 meses anteriores
+    assert sorted(p for (p,) in db_session.query(CpeComprobante.periodo)) == ["2025-12", "2026-06", "2026-12"]

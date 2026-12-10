@@ -397,3 +397,67 @@ def test_lectura_automatica_de_madrugada(client, db_session, monkeypatch):
     # Sin el 0621, el mes anterior se sigue hasta el dia 20.
     assert jobs_liquidacion.periodo_a_seguir(db_session, otra, date(2026, 11, 20)) == "2026-10"
     assert jobs_liquidacion.periodo_a_seguir(db_session, otra, date(2026, 11, 21)) == "2026-11"
+
+
+def test_tramo_de_historia():
+    assert jobs_liquidacion.tramo_de_historia(["2026-01", "2026-02", "2026-05"]) == ("2026-05", "2026-05", 1)
+    assert jobs_liquidacion.tramo_de_historia(["2025-11", "2025-12", "2026-01", "2026-02"]) == ("2025-12", "2026-02", 3)
+
+
+def test_historia_del_sire_de_a_pocos(client, db_session, monkeypatch):
+    """12 meses para Comprobantes de pago: cada tarde un tramo de los meses del SIRE que faltan."""
+    from tests.test_comprobantes_vigentes import _comprobante
+    ctx = _preparar_empresa(client, db_session)
+    emp, otra = ctx["empresa_asignada_id"], ctx["empresa_ajena_id"]
+    client.patch(f"/empresas/{otra}", json={"activo": True}, headers=ctx["headers_admin"])
+    client.post(f"/liquidacion/empresas/{otra}/activar", json={"activa": True}, headers=ctx["headers_admin"])  # sin API
+    monkeypatch.setattr(jobs_liquidacion, "SessionLocal", sessionmaker(bind=db_session.get_bind(), autoflush=False))
+    encoladas = []
+    monkeypatch.setattr(jobs_liquidacion, "encolar_lecturas", lambda lecturas, espera=None: encoladas.append((
+        lecturas[0].empresa_id, espera.total_seconds() if espera else 0,
+        {l.fuente: (l.periodo_desde, l.periodo_hasta) for l in lecturas},
+    )))
+
+    def leida(desde, hasta, estado="completado"):
+        for l in jobs_liquidacion.crear_lecturas(db_session, emp, None, hasta, ["sire"], rangos={"sire": (desde, hasta)}):
+            l.estado = estado
+        db_session.commit()
+
+    leida("2026-10", "2026-11")  # la lectura de cada madrugada
+    leida("2026-09", "2026-09", estado="error")  # fallo: falta
+    jobs_liquidacion.aplicar_comprobantes(
+        db_session, emp, "RCE", "2026-03", [_comprobante("CAR-1", "2026-03", "propuesta")], AHORA,
+    )  # comprobantes guardados de otra lectura
+    db_session.commit()
+    assert jobs_liquidacion.meses_sin_sire(db_session, emp, "2025-12", "2026-11") == [
+        "2025-12", "2026-01", "2026-02", "2026-04", "2026-05", "2026-06", "2026-07", "2026-08", "2026-09"]
+
+    hoy = date(2026, 12, 9)
+    r = jobs_liquidacion.encolar_historia_sire(hoy)
+    # La otra empresa no tiene API del SIRE: no entra. Primero el tramo mas reciente, de 3 meses.
+    assert (r["empresas"], r["meses"], r["faltan_meses"], r["faltan_empresas"]) == (1, 3, 9, 1)
+    assert encoladas == [(emp, 0, {"sire": ("2026-07", "2026-09")})]
+    # Con su lectura aun pendiente no se le encola otra.
+    assert jobs_liquidacion.encolar_historia_sire(hoy)["faltan_empresas"] == 0
+
+    def terminar():
+        for l in db_session.query(LiquidacionLectura).filter(LiquidacionLectura.estado == "pendiente"):
+            l.estado = "completado"
+        db_session.commit()
+
+    terminar()
+    tramos = []
+    for _ in range(3):
+        encoladas.clear()
+        jobs_liquidacion.encolar_historia_sire(hoy)
+        tramos += [f["sire"] for _, _, f in encoladas]
+        terminar()
+    assert tramos == [("2026-04", "2026-06"), ("2025-12", "2026-02")]
+
+    # Un tramo que no entra en el tiempo de la tarde queda para la siguiente.
+    leida("2026-01", "2026-03", estado="error")
+    db_session.query(LiquidacionLectura).filter(LiquidacionLectura.periodo_desde == "2025-12").delete()
+    db_session.commit()
+    monkeypatch.setattr(jobs_liquidacion, "MINUTOS_HISTORIA_SIRE", 6)
+    r = jobs_liquidacion.encolar_historia_sire(hoy)
+    assert (r["meses"], r["faltan_meses"]) == (0, 3)

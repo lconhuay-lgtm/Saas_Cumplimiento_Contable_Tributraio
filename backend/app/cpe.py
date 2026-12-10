@@ -17,7 +17,9 @@ CpeArchivo): la misma empresa en dos estudios se baja una sola vez.
      atienden despues de la de consultas, asi los robots tienen prioridad).
      Cada eslabon trabaja hasta PRESUPUESTO_SEG y se vuelve a encolar si
      queda algo. La programa el scheduler cada madrugada
-     (encolar_descargas_nocturnas) para los ultimos MESES_NOCTURNO meses.
+     (encolar_descargas_nocturnas): la lista cubre MESES_HISTORIA meses y la
+     cadena baja primero los ultimos MESES_NOCTURNO de todos los RUC y despues
+     el historico, que cede el paso en las VENTANAS_ROBOTS_UTC.
   4. descargar_a_pedido: un comprobante en el momento (desde la pantalla).
   5. rescatar: si la API no lo entrega (500 siempre, como las facturas del BCP,
      o "antiguo"), los datos salen de la consulta anterior del Menu SOL
@@ -65,7 +67,15 @@ ARCHIVOS = ("pdf", "xml", "cdr")
 # Un archivo o comprobante que fallo se vuelve a intentar hasta esto (en
 # distintos eslabones o madrugadas); despues queda en "error".
 MAX_INTENTOS = 5
+# Meses recientes: se bajan primero, de todos los RUC, y a cualquier hora.
 MESES_NOCTURNO = 2
+# Historia: el mes en curso y los 12 anteriores (los que muestra la pantalla). Se baja
+# despues de lo reciente y fuera de las VENTANAS_ROBOTS_UTC.
+MESES_HISTORIA = 13
+# Horas (UTC, en minutos del dia) en que trabajan los robots: chequeo del buzon
+# (02:15 y 11:00) y Liquidacion en vivo (06:30). Ahi la cadena no baja historia, para
+# no quitarles un worker; lo reciente y "Bajar lo que falta" si.
+VENTANAS_ROBOTS_UTC = ((2 * 60, 5 * 60), (6 * 60 + 15, 9 * 60 + 30), (10 * 60 + 45, 13 * 60 + 30))
 PRESUPUESTO_SEG = 10 * 60
 PAUSA_ENTRE_COMPROBANTES_SEG = 0.3
 # A pedido (desde la pantalla) se reintenta menos, para responder en segundos.
@@ -121,6 +131,16 @@ def _periodo_desde(meses: int, hoy: date | None = None) -> str:
     while m < 1:
         a, m = a - 1, m + 12
     return f"{a}-{m:02d}"
+
+
+def segundos_para_salir_de_ventana(ahora: datetime | None = None) -> int:
+    """0 fuera de las VENTANAS_ROBOTS_UTC; dentro, los segundos que faltan para que termine."""
+    ahora = (ahora or _ahora()).astimezone(timezone.utc)
+    minuto = ahora.hour * 60 + ahora.minute
+    for inicio, fin in VENTANAS_ROBOTS_UTC:
+        if inicio <= minuto < fin:
+            return (fin - minuto) * 60 - ahora.second
+    return 0
 
 
 def _descargable(estado: str, intentos: int) -> bool:
@@ -488,8 +508,8 @@ def convertir_reportes_html(db: Session, hasta: float, limite: int = 200) -> int
     return hechos
 
 
-def _pendientes(db: Session, ruc: str | None = None):
-    """Comprobantes con datos o archivos por bajar (no los "a_pedido")."""
+def _pendientes(db: Session, ruc: str | None = None, desde: str | None = None):
+    """Comprobantes con datos o archivos por bajar (no los "a_pedido"), desde ese periodo si se da."""
     con_archivos = db.query(CpeArchivo.comprobante_id).filter(
         or_(CpeArchivo.estado == "pendiente", (CpeArchivo.estado == "error") & (CpeArchivo.intentos < MAX_INTENTOS))
     )
@@ -503,11 +523,13 @@ def _pendientes(db: Session, ruc: str | None = None):
     )
     if ruc:
         q = q.filter(CpeComprobante.ruc == ruc)
+    if desde:
+        q = q.filter(CpeComprobante.periodo >= desde)
     return q
 
 
-def procesar_ruc(db: Session, ruc: str, hasta: float) -> dict:
-    """Baja lo pendiente de un RUC hasta el instante `hasta` (time.time())."""
+def procesar_ruc(db: Session, ruc: str, hasta: float, desde: str | None = None) -> dict:
+    """Baja lo pendiente de un RUC (desde ese periodo, si se da) hasta el instante `hasta` (time.time())."""
     from app.queue_conn import redis_conn
 
     hechos, avances, rescatados, vistos, cliente = 0, 0, 0, set(), None
@@ -534,7 +556,7 @@ def procesar_ruc(db: Session, ruc: str, hasta: float) -> dict:
             if _cede_el_turno(ruc):
                 break
             # Cada comprobante una sola vez por eslabon: lo que fallo espera al siguiente.
-            q = _pendientes(db, ruc)
+            q = _pendientes(db, ruc, desde)
             if vistos:
                 q = q.filter(CpeComprobante.id.not_in(vistos))
             lote = q.order_by(CpeComprobante.fecha_emision.desc()).limit(20).all()
@@ -573,8 +595,9 @@ def procesar_ruc(db: Session, ruc: str, hasta: float) -> dict:
                 hechos += 1
                 avances += int(avanzo)
                 time.sleep(PAUSA_ENTRE_COMPROBANTES_SEG)
-        if terminado:
+        if terminado and not desde:
             redis_conn.srem(CLAVE_PRIORIDAD, ruc)
+        if terminado:
             # Con lo pendiente terminado y tiempo de sobra: revisar si algo se dio de baja.
             for cid, _ in _por_revisar_baja(db, ruc):
                 if time.time() >= hasta or _cede_el_turno(ruc):
@@ -658,20 +681,24 @@ def _texto_redis(valor) -> str:
     return valor.decode() if isinstance(valor, bytes) else (valor or "")
 
 
-def _rucs_con_trabajo(db: Session) -> list[str]:
+def _rucs_con_trabajo(db: Session, desde: str | None = None) -> list[str]:
     """
     RUC con algo por bajar o por revisar (y sin pausa por clave): primero los
     pedidos con "Bajar lo que falta", luego los que tienen pendientes. Saca de
-    la prioridad a los que ya no tienen nada.
+    la prioridad a los que ya no tienen nada. Con `desde`, solo cuentan los
+    pendientes desde ese periodo, salvo los de los RUC con prioridad (todo lo suyo).
     """
     from app.queue_conn import redis_conn
 
     from app import gre
 
-    pendientes = {r for (r,) in _pendientes(db).with_entities(CpeComprobante.ruc).distinct()}
+    prioridad = {_texto_redis(p) for p in redis_conn.smembers(CLAVE_PRIORIDAD)}
+    pendientes = {r for (r,) in _pendientes(db, desde=desde).with_entities(CpeComprobante.ruc).distinct()}
+    if desde and prioridad:
+        pendientes |= {r for (r,) in _pendientes(db).filter(CpeComprobante.ruc.in_(prioridad))
+                       .with_entities(CpeComprobante.ruc).distinct()}
     todos = pendientes | {r for _, r in _por_revisar_baja(db)} | gre.rucs_con_trabajo(db)
     todos = {r for r in todos if not redis_conn.exists(CLAVE_PAUSA.format(ruc=r))}
-    prioridad = {_texto_redis(p) for p in redis_conn.smembers(CLAVE_PRIORIDAD)}
     for p in prioridad - todos:
         redis_conn.srem(CLAVE_PRIORIDAD, p)
     return sorted(todos, key=lambda r: (r not in prioridad, r not in pendientes, r))
@@ -690,22 +717,35 @@ def procesar_pendientes() -> dict:
         # Primero los pedidos masivos: pocas llamadas y muchas boletas resueltas.
         masivos = _procesar_masivos(db, hasta)
         convertir_reportes_html(db, hasta)
-        hechos: set[str] = set()
+        # Primero los ultimos MESES_NOCTURNO de todos los RUC; despues la historia,
+        # salvo mientras trabajan los robots (VENTANAS_ROBOTS_UTC).
+        reciente = _periodo_desde(MESES_NOCTURNO)
+        historia = not segundos_para_salir_de_ventana()
+        hechos: set[tuple[str, str | None]] = set()
+        con_guias: set[str] = set()
         while time.time() < hasta:
             # Se recalcula en cada vuelta: un "Bajar lo que falta" de otro RUC pasa adelante.
-            ruc = next((r for r in _rucs_con_trabajo(db) if r not in hechos), None)
-            if ruc is None:
+            siguiente = _siguiente_ruc(db, hechos, reciente, historia)
+            if siguiente is None:
                 break
-            hechos.add(ruc)
-            if _pendientes(db, ruc).first() is not None or _por_revisar_baja(db, ruc):
-                resultados.append(procesar_ruc(db, ruc, hasta))
+            hechos.add(siguiente)
+            ruc, desde = siguiente
+            if _pendientes(db, ruc, desde).first() is not None or _por_revisar_baja(db, ruc):
+                resultados.append(procesar_ruc(db, ruc, hasta, desde))
             # Luego sus guias de remision (app/gre.py), con lo que quede del eslabon.
-            if time.time() < hasta and not redis_conn.exists(CLAVE_PAUSA.format(ruc=ruc)) and gre.tiene_trabajo(db, ruc):
+            if (ruc not in con_guias and time.time() < hasta and not redis_conn.exists(CLAVE_PAUSA.format(ruc=ruc))
+                    and gre.tiene_trabajo(db, ruc)):
+                con_guias.add(ruc)
                 resultados.append(gre.procesar_ruc(db, ruc, hasta))
         # Si en todo el eslabon no se resolvio nada (SUNAT caida o solo emisores que
         # fallan siempre), la cadena para hasta la proxima madrugada.
         avanzo = any(r.get("avances") for r in resultados) or masivos.get("boletas")
-        queda = bool(_rucs_con_trabajo(db) or masivos.get("esperando")) and bool(avanzo)
+        con_trabajo = bool(_rucs_con_trabajo(db, reciente) or masivos.get("esperando"))
+        if historia:
+            con_trabajo = con_trabajo or bool(_rucs_con_trabajo(db))
+        queda = con_trabajo and bool(avanzo)
+        # Dentro de una ventana de robots, la historia que falta sigue cuando termina.
+        despues = segundos_para_salir_de_ventana() if not queda and not historia and _rucs_con_trabajo(db) else 0
     except Exception:
         redis_conn.delete(CLAVE_CADENA)
         raise
@@ -717,7 +757,29 @@ def procesar_pendientes() -> dict:
         cola_comprobantes.enqueue(procesar_pendientes, job_timeout=PRESUPUESTO_SEG + 5 * 60)
     else:
         redis_conn.delete(CLAVE_CADENA)
-    return {"rucs": resultados, "masivos": masivos, "sigue": queda}
+        if despues:
+            # Sin marca de cadena mientras espera: un "Bajar lo que falta" puede arrancarla antes.
+            cola_comprobantes.enqueue_in(timedelta(seconds=despues + 60), iniciar_cadena)
+    return {"rucs": resultados, "masivos": masivos, "sigue": queda, "historia_en": despues}
+
+
+def _siguiente_ruc(db: Session, hechos: set, reciente: str, historia: bool) -> tuple[str, str | None] | None:
+    """
+    (ruc, desde) que toca en el eslabon: primero lo reciente de cada RUC (todo lo
+    suyo si tiene prioridad) y, si `historia`, despues lo demas. None si no hay nada.
+    """
+    from app.queue_conn import redis_conn
+
+    prioridad = {_texto_redis(p) for p in redis_conn.smembers(CLAVE_PRIORIDAD)}
+    for ruc in _rucs_con_trabajo(db, reciente):
+        paso = (ruc, None if ruc in prioridad else reciente)
+        if paso not in hechos and (ruc, None) not in hechos:
+            return paso
+    if historia:
+        for ruc in _rucs_con_trabajo(db):
+            if (ruc, None) not in hechos:
+                return ruc, None
+    return None
 
 
 # ---------------------------------------------------------------- pedidos masivos (boletas de venta)
@@ -915,8 +977,12 @@ def rucs_con_comprobantes(db: Session, desde_periodo: str) -> list[str]:
 
 
 def encolar_descargas(rucs: list[str] | None = None, desde_periodo: str | None = None) -> dict:
-    """Actualiza la lista de los RUC y arranca la cadena. Sin rucs: todos los de los ultimos MESES_NOCTURNO meses."""
-    desde = desde_periodo or _periodo_desde(MESES_NOCTURNO)
+    """
+    Actualiza la lista de los RUC y arranca la cadena. Sin desde: los ultimos
+    MESES_HISTORIA meses (la cadena baja primero los recientes). Sin rucs: todos
+    los que tienen comprobantes en esos meses.
+    """
+    desde = desde_periodo or _periodo_desde(MESES_HISTORIA)
     db = SessionLocal()
     try:
         rucs = rucs or rucs_con_comprobantes(db, desde)

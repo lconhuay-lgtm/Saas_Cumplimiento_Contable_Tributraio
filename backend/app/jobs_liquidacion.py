@@ -490,30 +490,37 @@ def plan_automatico(db, empresa: Empresa, config: LiquidacionEmpresa, hoy: date)
     return periodo, fuentes
 
 
-def encolar_liquidacion_automatica(hoy: date | None = None) -> dict:
-    """Cada madrugada: uno o dos trabajos por empresa activada, espaciados para respetar el cupo del SIRE."""
+def _empresas_de_la_noche(db) -> tuple[list[Empresa], list[Empresa], set[str]]:
+    """
+    Empresas con la liquidacion activada que leen los robots: una por RUC (de
+    preferencia el estudio con API del SIRE propia; los demas estudios reciben la
+    copia, compartir_liquidacion). Devuelve (a leer, cubiertas, ids con clave SOL).
+    """
     from app.cumplimiento import empresas_de_tenants_activos, filtrar_activas_en_sunat
 
+    empresas = (
+        filtrar_activas_en_sunat(empresas_de_tenants_activos(db))
+        .join(LiquidacionEmpresa, LiquidacionEmpresa.empresa_id == Empresa.id)
+        .filter(LiquidacionEmpresa.activa.is_(True))
+        .order_by(Empresa.razon_social)
+        .all()
+    )
+    con_clave = {eid for (eid,) in db.query(CredencialSol.empresa_id)}
+    con_api = {
+        eid for (eid,) in db.query(LiquidacionEmpresa.empresa_id).filter(
+            LiquidacionEmpresa.api_client_id.isnot(None), LiquidacionEmpresa.api_secret_cifrado.isnot(None),
+        )
+    }
+    a_leer, cubiertas = una_por_ruc(sorted(empresas, key=lambda e: e.id not in con_api))
+    return [e for e in empresas if e in a_leer], cubiertas, con_clave
+
+
+def encolar_liquidacion_automatica(hoy: date | None = None) -> dict:
+    """Cada madrugada: uno o dos trabajos por empresa activada, espaciados para respetar el cupo del SIRE."""
     hoy = hoy or hoy_peru()
     db = SessionLocal()
     try:
-        empresas = (
-            filtrar_activas_en_sunat(empresas_de_tenants_activos(db))
-            .join(LiquidacionEmpresa, LiquidacionEmpresa.empresa_id == Empresa.id)
-            .filter(LiquidacionEmpresa.activa.is_(True))
-            .order_by(Empresa.razon_social)
-            .all()
-        )
-        con_clave = {eid for (eid,) in db.query(CredencialSol.empresa_id)}
-        # Datos por RUC: un solo trabajo por RUC (de preferencia el estudio con API del SIRE
-        # propia); los demas estudios reciben la copia (compartir_liquidacion).
-        con_api = {
-            eid for (eid,) in db.query(LiquidacionEmpresa.empresa_id).filter(
-                LiquidacionEmpresa.api_client_id.isnot(None), LiquidacionEmpresa.api_secret_cifrado.isnot(None),
-            )
-        }
-        a_leer, cubiertas = una_por_ruc(sorted(empresas, key=lambda e: e.id not in con_api))
-        empresas = [e for e in empresas if e in a_leer]
+        empresas, cubiertas, con_clave = _empresas_de_la_noche(db)
         actual = hoy.strftime("%Y-%m")
         encoladas, saltadas, trabajos = [], 0, 0
         for empresa in empresas:
@@ -542,6 +549,93 @@ def encolar_liquidacion_automatica(hoy: date | None = None) -> dict:
             "empresas_encoladas": len(encoladas), "trabajos": trabajos, "saltadas": saltadas,
             "cubiertas_por_otro_estudio": len(cubiertas), "detalle": encoladas,
         }
+    finally:
+        db.close()
+
+
+# --- Historia del SIRE (12 meses para Comprobantes de pago) ---
+# La lista de comprobantes (app/cpe.py) sale del SIRE guardado, y la lectura de
+# cada madrugada solo trae el mes que se sigue. Cada tarde, de 6 p.m. a 9 p.m. de
+# Lima (antes del chequeo del buzon), se leen de a pocos los meses que faltan de
+# los 12 anteriores: unos 55 meses por tarde, un pedido al SIRE por minuto.
+MESES_HISTORIA_SIRE = 12
+MESES_POR_LECTURA_HISTORIA = 3
+# Un mes son 2 libros (y a veces el preliminar y la propuesta): 3 minutos con el turno del SIRE.
+MINUTOS_POR_MES_HISTORIA = 3
+MINUTOS_HISTORIA_SIRE = 170
+
+
+def meses_sin_sire(db, empresa_id: str, desde: str, hasta: str) -> list[str]:
+    """Meses desde..hasta sin lectura del SIRE completada ni comprobantes del SIRE guardados."""
+    meses, p = [], desde
+    while p <= hasta:
+        meses.append(p)
+        p = sumar_meses(p, 1)
+    leidos = set()
+    for d, h in db.query(LiquidacionLectura.periodo_desde, LiquidacionLectura.periodo_hasta).filter(
+        LiquidacionLectura.empresa_id == empresa_id, LiquidacionLectura.fuente == "sire",
+        LiquidacionLectura.estado == "completado",
+        LiquidacionLectura.periodo_desde <= hasta, LiquidacionLectura.periodo_hasta >= desde,
+    ):
+        leidos.update(m for m in meses if d <= m <= h)
+    C = LiquidacionComprobante
+    leidos |= {m for (m,) in db.query(C.periodo).filter(
+        C.empresa_id == empresa_id, C.fuente.in_((FUENTE_PRELIMINAR, FUENTE_PROPUESTA)),
+        C.periodo >= desde, C.periodo <= hasta,
+    ).distinct()}
+    return [m for m in meses if m not in leidos]
+
+
+def tramo_de_historia(faltan: list[str], maximo: int = MESES_POR_LECTURA_HISTORIA) -> tuple[str, str, int]:
+    """El tramo seguido mas reciente de los meses que faltan (ordenados), de hasta `maximo` meses: (desde, hasta, n)."""
+    hasta = desde = faltan[-1]
+    n = 1
+    while n < maximo and sumar_meses(desde, -1) in faltan:
+        desde, n = sumar_meses(desde, -1), n + 1
+    return desde, hasta, n
+
+
+def encolar_historia_sire(hoy: date | None = None) -> dict:
+    """
+    Cada tarde: un tramo de meses sin SIRE por empresa (las que mas les faltan
+    primero), espaciados para no pasar de MINUTOS_HISTORIA_SIRE. Lo que no
+    entra, o falla, se lee la tarde siguiente.
+    """
+    hoy = hoy or hoy_peru()
+    actual = hoy.strftime("%Y-%m")
+    desde, hasta = sumar_meses(actual, -MESES_HISTORIA_SIRE), sumar_meses(actual, -1)
+    db = SessionLocal()
+    try:
+        empresas, _, con_clave = _empresas_de_la_noche(db)
+        ahora = datetime.now(timezone.utc)
+        candidatas = []
+        for empresa in empresas:
+            if (empresa.id not in con_clave or clave_en_pausa(empresa)
+                    or not tiene_api_sire(db, empresa, db.get(LiquidacionEmpresa, empresa.id))
+                    or lecturas_en_curso(db, empresa.id, ahora)):
+                continue
+            faltan = meses_sin_sire(db, empresa.id, desde, hasta)
+            if faltan:
+                candidatas.append((empresa, faltan))
+        candidatas.sort(key=lambda c: (-len(c[1]), c[0].ruc))
+        minutos, encoladas, meses = 0, [], 0
+        for empresa, faltan in candidatas:
+            inicio, fin, n = tramo_de_historia(faltan)
+            if minutos + n * MINUTOS_POR_MES_HISTORIA > MINUTOS_HISTORIA_SIRE:
+                continue
+            lecturas = crear_lecturas(db, empresa.id, None, fin, ["sire"], rangos={"sire": (inicio, fin)})
+            db.commit()
+            encolar_lecturas(lecturas, espera=timedelta(minutes=minutos) if minutos else None)
+            minutos += n * MINUTOS_POR_MES_HISTORIA
+            meses += n
+            encoladas.append(f"{empresa.ruc} {inicio}..{fin}")
+        faltan_total = sum(len(f) for _, f in candidatas)
+        logger.info(
+            f"Historia del SIRE: {len(encoladas)} empresa(s), {meses} mes(es) esta tarde; "
+            f"faltaban {faltan_total} mes(es) en {len(candidatas)} empresa(s)"
+        )
+        return {"empresas": len(encoladas), "meses": meses, "minutos": minutos, "faltan_meses": faltan_total,
+                "faltan_empresas": len(candidatas), "detalle": encoladas}
     finally:
         db.close()
 
