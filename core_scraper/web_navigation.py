@@ -82,6 +82,8 @@ class SunatWebNavigator(
         # _leer_estado_contribuyente) -- tambien afecta la declaracion de
         # impuestos de la empresa.
         self.estado_contribuyente_detectado = None
+        # "dd/mm/aaaa" de la misma Ficha RUC (ficha_ruc_texto.fecha_inicio_actividades).
+        self.fecha_inicio_actividades_detectada = None
         # "flujo1" | "flujo2" | "sin_flujo" -- que pantalla post-login
         # mostro SUNAT en esta sesion (ver _click_condicional). Fase 3:
         # se usa para el chequeo canario, como señal temprana de que SUNAT

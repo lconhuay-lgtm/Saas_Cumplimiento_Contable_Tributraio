@@ -17,6 +17,7 @@ from app.models import (
     ReciboHonorario, Usuario,
 )
 from app.cronograma_sunat import grupo_para_empresa
+from app.inicio_actividades import periodo_inicio
 from app.cumplimiento import ESTADOS_EN_CURSO, encolar_lecturas, filtrar_activas_en_sunat
 from app.schemas import (
     ConsultaDeclaracionesJobResponse, ConsultaRxhJobResponse, ConsultaRxhRequest, ControlFormularioRequest,
@@ -187,7 +188,10 @@ def cumplimiento_declaraciones(
                 obligado_desde[form] = desde_plame.get(e.id)
                 continue
             desde = primer_periodo.get((e.id, form))
-            obligado_desde[form] = desde or (SIEMPRE if (e.id, tipo_obligacion) in obligaciones else None)
+            # Sin declaraciones todavia: obligada desde su inicio de actividades (si se conoce), no "siempre".
+            obligado_desde[form] = desde or (
+                (periodo_inicio(e) or SIEMPRE) if (e.id, tipo_obligacion) in obligaciones else None
+            )
         job = ultimo_job.get(e.id)
         filas.append(CumplimientoDeclaracionesFila(
             empresa_id=e.id,

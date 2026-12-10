@@ -19,6 +19,7 @@ from selenium.webdriver.support import expected_conditions as EC
 from selenium.common.exceptions import TimeoutException
 
 import config
+from ficha_ruc_texto import fecha_inicio_actividades
 
 logger = logging.getLogger('web_navigation')
 
@@ -209,6 +210,10 @@ class DeteccionEstadoMixin:
                     if linea:
                         estado = linea[:50]
                         break
+
+            # Del mismo texto: la fecha de inicio de actividades (desde cuando
+            # tiene sentido leer SIRE, declaraciones, deudas, etc.).
+            self.fecha_inicio_actividades_detectada = fecha_inicio_actividades(texto_iframe)
 
             # Cierra el desplegable del nombre (clic afuera) para no dejar
             # nada tapando los enlaces que busca _navegar_a_buzon_notificaciones

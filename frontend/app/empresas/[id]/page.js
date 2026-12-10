@@ -369,6 +369,11 @@ export default function DetalleEmpresaPage() {
             {empresa && (
               <div className="mt-1 flex flex-wrap items-center gap-2 text-sm text-slate-500">
                 <span>RUC {empresa.ruc}</span>
+                {empresa.fecha_inicio_actividades && (
+                  <span title="De la Ficha RUC. Ninguna lectura pide a SUNAT meses anteriores a esta fecha.">
+                    · Inicio de actividades {empresa.fecha_inicio_actividades.split("-").reverse().join("/")}
+                  </span>
+                )}
                 {empresa.es_canario && (
                   <span className="flex items-center gap-1 rounded-full bg-accent-light px-2 py-0.5 text-[11px] font-semibold text-accent">
                     <RadioTower size={11} strokeWidth={1.75} />

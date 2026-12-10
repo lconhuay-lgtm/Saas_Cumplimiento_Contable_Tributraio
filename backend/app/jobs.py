@@ -260,6 +260,13 @@ def _relevar_hermanas_buzon(db, empresa: Empresa, job: ConsultaJob) -> None:
         logger.info(f"Consulta del buzon de {otra.ruc} (otro estudio) en relevo de {job.id}")
 
 
+def _fecha_ddmmaaaa(texto: str | None) -> date | None:
+    try:
+        return datetime.strptime((texto or "").strip(), "%d/%m/%Y").date()
+    except ValueError:
+        return None
+
+
 def _actualizar_contribuyente(db, empresa: Empresa, resultado: dict) -> None:
     """Razon social, condicion de domicilio y estado del contribuyente leidos al entrar (tambien para la misma empresa en otros estudios)."""
     # SUNAT es la fuente de verdad del nombre de la empresa -- lo que
@@ -355,6 +362,12 @@ def _actualizar_contribuyente(db, empresa: Empresa, resultado: dict) -> None:
                 )
                 for t in tareas_obsoletas:
                     t.estado = "no_aplica"
+
+    # Fecha de inicio de actividades, de la misma Ficha RUC ("dd/mm/aaaa").
+    inicio = _fecha_ddmmaaaa(resultado.get("fecha_inicio_actividades"))
+    if inicio and inicio != empresa.fecha_inicio_actividades:
+        logger.info(f"Fecha de inicio de actividades de {empresa.ruc}: {empresa.fecha_inicio_actividades} -> {inicio}")
+        empresa.fecha_inicio_actividades = inicio
 
     # Se actualiza SIEMPRE que esta corrida haya intentado leerlo (haya
     # cambiado el valor o no) -- es lo que decide si la PROXIMA consulta
@@ -1340,7 +1353,8 @@ def ejecutar_consulta_deudas(job_id: str):
 
         clave_en_claro = descifrar_clave_sol(credencial.clave_cifrada, credencial.dek_cifrada)
 
-        from adapter import consultar_valores_pendientes
+        from adapter import PERIODO_INICIO_VALORES, consultar_valores_pendientes
+        from app.inicio_actividades import desde_aaaamm
 
         token_slot = adquirir_slot_global()
         try:
@@ -1353,6 +1367,7 @@ def ejecutar_consulta_deudas(job_id: str):
                     razon_social=empresa.razon_social,
                     headless=False,
                     on_progreso=_reportar_etapa,
+                    desde=desde_aaaamm(empresa, PERIODO_INICIO_VALORES),
                 )
                 if resultado["ok"]:
                     break
@@ -1516,7 +1531,8 @@ def ejecutar_consulta_declaraciones(job_id: str):
 
         clave_en_claro = descifrar_clave_sol(credencial.clave_cifrada, credencial.dek_cifrada)
 
-        from adapter import consultar_declaraciones
+        from adapter import PERIODO_INICIO_VALORES, consultar_declaraciones
+        from app.inicio_actividades import desde_aaaamm
 
         token_slot = adquirir_slot_global()
         try:
@@ -1529,6 +1545,7 @@ def ejecutar_consulta_declaraciones(job_id: str):
                     razon_social=empresa.razon_social,
                     headless=False,
                     on_progreso=_reportar_etapa,
+                    desde=desde_aaaamm(empresa, PERIODO_INICIO_VALORES),
                 )
                 if resultado["ok"]:
                     break
@@ -1719,6 +1736,14 @@ def _ejecutar_consulta_detracciones(job_id: str):
         from adapter import consultar_detracciones
 
         automatica = job.modo in ("carga_inicial", "semanal")
+        if job.modo == "carga_inicial" and job.fecha_desde:
+            # Nada antes del inicio de actividades (app/inicio_actividades.py).
+            from app.inicio_actividades import desde_fecha
+
+            inicio = desde_fecha(empresa, job.fecha_desde)
+            if inicio != job.fecha_desde:
+                job.fecha_desde = inicio
+                db.commit()
         otras = hermanas(db, empresa)  # la misma empresa en otros estudios (app/datos_por_ruc.py)
 
         def _guardar_tramo(desde, hasta, depositos):

@@ -28,6 +28,7 @@ from app.models import (
 )
 from app.comprobantes_vigentes import FUENTE_LC, FUENTE_PRELIMINAR, FUENTE_PROPUESTA
 from app.datos_por_ruc import clave_en_pausa, copiar_filas, hermanas, registrar_ingreso, una_por_ruc
+from app.inicio_actividades import desde_periodo
 from app.liquidaciones_compra import normalizar_liquidacion_compra
 from app.rate_limit import adquirir_slot_global, liberar_slot_global
 from app.security import descifrar_clave_sol
@@ -392,11 +393,19 @@ def crear_lecturas(
     db, empresa_id: str, usuario_id: str | None, periodo: str, fuentes: list[str],
     rangos: dict[str, tuple[str, str]] | None = None,
 ) -> list[LiquidacionLectura]:
-    """`rangos`: periodos de alguna fuente distintos de los de rango_fuente (la lectura automatica lee menos historia)."""
+    """
+    `rangos`: periodos de alguna fuente distintos de los de rango_fuente (la lectura automatica lee menos historia).
+    Ninguna fuente lee antes del inicio de actividades (app/inicio_actividades.py); una cuyo rango
+    queda entero antes no se crea.
+    """
     hoy = hoy_peru()
+    empresa = db.get(Empresa, empresa_id)
     lecturas = []
     for fuente in sorted(set(fuentes), key=FUENTES.index):
         desde, hasta = (rangos or {}).get(fuente) or rango_fuente(fuente, periodo, hoy)
+        desde = desde_periodo(empresa, desde)
+        if desde > hasta:
+            continue
         lectura = LiquidacionLectura(
             empresa_id=empresa_id, solicitado_por=usuario_id, fuente=fuente,
             periodo_desde=desde, periodo_hasta=hasta, estado="pendiente",
@@ -410,6 +419,8 @@ def crear_lecturas(
 def encolar_lecturas(lecturas: list[LiquidacionLectura], espera: timedelta | None = None) -> None:
     from app.queue_conn import cola_consultas
 
+    if not lecturas:
+        return
     ids = [l.id for l in lecturas]
     if espera:
         cola_consultas.enqueue_in(espera, ejecutar_lecturas_liquidacion, ids, job_timeout="90m")
@@ -614,7 +625,9 @@ def encolar_historia_sire(hoy: date | None = None) -> dict:
                     or not tiene_api_sire(db, empresa, db.get(LiquidacionEmpresa, empresa.id))
                     or lecturas_en_curso(db, empresa.id, ahora)):
                 continue
-            faltan = meses_sin_sire(db, empresa.id, desde, hasta)
+            # Nada antes del inicio de actividades: esos meses no tienen SIRE (app/inicio_actividades.py).
+            desde_empresa = desde_periodo(empresa, desde)
+            faltan = meses_sin_sire(db, empresa.id, desde_empresa, hasta) if desde_empresa <= hasta else []
             if faltan:
                 candidatas.append((empresa, faltan))
         candidatas.sort(key=lambda c: (-len(c[1]), c[0].ruc))

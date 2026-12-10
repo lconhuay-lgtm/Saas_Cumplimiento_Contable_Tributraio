@@ -31,6 +31,7 @@ from app.cpe_sunat import ErrorCpe, ErrorIngreso, NoExiste, TokenVencido
 from app.database import SessionLocal
 from app.gre_sunat import RANGOS_HORAS, ClienteGre, Saturado, obtener_token_gre
 from app.hora_peru import hoy_peru
+from app.inicio_actividades import inicio_del_ruc
 from app.models import Empresa, GreArchivo, GreGuia, GreLista, LiquidacionEmpresa, Tenant
 
 logger = logging.getLogger("app.gre")
@@ -485,7 +486,12 @@ def anotar_listas(db: Session, rucs: list[str], hoy: date | None = None) -> int:
     marcadas = 0
     for ruc in rucs:
         leidas = {p for (p,) in db.query(GreLista.periodo).filter(GreLista.ruc == ruc)}
+        # Nada antes del inicio de actividades (app/inicio_actividades.py).
+        inicio = inicio_del_ruc(db, ruc)
+        desde = f"{inicio.year:04d}-{inicio.month:02d}" if inicio else ""
         for periodo in meses:
+            if periodo < desde:
+                continue
             if periodo not in leidas or periodo >= recientes:
                 marcar_lista(ruc, periodo)
                 marcadas += 1

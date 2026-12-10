@@ -383,3 +383,15 @@ Pantalla **Comprobantes de pago** (`/empresas/{id}/comprobantes`), con el estilo
     ventana la corta, la cadena se programa para cuando termine (sin bloquear un "Bajar lo que falta", que baja
     todo lo de su RUC a cualquier hora). Las boletas de meses de más de 6 meses con más de 50 al mes siguen a
     pedido (SUNAT da pedidos masivos solo de 6 meses).
+- **Fecha de inicio de actividades (10/12/2026), para toda la aplicación:** la app no la guardaba y cada lectura
+  usaba una fecha fija (deudas y declaraciones desde 2020, detracciones desde 2022, liquidación 12-13 meses, la
+  historia del SIRE, "Compras del año" y guías desde 01/2026). Ahora `Empresa.fecha_inicio_actividades`
+  (migración 0052, solo una columna) la llena el robot del buzón con la misma Ficha RUC que ya abre para el estado
+  del contribuyente (`core_scraper/ficha_ruc_texto.py`; formato verificado en una Ficha RUC real:
+  "Fecha de Inicio de Actividades 01/01/2021"), también para la misma empresa en otros estudios. Una sola regla
+  (`app/inicio_actividades.py`): cada lectura empieza en el mes más reciente entre su inicio de siempre y el mes
+  de inicio; sin la fecha, todo sigue igual que antes. Aplicada en deudas, declaraciones, carga inicial de
+  detracciones, todas las fuentes de la Liquidación en vivo (`crear_lecturas`: una fuente cuyo rango queda entero
+  antes del inicio no se crea), la historia del SIRE, "Compras del año" y guías. El cuadro de Declaración mensual
+  toma la fecha de inicio como "obligada desde" cuando la empresa aún no tiene declaraciones (antes, "siempre").
+  La ficha de la empresa muestra la fecha junto al RUC.

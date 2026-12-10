@@ -160,6 +160,7 @@ class EmpresaResponse(BaseModel):
     ultimo_mensaje: UltimoMensajeResumen | None = None
     condicion_domicilio: str | None = None
     estado_contribuyente: str | None = None
+    fecha_inicio_actividades: date | None = None
     ficha_ruc_generada_en: datetime | None = None
     ficha_ruc_qr_generada_en: datetime | None = None
     # Fase 3: si esta empresa es la "cuenta controlada" usada por el

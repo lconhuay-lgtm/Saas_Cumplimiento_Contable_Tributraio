@@ -30,6 +30,7 @@ from sqlalchemy.orm import Session
 
 from app.acceso import es_admin, filtrar_empresas_visibles, obtener_empresa_visible
 from app.cartera import puede_trabajar
+from app.inicio_actividades import desde_periodo
 from app.calculo_liquidacion import ACCION_VENTAS_ESCRITAS, calcular_periodo, serie_diaria
 from app.comprobantes_vigentes import (
     FUENTE_LC, filtro_vigentes, fuente_del_periodo, lc_fuera_del_preliminar, periodos_con_preliminar,
@@ -949,7 +950,10 @@ def leer_compras_del_anio(
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="La empresa no tiene clave SOL guardada.")
     if lecturas_en_curso(db, empresa.id, datetime.now(timezone.utc)):
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Ya hay una lectura en curso para esta empresa.")
-    meses = _meses_del_anio(datos.anio, hoy_peru())
+    # Nada antes del inicio de actividades (app/inicio_actividades.py).
+    meses = [m for m in _meses_del_anio(datos.anio, hoy_peru()) if m >= desde_periodo(empresa, m)]
+    if not meses:
+        return {"desde": None, "hasta": None, "meses": 0}
     con_preliminar = periodos_con_preliminar(db, empresa.id, "RCE", meses[0], meses[-1])
     faltan = [m for m in meses if m not in con_preliminar]
     if not faltan:

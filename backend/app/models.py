@@ -140,6 +140,9 @@ class Empresa(Base):
     # en consultas repetidas dentro de la misma ventana de ~20h -- se vuelve
     # a leer solo una vez por dia en vez de en cada consulta individual.
     estado_contribuyente_verificado_en: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # "Fecha de Inicio de Actividades" de la Ficha RUC, leida en la misma pasada
+    # que el estado. Las lecturas no piden a SUNAT meses anteriores (app/inicio_actividades.py).
+    fecha_inicio_actividades: Mapped[date | None] = mapped_column(Date, nullable=True)
     # Referencia (formato identico a MensajeBuzon.documento_ref, mismo
     # modulo de almacenamiento) al PDF de la Ficha RUC generado mas
     # recientemente -- se sobreescribe cada vez que se vuelve a generar,

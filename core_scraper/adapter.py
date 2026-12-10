@@ -184,7 +184,7 @@ def consultar_buzon(
 
         _reportar("abriendo_buzon")
         if not navegador._navegar_a_buzon_notificaciones():
-            return {"ok": False, "mensajes": [], "documentos": {}, "mensajes_bandeja": [], "razon_social_sunat": navegador.razon_social_detectada, "condicion_domicilio": navegador.condicion_domicilio_detectada, "estado_contribuyente": navegador.estado_contribuyente_detectado, "estado_contribuyente_verificado": leer_estado_contribuyente, "flujo_detectado": navegador.flujo_detectado, "error": "Se inicio sesion pero no se pudo abrir el Buzon Electronico"}
+            return {"ok": False, "mensajes": [], "documentos": {}, "mensajes_bandeja": [], "razon_social_sunat": navegador.razon_social_detectada, "condicion_domicilio": navegador.condicion_domicilio_detectada, "estado_contribuyente": navegador.estado_contribuyente_detectado, "fecha_inicio_actividades": getattr(navegador, "fecha_inicio_actividades_detectada", None), "estado_contribuyente_verificado": leer_estado_contribuyente, "flujo_detectado": navegador.flujo_detectado, "error": "Se inicio sesion pero no se pudo abrir el Buzon Electronico"}
 
         # Segundo chequeo del alert de listarAlertas (ver
         # _cerrar_alerta_si_aparece en navegacion_buzon.py): el de adentro de
@@ -202,7 +202,7 @@ def consultar_buzon(
             # los mensajes (confirmado 22/10/2026 con Misky Sonko y Bascat,
             # junto al error 500 de listarAlertas). Darla por buena ocultaba
             # la falla como "0 mensajes nuevos".
-            return {"ok": False, "mensajes": [], "documentos": {}, "mensajes_bandeja": [], "razon_social_sunat": navegador.razon_social_detectada, "condicion_domicilio": navegador.condicion_domicilio_detectada, "estado_contribuyente": navegador.estado_contribuyente_detectado, "estado_contribuyente_verificado": leer_estado_contribuyente, "flujo_detectado": navegador.flujo_detectado, "error": ERROR_BUZON_SIN_LISTA}
+            return {"ok": False, "mensajes": [], "documentos": {}, "mensajes_bandeja": [], "razon_social_sunat": navegador.razon_social_detectada, "condicion_domicilio": navegador.condicion_domicilio_detectada, "estado_contribuyente": navegador.estado_contribuyente_detectado, "fecha_inicio_actividades": getattr(navegador, "fecha_inicio_actividades_detectada", None), "estado_contribuyente_verificado": leer_estado_contribuyente, "flujo_detectado": navegador.flujo_detectado, "error": ERROR_BUZON_SIN_LISTA}
         mensajes = _leer_lista_mensajes(navegador, limite_mensajes)
 
         documentos = {}
@@ -240,7 +240,7 @@ def consultar_buzon(
             "mensajes_bandeja": mensajes_bandeja,
             "razon_social_sunat": navegador.razon_social_detectada,
             "condicion_domicilio": navegador.condicion_domicilio_detectada,
-            "estado_contribuyente": navegador.estado_contribuyente_detectado,
+            "estado_contribuyente": navegador.estado_contribuyente_detectado, "fecha_inicio_actividades": getattr(navegador, "fecha_inicio_actividades_detectada", None),
             "estado_contribuyente_verificado": leer_estado_contribuyente,
             "flujo_detectado": navegador.flujo_detectado,
             "error": None,
