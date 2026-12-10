@@ -675,6 +675,7 @@ def test_rescate_por_la_consulta_anterior(client, db_session, disco, monkeypatch
     db_session.expire_all()
     c1 = db_session.query(CpeComprobante).filter_by(numero="1").one()
     assert (c1.estado_consulta, c1.estado_sunat) == ("reporte", "0")
+    assert c1.reintentos_reporte == 0 and c1.reintentar_en is not None  # provisional: se vuelve a pedir
     archivos = {x.tipo: x for x in c1.archivos}
     assert archivos["pdf"].estado == "ok" and cpe.es_reporte(archivos["pdf"])
     assert archivos["xml"].estado == archivos["cdr"].estado == "no_existe"

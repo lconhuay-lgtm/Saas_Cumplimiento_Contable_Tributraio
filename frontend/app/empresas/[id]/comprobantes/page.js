@@ -260,6 +260,18 @@ function tienePdf(c) {
   return c.archivos.some((a) => a.tipo === "pdf" && a.estado === "ok");
 }
 
+// Un reporte es provisional: la app lo vuelve a pedir a SUNAT con esperas crecientes (12 meses como máximo).
+function textoReintento(c) {
+  if (c.emisor_sin_archivos) {
+    return "SUNAT no entrega los archivos de este emisor: se prueba con uno por semana y, si sale, se traen todos.";
+  }
+  if (c.reintentar_en) {
+    const dia = new Date(c.reintentar_en).toLocaleDateString("es-PE", { timeZone: "America/Lima", day: "2-digit", month: "2-digit" });
+    return `Se vuelve a pedir a SUNAT el ${dia}.`;
+  }
+  return "Ya no se vuelve a pedir: SUNAT entrega por su consulta solo los comprobantes de los últimos 12 meses.";
+}
+
 function esReporte(c) {
   return c.archivos.some((a) => a.tipo === "pdf" && a.estado === "ok" && a.reporte);
 }
@@ -774,6 +786,7 @@ function PanelComprobante({ empresaId, base, onCerrar, onActualizado, onVerPdf }
               {adjunto
                 ? "PDF original adjuntado por el estudio."
                 : "SUNAT no entrega el PDF ni el XML de este comprobante: se armó un reporte con los datos de su consulta anterior (Menú SOL). Sirve de referencia pero no tiene validez tributaria; si tienes el PDF original, adjúntalo."}
+              {!adjunto && " " + textoReintento(actual)}
             </p>
           )}
           {actual.estado_consulta === "no_existe" && (

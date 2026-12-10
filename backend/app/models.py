@@ -1483,6 +1483,10 @@ class CpeComprobante(Base):
     error: Mapped[str | None] = mapped_column(String(500), nullable=True)
     creado_en: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now, nullable=False)
     consultado_en: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # Solo con el reporte de SUNAT (estado_consulta "reporte"): cuando se vuelve a pedir a la API
+    # (app/cpe.py::reintentar_reporte). None: no se reintenta mas (definitivo o ya resuelto).
+    reintentar_en: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    reintentos_reporte: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
 
     archivos: Mapped[list["CpeArchivo"]] = relationship(
         back_populates="comprobante", cascade="all, delete-orphan", order_by="CpeArchivo.tipo"

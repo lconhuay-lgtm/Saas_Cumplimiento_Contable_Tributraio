@@ -1570,6 +1570,10 @@ class CpeComprobanteItem(BaseModel):
     archivos: list[CpeArchivoItem]
     detalle: dict | None = None  # solo en el detalle: cpe.detalle_de (emisor, items, totales...)
     puede_adjuntar: bool = False  # SUNAT no da su PDF: el estudio puede adjuntar el sustento
+    # Solo con el reporte de SUNAT: cuando se vuelve a pedir a la API (None: ya no) y si su emisor
+    # quedo "sin archivos" (se prueba uno por semana; app/cpe.py::reintentar_reporte).
+    reintentar_en: datetime | None = None
+    emisor_sin_archivos: bool = False
 
 
 class CpeListaRespuesta(BaseModel):

@@ -395,3 +395,15 @@ Pantalla **Comprobantes de pago** (`/empresas/{id}/comprobantes`), con el estilo
   antes del inicio no se crea), la historia del SIRE, "Compras del año" y guías. El cuadro de Declaración mensual
   toma la fecha de inicio como "obligada desde" cuando la empresa aún no tiene declaraciones (antes, "siempre").
   La ficha de la empresa muestra la fecha junto al RUC.
+- **Reportes provisionales (10/12/2026):** un comprobante que quedaba solo con el reporte de la consulta anterior
+  no se volvía a pedir nunca. En producción eran 1.516 (11 % de lo resuelto) y 1.391 ni siquiera se habían
+  pedido a la API: iban directo al reporte por la marca de 24 h de su emisor. Ahora (migración 0053:
+  `reintentar_en` y `reintentos_reporte`; los reportes que ya hay se vuelven a pedir desde el despliegue) se
+  reintentan en la pasada de historia de la cadena con esperas de 1, 3, 7, 14 y 30 días y luego cada 30, mientras
+  el comprobante no pase de 335 días (la API entrega 12 meses; "antiguo" termina). Si sale, queda "ok": PDF real
+  (si SUNAT no lo da, sigue el reporte), XML y CDR por la cadena; el reporte queda como constancia en `datos`.
+  **Regla por emisor:** 3 reintentos seguidos que fallan con la API respondiendo a otros dejan al emisor "sin
+  archivos" por 7 días (Redis `cpe:sin_archivos:{emisor}`, el BCP): sus reportes no se piden uno por uno y lo
+  nuevo va directo al reporte; vencida la marca se prueba uno solo y, si sale, vuelven todos. Con SUNAT entera
+  sin responder no se culpa al emisor y se corta a los 10 fallos seguidos. La pantalla dice cuándo se vuelve a
+  pedir, si el emisor está "sin archivos" o si ya es definitivo.

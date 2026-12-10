@@ -20,7 +20,7 @@ from starlette.background import BackgroundTask
 from app.acceso import filtrar_empresas_visibles, obtener_empresa_visible
 from app.almacenamiento import AlmacenamientoError, leer_documento
 from app.cpe import (
-    SIN_ARCHIVO_ANULADO, estado_a_mostrar,
+    SIN_ARCHIVO_ANULADO, emisor_sin_archivos, estado_a_mostrar,
     CLAVE_CADENA, MAX_ADJUNTO, AdjuntoInvalido, archivo_suelto, avance_del_mes, descargar_a_pedido,
     detalle_de, es_adjunto, es_reporte, estado_zip_anual, guardar_adjunto, pedir_lo_que_falta, pedir_zip_periodos,
     periodos_entre, texto_rango, actividad_por_ruc, estado_zip_masivo, pedir_zip_masivo, pedir_traer_de_sunat,
@@ -75,6 +75,8 @@ def _item(c: CpeComprobante, con_detalle: bool = False) -> CpeComprobanteItem:
                   for a in c.archivos],
         detalle=detalle_de(c.datos) if con_detalle else None,
         puede_adjuntar=puede_adjuntar(c),
+        reintentar_en=c.reintentar_en if c.estado_consulta == "reporte" else None,
+        emisor_sin_archivos=con_detalle and c.estado_consulta == "reporte" and emisor_sin_archivos(c.ruc_emisor),
     )
 
 

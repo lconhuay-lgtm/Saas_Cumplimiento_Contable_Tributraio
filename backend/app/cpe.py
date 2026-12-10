@@ -26,7 +26,10 @@ CpeArchivo): la misma empresa en dos estudios se baja una sola vez.
      (app/cpe_anterior.py): estado "reporte", con un reporte propio en lugar del
      PDF (HTML pasado a PDF con Chromium, app/html_pdf.py, para imprimirlo).
      Un emisor que falla asi queda marcado 24 h (CLAVE_CAIDO) para no gastar
-     reintentos en el en cada vuelta.
+     reintentos en el en cada vuelta. El reporte es provisional: se vuelve a
+     pedir a la API con esperas crecientes (reintentar_reporte) mientras SUNAT
+     lo entregue (12 meses); un emisor cuyos reportes fallan siempre queda
+     "sin archivos" y se prueba uno solo por semana.
   6. revisar bajas: lo bajado en sus primeros DIAS_REVISION_BAJA dias se vuelve
      a consultar una vez (solo sus datos) por si el emisor lo dio de baja despues.
 Solo consultas en SUNAT, salvo los pedidos masivos (una solicitud de consulta
@@ -108,6 +111,22 @@ CLAVE_SIN_MAS = "cpe:masivo_sin_mas:{ruc}:{periodo}"  # SUNAT no tenia esas bole
 ESPERA_PEDIDO_SEG = 60  # SUNAT suele tenerlo listo en segundos: se espera un poco en el mismo eslabon
 # Una factura se puede dar de baja hasta 7 dias despues: lo bajado antes se revisa una vez.
 DIAS_REVISION_BAJA = 10
+# Reportes (rescatar): la API puede entregarlos despues (10/12/2026: 1.391 de 1.516 reportes
+# nunca se habian pedido a la API por la marca de 24 h de su emisor). Se vuelven a pedir con
+# estas esperas (dias; despues, la ultima) mientras el comprobante no pase de
+# EDAD_MAXIMA_REINTENTO_DIAS: la API entrega 12 meses (codError 112 "antiguo" despues).
+ESPERAS_REINTENTO_DIAS = (1, 3, 7, 14, 30)
+EDAD_MAXIMA_REINTENTO_DIAS = 335
+REINTENTOS_POR_RUC = 300  # por eslabon
+FALLAS_SEGUIDAS_SUNAT = 10  # reintentos seguidos que fallan en un RUC: SUNAT anda mal, se sigue otro dia
+# Emisor cuyos reportes fallan FALLAS_SIN_ARCHIVOS veces seguidas con la API respondiendo a
+# otros (el BCP): "SUNAT no entrega sus archivos". Sus reportes no se piden uno por uno; pasada
+# la espera se prueba uno solo (el primero que toque) y, si sale, vuelven todos.
+FALLAS_SIN_ARCHIVOS = 3
+CLAVE_FALLAS_EMISOR = "cpe:reintento_fallas:{emisor}"
+VIDA_FALLAS_EMISOR_SEG = 90 * 24 * 60 * 60
+CLAVE_SIN_ARCHIVOS = "cpe:sin_archivos:{emisor}"
+ESPERA_SIN_ARCHIVOS_SEG = 7 * 24 * 60 * 60
 
 _tokens: dict[str, tuple[str, float]] = {}  # ruc -> (token, vence); solo en memoria
 
@@ -437,9 +456,13 @@ def rescatar(db: Session, consulta: cpe_anterior.ConsultaAnterior, c: CpeComprob
         logger.warning(f"Comprobante {c.serie}-{c.numero}: no se pudo guardar el reporte ({e})")
         return False
     ahora = _ahora()
+    era_antiguo = c.estado_consulta == "antiguo"
     c.datos = {"reporte_sunat": detalle, "reporte_ref": referencia, "reporte_nombre": nombre}
     c.estado_sunat = str(detalle.get("ind_estado") or "")[:4]
     c.estado_consulta, c.error, c.consultado_en = "reporte", None, ahora
+    # Provisional: se vuelve a pedir a la API (reintentar_reporte), salvo lo que ya es antiguo para ella.
+    c.reintentos_reporte = 0
+    c.reintentar_en = None if era_antiguo else proximo_reintento(c, ahora)
     if not any(a.tipo == "pdf" for a in c.archivos):
         c.archivos.append(CpeArchivo(tipo="pdf", estado="pendiente"))
     for a in c.archivos:
@@ -454,6 +477,133 @@ def rescatar(db: Session, consulta: cpe_anterior.ConsultaAnterior, c: CpeComprob
             a.estado, a.error = "anulado", SIN_ARCHIVO_ANULADO
         else:
             a.estado, a.error = "no_existe", SIN_ARCHIVO_REPORTE
+    db.commit()
+    return True
+
+
+def proximo_reintento(c: CpeComprobante, ahora: datetime) -> datetime | None:
+    """
+    Cuando volver a pedir a la API un comprobante que quedo con el reporte, tras
+    c.reintentos_reporte intentos. None: ya no (la API no entrega lo de mas de 12 meses).
+    """
+    n = c.reintentos_reporte or 0
+    espera = ESPERAS_REINTENTO_DIAS[min(n, len(ESPERAS_REINTENTO_DIAS) - 1)]
+    cuando = ahora + timedelta(days=espera)
+    emision = c.fecha_emision or date(int(c.periodo[:4]), int(c.periodo[5:7]), 1)
+    if cuando.date() > emision + timedelta(days=EDAD_MAXIMA_REINTENTO_DIAS):
+        return None
+    return cuando
+
+
+def emisor_sin_archivos(emisor: str) -> bool:
+    from app.queue_conn import redis_conn
+
+    return bool(redis_conn.exists(CLAVE_SIN_ARCHIVOS.format(emisor=emisor)))
+
+
+def _emisores_sin_archivos() -> set[str]:
+    from app.queue_conn import redis_conn
+
+    prefijo = CLAVE_SIN_ARCHIVOS.format(emisor="")
+    return {_texto_redis(k)[len(prefijo):] for k in redis_conn.scan_iter(match=prefijo + "*")}
+
+
+def _reintento_fallo(emisor: str, api_anda: bool) -> None:
+    """Una falla mas de los reportes del emisor; con FALLAS_SIN_ARCHIVOS seguidas queda "sin archivos"."""
+    from app.queue_conn import redis_conn
+
+    if not api_anda:  # SUNAT entera no responde: no es culpa del emisor
+        return
+    clave = CLAVE_FALLAS_EMISOR.format(emisor=emisor)
+    fallas = redis_conn.incr(clave)
+    redis_conn.expire(clave, VIDA_FALLAS_EMISOR_SEG)
+    if fallas >= FALLAS_SIN_ARCHIVOS:
+        if not emisor_sin_archivos(emisor):
+            logger.info(f"Emisor {emisor}: SUNAT no entrega sus archivos ({fallas} reintentos seguidos fallaron); "
+                        f"se prueba uno por semana")
+        redis_conn.set(CLAVE_SIN_ARCHIVOS.format(emisor=emisor), "1", ex=ESPERA_SIN_ARCHIVOS_SEG)
+
+
+def _reintento_salio(emisor: str) -> None:
+    from app.queue_conn import redis_conn
+
+    redis_conn.delete(CLAVE_FALLAS_EMISOR.format(emisor=emisor), CLAVE_SIN_ARCHIVOS.format(emisor=emisor))
+    redis_conn.set(CLAVE_API_OK, "1", ex=60 * 60)
+
+
+def _reportes_por_reintentar(db: Session, ruc: str | None = None, ahora: datetime | None = None):
+    """Reportes cuyo reintento ya toco, sin los de emisores "sin archivos" (esperan su prueba semanal)."""
+    q = db.query(CpeComprobante).filter(
+        CpeComprobante.estado_consulta == "reporte", CpeComprobante.reintentar_en.isnot(None),
+        CpeComprobante.reintentar_en <= (ahora or _ahora()),
+    )
+    sin_archivos = _emisores_sin_archivos()
+    if sin_archivos:
+        q = q.filter(CpeComprobante.ruc_emisor.not_in(sin_archivos))
+    if ruc:
+        q = q.filter(CpeComprobante.ruc == ruc)
+    return q
+
+
+def reintentar_reporte(db: Session, cliente: ClienteCpe, c: CpeComprobante, api_anda: bool = True) -> bool:
+    """
+    Vuelve a pedir a la API un comprobante que solo tiene el reporte de SUNAT y
+    commitea. Si sale, queda "ok" con sus datos (el reporte se guarda como
+    constancia en datos), su PDF real si SUNAT lo da (si no, sigue el reporte) y
+    el XML y el CDR por bajar en la cadena. Si no, se programa el siguiente
+    intento (o ninguno, si ya es antiguo para la API). Deja pasar TokenVencido.
+    True si se resolvio.
+    """
+    clave = clave_comprobante(c.ruc_emisor, codigo_api(c.tipo, c.serie), c.serie, c.numero, c.rol)
+    ahora = _ahora()
+    try:
+        datos = cliente.comprobante(clave)
+    except TokenVencido:
+        raise
+    except Antiguo:
+        c.reintentar_en = None
+        db.commit()
+        return False
+    except ErrorCpe as e:  # sin respuesta o "no existe" (la consulta anterior si lo tenia): otro dia
+        logger.info(f"Comprobante {c.ruc_emisor}-{c.tipo}-{c.serie}-{c.numero}: la API sigue sin entregarlo ({e})")
+        c.reintentos_reporte = (c.reintentos_reporte or 0) + 1
+        c.reintentar_en = proximo_reintento(c, ahora)
+        db.commit()
+        _reintento_fallo(c.ruc_emisor, api_anda)
+        return False
+    constancia = {k: v for k, v in (c.datos or {}).items() if k.startswith("reporte_")}
+    c.datos = {**datos, **constancia}
+    c.estado_sunat = str(datos.get("indEstadoCpe") or "")[:4]
+    c.procedencia = str(datos.get("indProcedencia") or "")[:4]
+    c.estado_consulta, c.error, c.consultado_en, c.reintentar_en = "ok", None, ahora, None
+    c.reintentos_reporte = (c.reintentos_reporte or 0) + 1
+    _reintento_salio(c.ruc_emisor)
+    logger.info(f"Comprobante {c.ruc_emisor}-{c.tipo}-{c.serie}-{c.numero}: la API ya lo entrega (era solo reporte)")
+    archivos = {a.tipo: a for a in c.archivos}
+    for tipo in ARCHIVOS:
+        if tipo not in archivos:
+            archivos[tipo] = CpeArchivo(tipo=tipo, estado="pendiente")
+            c.archivos.append(archivos[tipo])
+    if es_anulado(c):
+        _marcar_anulado(c, ahora)
+        db.commit()
+        return True
+    for tipo in ("xml", "cdr"):  # los que rescatar dejo "no existe": ahora los baja la cadena
+        a = archivos[tipo]
+        if a.estado != "ok":
+            a.estado, a.intentos, a.error, a.actualizado_en = "pendiente", 0, None, ahora
+    pdf = archivos["pdf"]
+    if pdf.estado != "ok" or es_reporte(pdf):  # no se toca un PDF que adjunto el estudio
+        try:
+            contenido, nombre = cliente.archivo(clave, "pdf")
+            _guardar(c, pdf, contenido, nombre)
+            pdf.actualizado_en = ahora
+        except TokenVencido:
+            raise
+        except (ErrorCpe, AlmacenamientoError) as e:  # queda el reporte (o se pide en la cadena)
+            logger.info(f"Comprobante {c.serie}-{c.numero}: su PDF todavia no ({e})")
+            if pdf.estado != "ok":
+                pdf.estado, pdf.intentos, pdf.error = "pendiente", 0, None
     db.commit()
     return True
 
@@ -546,9 +696,11 @@ def procesar_ruc(db: Session, ruc: str, hasta: float, desde: str | None = None) 
         return anterior[0] or None
 
     def caido(emisor: str) -> bool:
-        return caidos.get(emisor, 0) >= 2 or bool(redis_conn.exists(CLAVE_CAIDO.format(emisor=emisor)))
+        # Un emisor "sin archivos" (sus reportes nunca salen por la API) tambien va directo al reporte.
+        return (caidos.get(emisor, 0) >= 2 or bool(redis_conn.exists(CLAVE_CAIDO.format(emisor=emisor)))
+                or emisor_sin_archivos(emisor))
 
-    revisados, terminado = 0, False
+    revisados, reintentados, recuperados, terminado = 0, 0, 0, False
     redis_conn.set(CLAVE_TRABAJANDO, ruc, ex=PRESUPUESTO_SEG + 5 * 60)
     try:
         cliente = cliente_del_ruc(db, ruc)
@@ -612,6 +764,30 @@ def procesar_ruc(db: Session, ruc: str, hasta: float, desde: str | None = None) 
                 revisados += 1
                 time.sleep(PAUSA_ENTRE_COMPROBANTES_SEG)
             avances += revisados
+        if terminado and not desde:
+            # Y con lo que quede: los reportes cuyo reintento ya toco (solo en la pasada de historia).
+            seguidas = 0
+            ids = [cid for (cid,) in _reportes_por_reintentar(db, ruc).with_entities(CpeComprobante.id)
+                   .order_by(CpeComprobante.fecha_emision.desc()).limit(REINTENTOS_POR_RUC)]
+            for cid in ids:
+                if time.time() >= hasta or _cede_el_turno(ruc) or seguidas >= FALLAS_SEGUIDAS_SUNAT:
+                    break
+                c = db.get(CpeComprobante, cid)
+                if emisor_sin_archivos(c.ruc_emisor):  # quedo asi en esta misma vuelta: espera su prueba
+                    continue
+                api_anda = bool(redis_conn.exists(CLAVE_API_OK))
+                try:
+                    salio = reintentar_reporte(db, cliente, c, api_anda)
+                except TokenVencido:
+                    db.rollback()
+                    cliente = cliente_del_ruc(db, ruc, renovar=True)
+                    salio = reintentar_reporte(db, cliente, c, api_anda)
+                reintentados += 1
+                recuperados += int(salio)
+                seguidas = 0 if salio else seguidas + 1
+                time.sleep(PAUSA_ENTRE_COMPROBANTES_SEG)
+            hechos += reintentados
+            avances += recuperados
     except (ErrorIngreso, TokenVencido) as e:
         db.rollback()
         logger.warning(f"Comprobantes de {ruc}: no se pudo entrar a SUNAT ({e}); se salta unas horas")
@@ -619,9 +795,11 @@ def procesar_ruc(db: Session, ruc: str, hasta: float, desde: str | None = None) 
         return {"ruc": ruc, "hechos": hechos, "avances": avances, "error": str(e)}
     logger.info(
         f"Comprobantes de {ruc}: {hechos} procesados, {avances} resueltos, {rescatados} por la consulta anterior, "
-        f"{revisados} revisados por bajas ({cliente.llamadas} llamadas, {cliente.fallas} fallas)"
+        f"{revisados} revisados por bajas, {recuperados} de {reintentados} reportes ya por la API "
+        f"({cliente.llamadas} llamadas, {cliente.fallas} fallas)"
     )
     return {"ruc": ruc, "hechos": hechos, "avances": avances, "rescatados": rescatados, "revisados": revisados,
+            "reintentados": reintentados, "recuperados": recuperados,
             "llamadas": cliente.llamadas, "fallas": cliente.fallas}
 
 
@@ -698,6 +876,8 @@ def _rucs_con_trabajo(db: Session, desde: str | None = None) -> list[str]:
         pendientes |= {r for (r,) in _pendientes(db).filter(CpeComprobante.ruc.in_(prioridad))
                        .with_entities(CpeComprobante.ruc).distinct()}
     todos = pendientes | {r for _, r in _por_revisar_baja(db)} | gre.rucs_con_trabajo(db)
+    if not desde:  # los reportes por reintentar van en la pasada de historia
+        todos |= {r for (r,) in _reportes_por_reintentar(db).with_entities(CpeComprobante.ruc).distinct()}
     todos = {r for r in todos if not redis_conn.exists(CLAVE_PAUSA.format(ruc=r))}
     for p in prioridad - todos:
         redis_conn.srem(CLAVE_PRIORIDAD, p)
@@ -730,7 +910,8 @@ def procesar_pendientes() -> dict:
                 break
             hechos.add(siguiente)
             ruc, desde = siguiente
-            if _pendientes(db, ruc, desde).first() is not None or _por_revisar_baja(db, ruc):
+            if (_pendientes(db, ruc, desde).first() is not None or _por_revisar_baja(db, ruc)
+                    or (desde is None and _reportes_por_reintentar(db, ruc).first() is not None)):
                 resultados.append(procesar_ruc(db, ruc, hasta, desde))
             # Luego sus guias de remision (app/gre.py), con lo que quede del eslabon.
             if (ruc not in con_guias and time.time() < hasta and not redis_conn.exists(CLAVE_PAUSA.format(ruc=ruc))
