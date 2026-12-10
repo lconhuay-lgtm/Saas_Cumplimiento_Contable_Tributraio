@@ -461,3 +461,25 @@ def test_historia_del_sire_de_a_pocos(client, db_session, monkeypatch):
     monkeypatch.setattr(jobs_liquidacion, "MINUTOS_HISTORIA_SIRE", 6)
     r = jobs_liquidacion.encolar_historia_sire(hoy)
     assert (r["meses"], r["faltan_meses"]) == (0, 3)
+
+
+def test_configuracion_con_empresa_sin_hermanas_no_falla(client, db_session):
+    """
+    Configuracion de la Liquidacion en vivo: una empresa sin la liquidacion
+    activada, con clave validada y sin la misma empresa en otro estudio, pedia
+    `empresa_id IN ('')`: Postgres lo rechaza en una columna UUID (500, "Failed
+    to fetch" en el navegador). SQLite no lo nota: se revisa el SQL de Postgres.
+    """
+    from sqlalchemy.dialects import postgresql
+
+    ctx = _preparar_empresa(client, db_session)
+    otra = db_session.get(jobs_liquidacion.Empresa, ctx["empresa_ajena_id"])
+    otra.clave_sol_validada_en = datetime.now(timezone.utc)
+    db_session.commit()
+    r = client.get("/liquidacion/empresas", headers=ctx["headers_admin"])
+    assert r.status_code == 200
+
+    consulta = db_session.query(LiquidacionEmpresa.empresa_id).filter(LiquidacionEmpresa.empresa_id.in_([]))
+    sql = str(consulta.statement.compile(dialect=postgresql.dialect(), compile_kwargs={"literal_binds": True}))
+    assert "''" not in sql
+    assert jobs_liquidacion._con_liquidacion(db_session, []) == []

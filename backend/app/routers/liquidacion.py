@@ -242,10 +242,10 @@ def activar_todas_liquidacion(db: Session = Depends(get_db), usuario: Usuario = 
     ya_activas = {
         c.empresa_id
         for c in db.query(LiquidacionEmpresa).filter(
-            LiquidacionEmpresa.empresa_id.in_([e.id for e in empresas] or [""]), LiquidacionEmpresa.activa.is_(True),
+            LiquidacionEmpresa.empresa_id.in_([e.id for e in empresas]), LiquidacionEmpresa.activa.is_(True),
         )
     }
-    activables = {e.id for e in filtrar_activas_en_sunat(db.query(Empresa).filter(Empresa.id.in_([e.id for e in empresas] or [""])))}
+    activables = {e.id for e in filtrar_activas_en_sunat(db.query(Empresa).filter(Empresa.id.in_([e.id for e in empresas])))}
     activadas = saltadas = 0
     for empresa in empresas:
         if empresa.id in ya_activas:
@@ -508,7 +508,7 @@ def _revisiones(db: Session, empresa_ids: list[str], periodo: str) -> dict[str, 
         db.query(LiquidacionEvento, Usuario)
         .outerjoin(Usuario, Usuario.id == LiquidacionEvento.usuario_id)
         .filter(
-            LiquidacionEvento.empresa_id.in_(empresa_ids or [""]),
+            LiquidacionEvento.empresa_id.in_(empresa_ids),
             LiquidacionEvento.accion == "revisado",
             LiquidacionEvento.detalle == periodo,
         )

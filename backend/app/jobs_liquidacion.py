@@ -266,7 +266,7 @@ def _tablas_de_la_fuente(fuente: str, desde: str | None, hasta: str | None) -> l
 def _con_liquidacion(db, empresas: list[Empresa]) -> list[Empresa]:
     activas = {
         eid for (eid,) in db.query(LiquidacionEmpresa.empresa_id).filter(
-            LiquidacionEmpresa.empresa_id.in_([e.id for e in empresas] or [""]), LiquidacionEmpresa.activa.is_(True),
+            LiquidacionEmpresa.empresa_id.in_([e.id for e in empresas]), LiquidacionEmpresa.activa.is_(True),
         )
     }
     return [e for e in empresas if e.id in activas]
