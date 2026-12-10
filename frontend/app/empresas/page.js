@@ -1022,7 +1022,7 @@ function TarjetaEmpresa({
         </button>
 
         {/* Todas las empresas, para quien tiene el permiso: con el PIN se ve la Clave SOL para
-            cualquier uso (pide el motivo; queda en el historial que ve el administrador). */}
+            cualquier uso (pide el motivo; queda en el registro de Mi equipo). */}
         {onClavePlame && (
           <button
             onClick={() => onClavePlame(null)}

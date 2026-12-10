@@ -33,10 +33,10 @@ import {
 import SeccionLiquidacion from "./SeccionLiquidacion";
 import Sidebar from "../../../components/Sidebar";
 import ConfirmDialog from "../../../components/ConfirmDialog";
-import VentanaClaveSol, { MOTIVOS_CLAVE_SOL } from "../../../components/ClaveSolPlame";
+import VentanaClaveSol from "../../../components/ClaveSolPlame";
 import { api, getToken } from "../../../lib/api";
 import { colorPuntoTipo } from "../../../lib/tiposMensaje";
-import { fechaHoraPeru, fechaPeru, inicioDeHoyPeruMs } from "../../../lib/fechas";
+import { fechaPeru, inicioDeHoyPeruMs } from "../../../lib/fechas";
 import { abrirIngresoDirecto } from "../../../lib/ingresoSunat";
 
 const ETIQUETAS_FILTRO_ESPECIAL = {
@@ -96,7 +96,6 @@ export default function DetalleEmpresaPage() {
   const [mostrarConfirmarEliminar, setMostrarConfirmarEliminar] = useState(false);
   const [entrandoA, setEntrandoA] = useState(null); // "sunat" | "declaraciones" | null
   const [verClave, setVerClave] = useState(false);
-  const [historialClave, setHistorialClave] = useState(false);
 
   useEffect(() => {
     if (!getToken()) {
@@ -419,16 +418,6 @@ export default function DetalleEmpresaPage() {
             >
               <KeyRound size={15} strokeWidth={2} />
               Ver Clave SOL
-            </button>
-          )}
-          {usuarioActual?.rol === "admin" && empresa && (
-            <button
-              onClick={() => setHistorialClave(true)}
-              title="Quién vio la Clave SOL de esta empresa, cuándo y para qué."
-              className="flex items-center gap-1.5 rounded-lg border border-slate-200 px-3 py-2 text-sm font-medium text-slate-700 transition-all duration-300 ease-out hover:border-accent hover:text-accent"
-            >
-              <ShieldAlert size={15} strokeWidth={1.5} />
-              Historial de la clave
             </button>
           )}
           <Link
@@ -808,65 +797,7 @@ export default function DetalleEmpresaPage() {
             onCerrar={() => setVerClave(false)}
           />
         )}
-        {historialClave && empresa && (
-          <VentanaHistorialClave empresa={empresa} onCerrar={() => setHistorialClave(false)} />
-        )}
       </main>
-    </div>
-  );
-}
-
-const TEXTO_MOTIVO = Object.fromEntries(MOTIVOS_CLAVE_SOL.map((m) => [m.valor, m.texto]));
-
-// Solo admin: quien vio la Clave SOL de la empresa, cuando y para que (backend/app/routers/clave_sol.py).
-function VentanaHistorialClave({ empresa, onCerrar }) {
-  const [vistas, setVistas] = useState(null);
-  const [error, setError] = useState("");
-
-  useEffect(() => {
-    api.historialClaveSol(empresa.id).then(setVistas).catch((e) => setError(e.message));
-  }, [empresa.id]);
-
-  return (
-    <div className="fixed inset-0 z-[60] flex items-center justify-center bg-ink/60 p-6" onClick={onCerrar}>
-      <div className="w-full max-w-lg rounded-2xl bg-white shadow-soft-lg" onClick={(e) => e.stopPropagation()}>
-        <div className="flex items-start justify-between gap-3 border-b border-slate-100 px-6 py-5">
-          <div className="min-w-0">
-            <h3 className="text-base font-bold text-ink">Historial de la Clave SOL</h3>
-            <p className="truncate text-xs text-slate-500">
-              {empresa.razon_social} · RUC {empresa.ruc}
-            </p>
-          </div>
-          <button
-            onClick={onCerrar}
-            className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-slate-400 hover:bg-slate-100 hover:text-slate-600"
-            aria-label="Cerrar"
-          >
-            <X size={15} strokeWidth={1.75} />
-          </button>
-        </div>
-        <div className="max-h-[60vh] overflow-y-auto px-6 py-4">
-          {error && <p className="rounded-lg bg-red-50 px-3 py-2 text-xs text-red-600">{error}</p>}
-          {!vistas && !error && <p className="text-sm text-slate-500">Cargando...</p>}
-          {vistas && vistas.length === 0 && <p className="text-sm text-slate-500">Nadie del estudio ha visto todavía la Clave SOL de esta empresa.</p>}
-          {vistas && vistas.length > 0 && (
-            <ul className="divide-y divide-slate-100">
-              {vistas.map((v, i) => (
-                <li key={i} className="py-2.5 text-sm">
-                  <div className="flex items-center justify-between gap-3">
-                    <span className="font-semibold text-ink">{v.usuario}</span>
-                    <span className="shrink-0 text-xs text-slate-400">{fechaHoraPeru(v.creado_en, { dateStyle: "short", timeStyle: "short" })}</span>
-                  </div>
-                  <p className="text-xs text-slate-500">
-                    {TEXTO_MOTIVO[v.motivo] || v.motivo}
-                    {v.detalle ? `: ${v.detalle}` : ""}
-                  </p>
-                </li>
-              ))}
-            </ul>
-          )}
-        </div>
-      </div>
     </div>
   );
 }

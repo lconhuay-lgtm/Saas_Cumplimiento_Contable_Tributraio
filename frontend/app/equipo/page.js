@@ -23,8 +23,12 @@ import {
 import Sidebar from "../../components/Sidebar";
 import ConfirmDialog from "../../components/ConfirmDialog";
 import { api, getToken } from "../../lib/api";
-import { fechaPeru } from "../../lib/fechas";
+import { fechaHoraPeru, fechaPeru } from "../../lib/fechas";
+import { MOTIVOS_CLAVE_SOL } from "../../components/ClaveSolPlame";
 import SelectorEmpresas from "./SelectorEmpresas";
+
+const TEXTO_MOTIVO = Object.fromEntries(MOTIVOS_CLAVE_SOL.map((m) => [m.valor, m.texto]));
+const REGISTRO_VISIBLE = 10;
 
 function formatoFecha(fechaIso) {
   return fechaPeru(fechaIso, { day: "2-digit", month: "short", year: "numeric" });
@@ -152,6 +156,8 @@ export default function EquipoPage() {
   const [reenviandoId, setReenviandoId] = useState(null);
   const [invitacionACancelar, setInvitacionACancelar] = useState(null);
   const [verHistorial, setVerHistorial] = useState(false);
+  const [registroClave, setRegistroClave] = useState([]);
+  const [verRegistroCompleto, setVerRegistroCompleto] = useState(false);
 
   const [editandoCartera, setEditandoCartera] = useState(null); // miembro
   const [quitando, setQuitando] = useState(null); // miembro
@@ -174,12 +180,14 @@ export default function EquipoPage() {
   async function cargar() {
     setError("");
     try {
-      const [datosEquipo, datosInvitaciones, datosEmpresas] = await Promise.all([
+      const [datosEquipo, datosInvitaciones, datosEmpresas, datosRegistro] = await Promise.all([
         api.verEquipo(),
         api.listarInvitaciones(),
         api.listarEmpresas(),
+        api.registroClaveSol().catch(() => []),
       ]);
       setMiembros(datosEquipo);
+      setRegistroClave(datosRegistro);
       setInvitaciones(datosInvitaciones);
       setEmpresas(datosEmpresas);
     } catch (err) {
@@ -418,7 +426,7 @@ export default function EquipoPage() {
                       className={`mt-2 flex items-center justify-between gap-2 rounded-xl bg-slate-50 px-3 py-2.5 text-xs font-semibold text-slate-600 ${
                         m.rol === "admin" ? "" : "cursor-pointer"
                       }`}
-                      title="Con su PIN puede ver la Clave SOL de las empresas que ve (PLAME, otro programa de SUNAT o para compartirla). Cada vista queda en el historial de la empresa."
+                      title="Con su PIN puede ver la Clave SOL de las empresas que ve (PLAME, otro programa de SUNAT o para compartirla). Cada vista queda en el registro de abajo."
                     >
                       <span className="flex items-center gap-1.5">
                         <KeyRound size={13} strokeWidth={2} />
@@ -550,6 +558,49 @@ export default function EquipoPage() {
                 </div>
               </>
             )}
+
+            {/* Registro del administrador: quien vio la Clave SOL de que empresa, cuando y para que. */}
+            <div className="mt-10 flex flex-wrap items-center justify-between gap-2">
+              <h2 className="flex items-center gap-1.5 text-xs font-bold uppercase tracking-wide text-slate-500">
+                <KeyRound size={14} strokeWidth={1.75} />
+                Registro de la Clave SOL
+              </h2>
+              {registroClave.length > REGISTRO_VISIBLE && (
+                <button
+                  type="button"
+                  onClick={() => setVerRegistroCompleto((v) => !v)}
+                  className="text-xs font-semibold text-slate-500 hover:text-accent"
+                >
+                  {verRegistroCompleto ? "Ver solo lo último" : `Ver todo ()`}
+                </button>
+              )}
+            </div>
+            <div className="surface-card mt-3 overflow-hidden">
+              {registroClave.length === 0 ? (
+                <p className="px-5 py-4 text-sm text-slate-500">Nadie del equipo ha visto todavía una Clave SOL.</p>
+              ) : (
+                <ul className="divide-y divide-slate-100">
+                  {(verRegistroCompleto ? registroClave : registroClave.slice(0, REGISTRO_VISIBLE)).map((v, i) => (
+                    <li key={i} className="flex flex-wrap items-start justify-between gap-x-4 gap-y-0.5 px-5 py-3 text-sm">
+                      <div className="min-w-0">
+                        <p className="truncate">
+                          <span className="font-semibold text-ink">{v.usuario}</span>
+                          <span className="text-slate-500"> vio la clave de </span>
+                          <span className="font-semibold text-ink" title={`RUC `}>{v.empresa || v.ruc}</span>
+                        </p>
+                        <p className="text-xs text-slate-500">
+                          {TEXTO_MOTIVO[v.motivo] || v.motivo}
+                          {v.detalle ? `: ` : ""}
+                        </p>
+                      </div>
+                      <span className="shrink-0 text-xs text-slate-400">
+                        {fechaHoraPeru(v.creado_en, { dateStyle: "short", timeStyle: "short" })}
+                      </span>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
           </>
         )}
       </main>

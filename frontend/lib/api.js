@@ -197,7 +197,7 @@ export const api = {
   guardarPin: (pin, password) => apiFetch("/auth/pin", { method: "POST", body: JSON.stringify({ pin, password }) }),
   verClaveSol: (empresaId, pin, motivo = "plame", detalle = null) =>
     apiFetch(`/empresas/${empresaId}/clave-sol/ver`, { method: "POST", body: JSON.stringify({ pin, motivo, detalle }) }),
-  historialClaveSol: (empresaId) => apiFetch(`/empresas/${empresaId}/clave-sol/vistas`),
+  registroClaveSol: () => apiFetch("/equipo/clave-sol/vistas"),
   permisoClaveSol: (usuarioId, puede) =>
     apiFetch(`/equipo/miembros/${usuarioId}/clave-sol`, { method: "PUT", body: JSON.stringify({ puede }) }),
   // Recibos por honorarios recibidos (obligacion PLAME, ver backend/app/plame.py).

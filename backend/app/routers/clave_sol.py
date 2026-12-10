@@ -11,7 +11,7 @@ todas; miembro: las de su cartera) y los copia.
   equipo (Membresia.puede_ver_clave_sol).
 - Cada vista pide un motivo (plame | programa | compartir | otro; con quien o
   para que en los dos ultimos) y queda en VistaClaveSol; el admin ve el
-  historial de cada empresa.
+  registro de todo el estudio en Mi equipo.
 
 - El PIN se crea o cambia con la contrasena de la cuenta: una sesion abierta
   olvidada no basta para crear un PIN y sacar claves.
@@ -29,7 +29,7 @@ from app.acceso import obtener_empresa_visible
 from app.database import get_db
 from app.deps import get_admin_actual, get_usuario_actual
 from app.membresias import puede_ver_clave_sol
-from app.models import CredencialSol, Usuario, VistaClaveSol
+from app.models import CredencialSol, Empresa, Usuario, VistaClaveSol
 from app.schemas import ClaveSolResponse, EstadoPinResponse, GuardarPinRequest, VerClaveSolRequest, VistaClaveSolItem
 from app.security import descifrar_clave_sol, hash_password, verify_password
 
@@ -142,25 +142,25 @@ def ver_clave_sol(
     )
 
 
-@router.get("/empresas/{empresa_id}/clave-sol/vistas", response_model=list[VistaClaveSolItem])
-def historial_clave_sol(
-    empresa_id: str,
+@router.get("/equipo/clave-sol/vistas", response_model=list[VistaClaveSolItem])
+def registro_clave_sol(
     usuario: Usuario = Depends(get_admin_actual),
     db: Session = Depends(get_db),
 ):
-    """Quien vio la Clave SOL de la empresa, cuando y para que (solo admin; las 100 ultimas de este estudio)."""
-    empresa = obtener_empresa_visible(empresa_id, usuario, db)
+    """Registro del administrador (Mi equipo): quien vio la Clave SOL de que empresa, cuando y para que (las 200 ultimas de este estudio)."""
     filas = (
-        db.query(VistaClaveSol, Usuario)
+        db.query(VistaClaveSol, Usuario, Empresa)
         .join(Usuario, Usuario.id == VistaClaveSol.usuario_id)
-        .filter(VistaClaveSol.empresa_id == empresa.id, VistaClaveSol.tenant_id == usuario.tenant_id)
+        .join(Empresa, Empresa.id == VistaClaveSol.empresa_id)
+        .filter(VistaClaveSol.tenant_id == usuario.tenant_id)
         .order_by(VistaClaveSol.creado_en.desc())
-        .limit(100)
+        .limit(200)
     )
     return [
         VistaClaveSolItem(
             creado_en=v.creado_en, motivo=v.motivo, detalle=v.detalle,
             usuario=" ".join(p for p in (u.nombre, u.apellidos) if p) or u.email,
+            empresa=e.razon_social, ruc=e.ruc,
         )
-        for v, u in filas
+        for v, u, e in filas
     ]

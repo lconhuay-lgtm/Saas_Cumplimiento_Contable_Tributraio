@@ -13,7 +13,7 @@ export const LEYENDA_PLAME =
 
 const SEGUNDOS_POR_DEFECTO = 60;
 
-// Para que se pide la clave (queda en el historial que ve el administrador).
+// Para que se pide la clave (queda en el registro de Mi equipo).
 export const MOTIVOS_CLAVE_SOL = [
   { valor: "plame", texto: "Presentar la PLAME" },
   { valor: "programa", texto: "Otro programa de SUNAT (PDT, PDB...)" },

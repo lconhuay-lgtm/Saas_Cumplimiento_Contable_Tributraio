@@ -125,13 +125,13 @@ def test_permiso_por_miembro_y_motivo(client, db_session):
                        headers=h).status_code == 200
     assert client.post(url, json={"pin": "2580"}, headers=h).status_code == 200  # el boton PLAME de siempre
 
-    # Historial: solo el admin, lo mas nuevo primero, con nombre o correo.
-    hist = f"/empresas/{ctx['empresa_asignada_id']}/clave-sol/vistas"
+    # Registro del admin en Mi equipo: solo el admin, lo mas nuevo primero, con persona y empresa.
+    hist = "/equipo/clave-sol/vistas"
     assert client.get(hist, headers=h).status_code == 403
     vistas = client.get(hist, headers=ha).json()
     assert [(v["motivo"], v["detalle"]) for v in vistas] == [
         ("plame", None), ("compartir", "Ana Ruiz (auditora)"), ("programa", None)]
-    assert vistas[0]["usuario"]
+    assert vistas[0]["usuario"] and vistas[0]["ruc"] == "20111111111" and vistas[0]["empresa"]
 
     # Quitado el permiso, ya no.
     _permiso(client, db_session, ctx, puede=False)

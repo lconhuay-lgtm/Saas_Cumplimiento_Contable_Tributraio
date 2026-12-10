@@ -1550,6 +1550,8 @@ class VistaClaveSolItem(BaseModel):
     usuario: str  # nombre y apellidos, o el correo
     motivo: str
     detalle: str | None = None
+    empresa: str = ""  # razon social
+    ruc: str = ""
 
 
 class ClaveSolResponse(BaseModel):
