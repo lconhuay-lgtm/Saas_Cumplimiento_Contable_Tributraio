@@ -17,6 +17,8 @@ from datetime import datetime
 
 import requests
 
+from app.security import clave_para_sunat, usuario_para_sunat
+
 logger = logging.getLogger(__name__)
 
 URL_TOKEN = "https://api-seguridad.sunat.gob.pe/v1/clientessol/{client_id}/oauth2/token/"
@@ -70,8 +72,8 @@ def obtener_token(client_id: str, client_secret: str, ruc: str, usuario_sol: str
                 "scope": SCOPE_SIRE,
                 "client_id": client_id,
                 "client_secret": client_secret,
-                "username": f"{ruc}{usuario_sol}",
-                "password": clave_sol,
+                "username": f"{ruc}{usuario_para_sunat(usuario_sol)}",
+                "password": clave_para_sunat(clave_sol),
             },
             timeout=TIMEOUT_SEG,
         )

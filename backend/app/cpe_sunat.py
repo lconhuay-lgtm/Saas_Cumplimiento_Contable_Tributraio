@@ -25,6 +25,7 @@ from urllib.parse import parse_qs, urlparse
 import requests
 
 from app.ingreso_sunat import descubrir_login
+from app.security import clave_para_sunat, usuario_para_sunat
 
 logger = logging.getLogger("app.cpe_sunat")
 
@@ -140,7 +141,7 @@ def sesion_sol(ruc: str, usuario: str, clave: str) -> requests.Session:
     s.headers.update({"User-Agent": NAVEGADOR, "Accept-Language": "es-PE,es;q=0.9"})
     try:
         r = s.post(info["accion_url"], data={
-            "tipo": "2", "dni": "", "custom_ruc": ruc, "j_username": usuario, "j_password": clave, "captcha": "",
+            "tipo": "2", "dni": "", "custom_ruc": ruc, "j_username": usuario_para_sunat(usuario), "j_password": clave_para_sunat(clave), "captcha": "",
             "originalUrl": info["original_url"], "lang": info["lang"], "state": info["state"],
         }, timeout=30)
         if "oauth2/proceso-seguridad" in r.url:

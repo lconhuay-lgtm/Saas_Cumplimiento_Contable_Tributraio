@@ -160,6 +160,25 @@ def cifrar_clave_sol(clave_en_claro: str) -> tuple[bytes, bytes]:
     return clave_cifrada, dek_cifrada
 
 
+# El campo "Contrasena" del login de SUNAT (Menu SOL, Mis Declaraciones) tiene
+# maxlength=12: lo que pasa de 12 nunca llega a SUNAT, ni al escribirlo ni al
+# pegarlo, y el robot con Chrome entra con esos 12. Verificado 11/12/2026: una
+# clave guardada de 13 caracteres entra por el robot y SUNAT la rechaza entera
+# en el ingreso directo. Todo envio que no pase por ese campo (formulario
+# oculto, Comprobantes, SIRE) manda lo mismo que manda el campo.
+LARGO_MAXIMO_CLAVE_SOL = 12
+
+
+def clave_para_sunat(clave: str | None) -> str:
+    """La clave tal como la recibe SUNAT desde su propio formulario: los primeros 12 caracteres."""
+    return (clave or "")[:LARGO_MAXIMO_CLAVE_SOL]
+
+
+def usuario_para_sunat(usuario: str | None) -> str:
+    """El usuario SOL tal como lo envia el login de SUNAT (lo pasa a mayusculas al salir del campo)."""
+    return (usuario or "").strip().upper()
+
+
 def descifrar_clave_sol(clave_cifrada: bytes, dek_cifrada: bytes) -> str:
     """Requiere las dos columnas guardadas por cifrar_clave_sol() -- desenvuelve la DEK y despues descifra."""
     dek = _descifrar_master(dek_cifrada)

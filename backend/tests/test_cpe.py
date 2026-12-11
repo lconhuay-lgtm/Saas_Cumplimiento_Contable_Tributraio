@@ -288,6 +288,9 @@ def test_token_sin_chrome(monkeypatch):
     monkeypatch.setattr(cpe_sunat.requests, "Session", lambda: Sesion(*ok))
     assert cpe_sunat.obtener_token(RUC, "USUARIO", "clave") == "abc.def.ghi"
     assert (enviado["custom_ruc"], enviado["j_username"], enviado["j_password"]) == (RUC, "USUARIO", "clave")
+    # Clave de 13 y usuario en minusculas: SUNAT recibe lo mismo que desde su formulario (12 y mayusculas).
+    cpe_sunat.obtener_token(RUC, "usuario", "Abcdefghijk1*")
+    assert (enviado["j_username"], enviado["j_password"]) == ("USUARIO", "Abcdefghijk1")
 
     rechazo = ("https://api-seguridad.sunat.gob.pe/v1/clientessol/x/oauth2/login?state=s", "")
     monkeypatch.setattr(cpe_sunat.requests, "Session", lambda: Sesion(*rechazo))

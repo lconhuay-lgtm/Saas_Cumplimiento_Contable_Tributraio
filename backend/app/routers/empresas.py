@@ -23,7 +23,9 @@ from app.schemas import (
     EmpresaImportadaItem,
     UltimoMensajeResumen,
 )
-from app.security import cifrar_clave_sol, descifrar_clave_sol, crear_token_ingreso_directo, decodificar_token
+from app.security import (
+    cifrar_clave_sol, clave_para_sunat, crear_token_ingreso_directo, decodificar_token, descifrar_clave_sol, usuario_para_sunat,
+)
 from app.clasificacion import tipo_mas_severo, TIPO_OTROS
 from app.rate_limit import (
     adquirir_slot_global,
@@ -986,8 +988,8 @@ def _pagina_autoenvio_sunat(
     <input type="hidden" name="tipo" value="2">
     <input type="hidden" name="dni" value="">
     <input type="hidden" name="custom_ruc" value="{esc(ruc)}">
-    <input type="hidden" name="j_username" value="{esc(usuario_sol)}">
-    <input type="hidden" name="j_password" value="{esc(clave_sol)}">
+    <input type="hidden" name="j_username" value="{esc(usuario_para_sunat(usuario_sol))}">
+    <input type="hidden" name="j_password" value="{esc(clave_para_sunat(clave_sol))}">
     <input type="hidden" name="captcha" value="">
     <input type="hidden" name="originalUrl" value="{esc(original_url)}">
     <input type="hidden" name="lang" value="{esc(lang)}">

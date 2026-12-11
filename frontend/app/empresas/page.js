@@ -1748,6 +1748,11 @@ function FormularioEmpresa({ onCreada }) {
             required
             className="campo-input"
           />
+          {claveSol.length > 12 && (
+            <p className="mt-1 text-xs text-amber-700">
+              Tiene {claveSol.length} caracteres. SUNAT solo toma los primeros 12 (su página no acepta más), así que la app enviará esos 12.
+            </p>
+          )}
         </Campo>
         <Campo id="claveSolRepetir" label="Repetir clave SOL">
           <input

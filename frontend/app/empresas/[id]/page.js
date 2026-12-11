@@ -1041,6 +1041,11 @@ function ModalEditarCredenciales({ empresaId, onCerrar, onGuardado }) {
           <div>
             <label className="mb-1 block text-xs font-medium uppercase tracking-wide text-slate-500">Clave SOL</label>
             <input type="password" value={claveSol} onChange={(e) => setClaveSol(e.target.value)} required className="campo-input" />
+            {claveSol.length > 12 && (
+            <p className="mt-1 text-xs text-amber-700">
+              Tiene {claveSol.length} caracteres. SUNAT solo toma los primeros 12 (su página no acepta más), así que la app enviará esos 12.
+            </p>
+          )}
           </div>
           <div>
             <label className="mb-1 block text-xs font-medium uppercase tracking-wide text-slate-500">Repetir clave SOL</label>
