@@ -1140,12 +1140,15 @@ def iniciar_cadena() -> bool:
 def rucs_con_comprobantes(db: Session, desde_periodo: str) -> list[str]:
     """
     RUC con clave validada que tienen comprobantes del SIRE o LC desde ese periodo
-    y la Liquidacion en vivo activada en algun estudio (el modulo es parte de ella).
+    y que leen el SIRE en algun estudio: la Liquidacion en vivo activada o solo
+    SIRE (app/lectura_sire.py).
     """
+    from app.lectura_sire import condicion_lee_sire
+
     con_liquidacion = {
         r for (r,) in db.query(Empresa.ruc)
         .join(LiquidacionEmpresa, LiquidacionEmpresa.empresa_id == Empresa.id)
-        .filter(Empresa.activo.is_(True), LiquidacionEmpresa.activa.is_(True))
+        .filter(Empresa.activo.is_(True), condicion_lee_sire())
     }
     return sorted(con_liquidacion & {
         r for (r,) in db.query(Empresa.ruc)

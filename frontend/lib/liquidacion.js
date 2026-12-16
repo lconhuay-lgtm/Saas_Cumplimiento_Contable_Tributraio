@@ -9,6 +9,12 @@ export const ESTADOS_LIQUIDACION = {
     chip: "bg-slate-100 text-slate-500",
     siguiente: "Un administrador debe activar la Liquidación en vivo para esta empresa.",
   },
+  solo_sire: {
+    texto: "Solo SIRE",
+    chip: "bg-emerald-50 text-emerald-700",
+    siguiente:
+      "La API del SIRE funciona: cada tarde se leen sus ventas y compras y se bajan sus comprobantes. La Liquidación en vivo (IGV y Renta) sigue sin activar.",
+  },
   falta_responsable: {
     texto: "Falta responsable",
     chip: "bg-amber-50 text-amber-700",

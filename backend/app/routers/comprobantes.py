@@ -30,6 +30,7 @@ from app.cpe_sunat import ErrorIngreso
 from app.database import get_db
 from app.deps import get_usuario_actual
 from app.hora_peru import hoy_peru
+from app.lectura_sire import condicion_lee_sire
 from app.models import CpeComprobante, Empresa, LiquidacionEmpresa, Usuario
 from app.schemas import (
     CpeArchivoItem, CpeAvance, CpeComprobanteItem, CpeListaRespuesta, CpePanelEmpresa, CpePanelRespuesta, CpeZipAnual,
@@ -340,11 +341,11 @@ panel = APIRouter(prefix="/comprobantes", tags=["comprobantes"])
 
 
 def _empresas_del_panel(db: Session, usuario: Usuario) -> list[Empresa]:
-    """Las que ve el usuario con la Liquidacion en vivo activada: el modulo es parte de ella."""
+    """Las que ve el usuario y leen el SIRE: la Liquidacion en vivo activada o solo SIRE (app/lectura_sire.py)."""
     return (
         filtrar_empresas_visibles(db.query(Empresa), usuario)
         .join(LiquidacionEmpresa, LiquidacionEmpresa.empresa_id == Empresa.id)
-        .filter(Empresa.activo.is_(True), LiquidacionEmpresa.activa.is_(True))
+        .filter(Empresa.activo.is_(True), condicion_lee_sire())
         .order_by(Empresa.razon_social)
         .all()
     )

@@ -29,6 +29,7 @@ from app.models import (
 from app.comprobantes_vigentes import FUENTE_LC, FUENTE_PRELIMINAR, FUENTE_PROPUESTA
 from app.datos_por_ruc import clave_en_pausa, copiar_filas, hermanas, registrar_ingreso, una_por_ruc
 from app.inicio_actividades import desde_periodo
+from app.lectura_sire import condicion_lee_sire, condicion_solo_sire, es_solo_sire
 from app.liquidaciones_compra import normalizar_liquidacion_compra
 from app.rate_limit import adquirir_slot_global, liberar_slot_global
 from app.security import descifrar_clave_sol
@@ -273,6 +274,18 @@ def _con_liquidacion(db, empresas: list[Empresa]) -> list[Empresa]:
     return [e for e in empresas if e.id in activas]
 
 
+def _con_sire(db, empresas: list[Empresa]) -> list[Empresa]:
+    """Las que leen el SIRE: con la liquidacion activada o solo SIRE (app/lectura_sire.py)."""
+    if not empresas:
+        return []
+    leen = {
+        eid for (eid,) in db.query(LiquidacionEmpresa.empresa_id).filter(
+            LiquidacionEmpresa.empresa_id.in_([e.id for e in empresas]), condicion_lee_sire(),
+        )
+    }
+    return [e for e in empresas if e.id in leen]
+
+
 def _foto(db, empresa: Empresa, periodo: str) -> None:
     from app.calculo_liquidacion import calcular_periodo, guardar_foto
 
@@ -284,14 +297,19 @@ def compartir_liquidacion(db, empresa: Empresa, lecturas: list[LiquidacionLectur
     Lo que se leyo bien para la Liquidacion en vivo de una empresa pasa a la
     misma empresa en los otros estudios que la tienen activada: sus datos en
     el rango de cada lectura, la lectura (compartida=True) y la foto del calculo.
+    A las que son solo SIRE (app/lectura_sire.py) les pasa solo el SIRE, sin foto.
     """
     completas = [l for l in lecturas if l.estado == "completado"]
     if not completas:
         return 0
     copiadas = 0
-    for otra in _con_liquidacion(db, hermanas(db, empresa)):
+    for otra in _con_sire(db, hermanas(db, empresa)):
+        activa = not es_solo_sire(db.get(LiquidacionEmpresa, otra.id))
+        suyas = completas if activa else [l for l in completas if l.fuente == "sire"]
+        if not suyas:
+            continue
         try:
-            for l in completas:
+            for l in suyas:
                 for modelo, condiciones in _tablas_de_la_fuente(l.fuente, l.periodo_desde, l.periodo_hasta):
                     copiar_filas(db, modelo, empresa.id, otra.id, *condiciones)
                 db.add(LiquidacionLectura(
@@ -304,6 +322,8 @@ def compartir_liquidacion(db, empresa: Empresa, lecturas: list[LiquidacionLectur
         except Exception:
             logger.exception(f"No se pudo copiar la liquidacion de {empresa.ruc} a la empresa {otra.id}")
             db.rollback()
+            continue
+        if not activa:
             continue
         try:
             _foto(db, otra, max(l.periodo_hasta for l in completas))
@@ -526,6 +546,31 @@ def _empresas_de_la_noche(db) -> tuple[list[Empresa], list[Empresa], set[str]]:
     return [e for e in empresas if e in a_leer], cubiertas, con_clave
 
 
+def _empresas_con_sire(db) -> tuple[list[Empresa], set[str]]:
+    """
+    Como _empresas_de_la_noche, pero con todas las que leen el SIRE: las de la
+    liquidacion activada y las de solo SIRE (app/lectura_sire.py). Una por RUC;
+    las demas reciben la copia (compartir_liquidacion). Devuelve (a leer, ids con clave SOL).
+    """
+    from app.cumplimiento import empresas_de_tenants_activos, filtrar_activas_en_sunat
+
+    empresas = (
+        filtrar_activas_en_sunat(empresas_de_tenants_activos(db))
+        .join(LiquidacionEmpresa, LiquidacionEmpresa.empresa_id == Empresa.id)
+        .filter(condicion_lee_sire())
+        .order_by(Empresa.razon_social)
+        .all()
+    )
+    con_clave = {eid for (eid,) in db.query(CredencialSol.empresa_id)}
+    con_api = {
+        eid for (eid,) in db.query(LiquidacionEmpresa.empresa_id).filter(
+            LiquidacionEmpresa.api_client_id.isnot(None), LiquidacionEmpresa.api_secret_cifrado.isnot(None),
+        )
+    }
+    a_leer, _ = una_por_ruc(sorted(empresas, key=lambda e: e.id not in con_api))
+    return [e for e in empresas if e in a_leer], con_clave
+
+
 def encolar_liquidacion_automatica(hoy: date | None = None) -> dict:
     """Cada madrugada: uno o dos trabajos por empresa activada, espaciados para respetar el cupo del SIRE."""
     hoy = hoy or hoy_peru()
@@ -617,7 +662,7 @@ def encolar_historia_sire(hoy: date | None = None) -> dict:
     desde, hasta = sumar_meses(actual, -MESES_HISTORIA_SIRE), sumar_meses(actual, -1)
     db = SessionLocal()
     try:
-        empresas, _, con_clave = _empresas_de_la_noche(db)
+        empresas, con_clave = _empresas_con_sire(db)
         ahora = datetime.now(timezone.utc)
         candidatas = []
         for empresa in empresas:
@@ -649,6 +694,62 @@ def encolar_historia_sire(hoy: date | None = None) -> dict:
         )
         return {"empresas": len(encoladas), "meses": meses, "minutos": minutos, "faltan_meses": faltan_total,
                 "faltan_empresas": len(candidatas), "detalle": encoladas}
+    finally:
+        db.close()
+
+
+# --- Solo SIRE (app/lectura_sire.py) ---
+# Empresas con API del SIRE pero sin la Liquidacion en vivo activada: cada tarde,
+# de 3 p.m. a 6 p.m. de Lima (antes de la historia del SIRE), se les lee el mes
+# en curso y, hasta el dia 20, tambien el anterior (todavia puede cambiar). No va
+# en la lectura de la madrugada para no alargarla: esa ya ocupa a los robots.
+# Primero las que hace mas tiempo no se leen; lo que no entra va la tarde siguiente.
+MINUTOS_SIRE_SOLO = 170
+
+
+def encolar_sire_solo(hoy: date | None = None) -> dict:
+    """
+    Cada tarde: el SIRE del mes en curso (y del anterior hasta el dia 20) de las
+    empresas de solo SIRE. Las que tienen la misma empresa (mismo RUC) con la
+    liquidacion activada en otro estudio no se leen: reciben la copia de esa.
+    """
+    hoy = hoy or hoy_peru()
+    actual = hoy.strftime("%Y-%m")
+    desde = sumar_meses(actual, -1) if hoy.day <= DIA_LIMITE_MES_ANTERIOR else actual
+    db = SessionLocal()
+    try:
+        empresas, con_clave = _empresas_con_sire(db)
+        solo = {
+            eid for (eid,) in db.query(LiquidacionEmpresa.empresa_id).filter(condicion_solo_sire())
+        }
+        ahora = datetime.now(timezone.utc)
+        candidatas = []
+        for empresa in empresas:
+            if (empresa.id not in solo or empresa.id not in con_clave or clave_en_pausa(empresa)
+                    or lecturas_en_curso(db, empresa.id, ahora)):
+                continue
+            inicio = desde_periodo(empresa, desde)
+            if inicio > actual:
+                continue
+            ultima = db.query(func.max(LiquidacionLectura.finalizado_en)).filter(
+                LiquidacionLectura.empresa_id == empresa.id, LiquidacionLectura.fuente == "sire",
+                LiquidacionLectura.estado == "completado", LiquidacionLectura.periodo_hasta >= actual,
+            ).scalar()
+            # Sin zona para comparar (SQLite de las pruebas las devuelve sin zona); nunca leidas, primero.
+            candidatas.append((ultima.replace(tzinfo=None) if ultima else datetime.min, empresa, inicio))
+        candidatas.sort(key=lambda c: (c[0], c[1].ruc))
+        minutos, encoladas = 0, []
+        for _, empresa, inicio in candidatas:
+            n = 1 if inicio == actual else 2
+            if minutos + n * MINUTOS_POR_MES_HISTORIA > MINUTOS_SIRE_SOLO:
+                continue
+            lecturas = crear_lecturas(db, empresa.id, None, actual, ["sire"], rangos={"sire": (inicio, actual)})
+            db.commit()
+            encolar_lecturas(lecturas, espera=timedelta(minutes=minutos) if minutos else None)
+            minutos += n * MINUTOS_POR_MES_HISTORIA
+            encoladas.append(f"{empresa.ruc} {inicio}..{actual}")
+        logger.info(f"SIRE de solo SIRE: {len(encoladas)} de {len(candidatas)} empresa(s) esta tarde, {minutos} min")
+        return {"empresas": len(encoladas), "candidatas": len(candidatas), "minutos": minutos, "detalle": encoladas}
     finally:
         db.close()
 
@@ -1040,12 +1141,14 @@ def ejecutar_lecturas_liquidacion(lectura_ids: list[str]) -> None:
             db.rollback()
 
         # 5. Foto del calculo con los datos nuevos (Bloque 2). Una falla aca no ensucia las lecturas.
+        #    Las de solo SIRE no tienen calculo (app/lectura_sire.py).
         try:
             from app.calculo_liquidacion import calcular_periodo, guardar_foto
 
-            periodo = max(l.periodo_hasta for l in lecturas.values())
-            guardar_foto(db, empresa.id, periodo, calcular_periodo(db, empresa, periodo), hoy_peru())
-            db.commit()
+            if not es_solo_sire(db.get(LiquidacionEmpresa, empresa.id)):
+                periodo = max(l.periodo_hasta for l in lecturas.values())
+                guardar_foto(db, empresa.id, periodo, calcular_periodo(db, empresa, periodo), hoy_peru())
+                db.commit()
         except Exception:
             logger.exception(f"Calculo de liquidacion de {empresa.ruc}")
             db.rollback()

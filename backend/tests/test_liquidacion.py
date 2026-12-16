@@ -52,8 +52,6 @@ def test_regimen_sugerido_por_el_tributo_de_renta(client, db_session):
 def test_solo_el_responsable_guarda_las_credenciales(client, db_session):
     ctx = _armar_tenant_con_miembro(client, db_session)
     url = f"/empresas/{ctx['empresa_asignada_id']}/liquidacion/api"
-    assert client.put(url, json=API, headers=ctx["headers_miembro"]).status_code == 400  # todavia no activada
-
     _activar(client, ctx, ctx["empresa_asignada_id"])
     assert client.put(url, json=API, headers=ctx["headers_admin"]).status_code == 403  # el admin no es el responsable
     r = client.put(url, json=API, headers=ctx["headers_miembro"])
@@ -100,6 +98,37 @@ def test_probar_conexion(client, db_session, monkeypatch):
     monkeypatch.setattr(liquidacion, "probar_conexion", conexion_falla)
     r = client.post(url, headers=ctx["headers_miembro"]).json()
     assert (r["estado"], r["api_mensaje"]) == ("api_error", "El ID o la clave de la API no son válidos.")
+
+
+def test_credenciales_sin_activar_dejan_la_empresa_en_solo_sire(client, db_session, monkeypatch):
+    """Desde el 15/12/2026 las credenciales se guardan sin activar la Liquidacion: con ellas se lee solo el SIRE."""
+    ctx = _armar_tenant_con_miembro(client, db_session)
+    eid = ctx["empresa_asignada_id"]
+    r = client.put(f"/empresas/{eid}/liquidacion/api", json=API, headers=ctx["headers_miembro"])
+    assert r.status_code == 200 and (r.json()["activa"], r.json()["estado"]) == (False, "sin_probar")
+
+    monkeypatch.setattr(liquidacion, "probar_conexion", lambda *a: 12)
+    r = client.post(f"/empresas/{eid}/liquidacion/probar", headers=ctx["headers_miembro"]).json()
+    assert (r["activa"], r["estado"], r["api_estado"]) == (False, "solo_sire", "ok")
+
+    monkeypatch.setattr(liquidacion, "probar_conexion", lambda *a: 0)
+    assert client.post(f"/empresas/{eid}/liquidacion/probar", headers=ctx["headers_miembro"]).json()["estado"] == "no_afiliada"
+
+    def conexion_falla(*a):
+        raise ErrorApiSire("El ID o la clave de la API no son válidos.")
+
+    monkeypatch.setattr(liquidacion, "probar_conexion", conexion_falla)
+    assert client.post(f"/empresas/{eid}/liquidacion/probar", headers=ctx["headers_miembro"]).json()["estado"] == "api_error"
+
+    # Activarla despues sigue igual que antes, con las credenciales ya guardadas.
+    monkeypatch.setattr(liquidacion, "probar_conexion", lambda *a: 12)
+    client.post(f"/empresas/{eid}/liquidacion/probar", headers=ctx["headers_miembro"])
+    assert _activar(client, ctx, eid).json()["estado"] == "lista"
+
+    # Sin credenciales y sin activar: como siempre.
+    assert client.delete(f"/empresas/{eid}/liquidacion/api", headers=ctx["headers_miembro"]).status_code == 200
+    _activar(client, ctx, eid, activa=False)
+    assert client.get(f"/empresas/{eid}/liquidacion", headers=ctx["headers_miembro"]).json()["estado"] == "no_activada"
 
 
 def test_miembro_no_ve_empresa_ajena(client, db_session):

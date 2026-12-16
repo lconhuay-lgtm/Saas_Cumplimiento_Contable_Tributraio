@@ -72,7 +72,8 @@ export default function SeccionLiquidacion({ empresaId }) {
   // Quien lleva la empresa (cartera compartida) o un admin; las credenciales, solo el responsable.
   const puedeProbar = datos.puede_trabajar || datos.puede_editar_api || datos.es_admin;
   const tieneApi = datos.api_estado !== "sin_configurar";
-  const mostrarFormulario = datos.puede_editar_api && datos.activa && (!tieneApi || editandoApi);
+  // Las credenciales se guardan aunque la Liquidacion no este activada: sin ella se lee solo el SIRE.
+  const mostrarFormulario = datos.puede_editar_api && (!tieneApi || editandoApi);
   const caja = "rounded-xl border border-slate-200 bg-white p-5";
   const boton = "flex items-center gap-1.5 rounded-lg px-3.5 py-2 text-sm font-bold transition-colors disabled:cursor-not-allowed disabled:opacity-60";
 
@@ -178,8 +179,11 @@ export default function SeccionLiquidacion({ empresaId }) {
             </p>
           )}
 
-          {datos.puede_editar_api && !datos.activa && (
-            <p className="mt-3 text-sm text-slate-500">Las credenciales se pueden guardar cuando un administrador active la empresa.</p>
+          {!datos.activa && (
+            <p className="mt-3 text-sm text-slate-500">
+              No hace falta activar la Liquidación en vivo: con las credenciales probadas se leen cada tarde las ventas y
+              compras del SIRE y se bajan los comprobantes de pago. El IGV y la Renta se calculan solo si se activa.
+            </p>
           )}
 
           {mostrarFormulario && (
@@ -310,7 +314,11 @@ export default function SeccionLiquidacion({ empresaId }) {
       {confirmarBorrar && (
         <ConfirmDialog
           titulo="¿Borrar las credenciales de la API?"
-          mensaje="La Liquidación en vivo de esta empresa dejará de calcularse hasta que se guarden unas nuevas."
+          mensaje={
+            datos.activa
+              ? "La Liquidación en vivo de esta empresa dejará de calcularse hasta que se guarden unas nuevas."
+              : "El SIRE de esta empresa dejará de leerse hasta que se guarden unas nuevas."
+          }
           textoConfirmar="Sí, borrar"
           peligroso
           onConfirmar={async () => {

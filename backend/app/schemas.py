@@ -1092,7 +1092,7 @@ class LiquidacionEmpresaItem(BaseModel):
     responsable_nombre: str | None
     activa: bool
     activa_en_sunat: bool = True  # False: de baja o suspendida en SUNAT ("Activar todas" la salta)
-    estado: str  # no_activada | falta_responsable | falta_api | sin_probar | api_error | no_afiliada | lista
+    estado: str  # no_activada | solo_sire | falta_responsable | falta_api | sin_probar | api_error | no_afiliada | lista
     # Datos por RUC (app/datos_por_ruc.py): otro estudio ya tiene la Liquidacion en vivo de esta
     # empresa (se puede activar directamente) / su SIRE se lee con la API de ese otro estudio.
     datos_en_otro_estudio: bool = False

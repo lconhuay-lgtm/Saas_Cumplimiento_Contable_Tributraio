@@ -97,6 +97,14 @@ def _sire_periodos(db: Session, config: LiquidacionEmpresa | None, empresa_id: s
 
 def _estado(empresa: Empresa, config: LiquidacionEmpresa | None, periodos: int | None, api_compartida: bool = False) -> str:
     if config is None or not config.activa:
+        # Sin activar, con credenciales propias: solo SIRE (app/lectura_sire.py) cuando ya respondieron bien.
+        if config is not None and config.api_client_id and config.api_secret_cifrado:
+            if config.api_estado == "sin_probar":
+                return "sin_probar"
+            if config.api_estado == "error":
+                return "api_error"
+            if config.api_estado == "ok":
+                return "no_afiliada" if periodos == 0 else "solo_sire"
         return "no_activada"
     if not empresa.asignado_a_usuario_id:
         return "falta_responsable"
@@ -295,9 +303,8 @@ def guardar_api_sire(
 ):
     empresa = obtener_empresa_visible(empresa_id, usuario, db)
     _exigir_responsable(empresa, usuario)
-    config = db.get(LiquidacionEmpresa, empresa.id)
-    if config is None or not config.activa:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Primero un administrador debe activar la Liquidación en vivo para esta empresa.")
+    # Se guardan aunque la Liquidacion no este activada: con ellas se lee solo el SIRE (app/lectura_sire.py).
+    config = _config(db, empresa.id)
     config.api_client_id = datos.client_id.strip()
     config.api_secret_cifrado, config.api_dek_cifrada = cifrar_clave_sol(datos.client_secret.strip())
     config.api_estado, config.api_mensaje, config.api_probado_en, config.sire_periodos = "sin_probar", None, None, None
