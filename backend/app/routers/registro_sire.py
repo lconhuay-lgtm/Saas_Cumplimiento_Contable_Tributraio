@@ -2,7 +2,8 @@
 Modulo SIRE del menu (PLAN_MODULO_SIRE.md): la consulta del Registro de
 Ventas y de Compras del ano con lo que ya se lee (app/registro_sire.py, fase A)
 y la cobertura (fase B): que meses del ano faltan leer, por que una empresa no
-se lee y "Leer ahora". Las credenciales se guardan y prueban con las rutas de la
+se lee y "Leer ahora". Fase C: hallazgos del registro y su revision
+(app/hallazgos_sire.py). Las credenciales se guardan y prueban con las rutas de la
 Liquidacion (/empresas/{id}/liquidacion/api y /probar), que no exigen activarla.
 El estado de presentacion sigue en Cumplimiento > SIRE (app/routers/sire.py).
 """
@@ -11,6 +12,7 @@ from datetime import datetime, timezone
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from fastapi.responses import Response
+from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from app.acceso import filtrar_empresas_visibles, obtener_empresa_visible
@@ -22,10 +24,11 @@ from app.hora_peru import hoy_peru
 from app.datos_por_ruc import clave_en_pausa
 from app.jobs_liquidacion import MESES_LECTURA_AHORA, leer_sire_ahora, tiene_api_sire
 from app.jobs_liquidacion import lecturas_en_curso as lecturas_pendientes
+from app.hallazgos_sire import REGLAS, TIPOS, abiertos_por_empresa, recalcular
 from app.lectura_sire import lee_sire
-from app.models import CredencialSol, Empresa, LiquidacionEmpresa, Usuario
+from app.models import CredencialSol, Empresa, LiquidacionComprobante, LiquidacionEmpresa, SireHallazgo, Usuario
 from app.registro_sire import (
-    LIBROS, anios_con_datos, buscar, cifras_por_mes, excel_registro, lecturas_en_curso, meses_del_anio,
+    LIBROS, _comprobante, _comprobantes_de, anios_con_datos, buscar, cifras_por_mes, excel_registro, lecturas_en_curso, meses_del_anio,
     meses_esperados, meses_leidos, presentacion, registro_del_mes, resumen_anual, situacion_lectura,
     ultima_lectura, ultima_lectura_con_error,
 )
@@ -86,6 +89,7 @@ def panel(anio: int | None = None, usuario: Usuario = Depends(get_usuario_actual
     configs = {c.empresa_id: c for c in db.query(LiquidacionEmpresa).filter(LiquidacionEmpresa.empresa_id.in_(ids))} if ids else {}
     leidos = meses_leidos(db, ids, meses[0], meses[-1])
     en_curso = lecturas_en_curso(db, ids)
+    hallazgos = abiertos_por_empresa(db, ids, anio)
     responsables = {
         u.id: _nombre(u)
         for u in db.query(Usuario).filter(Usuario.id.in_({e.asignado_a_usuario_id for e in empresas if e.asignado_a_usuario_id}))
@@ -102,6 +106,7 @@ def panel(anio: int | None = None, usuario: Usuario = Depends(get_usuario_actual
             "archivos_visibles": bool(e.clave_sol_validada_en),
             **_cobertura(e, anio, leidos.get(e.id, set())),
             "en_curso": en_curso.get(e.id),
+            "hallazgos": hallazgos.get(e.id),
             "meses": {
                 p: {"rvie": de_la_empresa.get(p, {}).get("RVIE"), "rce": de_la_empresa.get(p, {}).get("RCE"),
                     "presentacion": de_estado.get(p)}
@@ -147,6 +152,7 @@ def _cabecera(db: Session, empresa: Empresa, usuario: Usuario, anio: int) -> dic
         "tiene_clave_sol": tiene_clave,
         "clave_en_pausa": clave_en_pausa(empresa),
         "en_curso": lecturas_en_curso(db, [empresa.id]).get(empresa.id),
+        "hallazgos": abiertos_por_empresa(db, [empresa.id], anio).get(empresa.id),
         "ultimo_error": ultima_lectura_con_error(db, empresa.id),
         **_cobertura(empresa, anio, leidos),
     }
@@ -245,3 +251,87 @@ def leer_ahora(empresa_id: str, usuario: Usuario = Depends(get_usuario_actual), 
     if not meses:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="No hay meses para leer todavía.")
     return {"meses": meses, "maximo": MESES_LECTURA_AHORA, "minutos": len(meses) * 3}
+
+
+# ---------------------------------------------------------------- Fase C: hallazgos
+
+def _hallazgo(h: SireHallazgo, comprobantes: dict, nombres: dict) -> dict:
+    return {
+        "id": h.id, "tipo": h.tipo, "periodo": h.periodo, "libro": h.libro, "car": h.car_sunat,
+        "gravedad": h.gravedad, "monto": h.monto, "descripcion": h.descripcion, "detalle": h.detalle or {},
+        "vigente": h.vigente, "estado": h.estado, "motivo": h.motivo,
+        "revisado_por": nombres.get(h.revisado_por_usuario_id), "revisado_en": h.revisado_en,
+        "detectado_en": h.detectado_en, "resuelto_en": h.resuelto_en,
+        "comprobante": comprobantes.get(h.car_sunat),
+    }
+
+
+def _comprobantes_por_car(db: Session, empresa: Empresa, cars: set[str]) -> dict:
+    """{car: comprobante con sus archivos (modulo Comprobantes)} para el PDF a un clic de cada hallazgo."""
+    if not cars or not empresa.clave_sol_validada_en:
+        return {}
+    filas = {}
+    for f in db.query(LiquidacionComprobante).filter(
+        LiquidacionComprobante.empresa_id == empresa.id, LiquidacionComprobante.car_sunat.in_(cars),
+    ):
+        filas.setdefault(f.car_sunat, f)
+    encontrados = _comprobantes_de(db, empresa.ruc, list(filas.values()))
+    return {car: _comprobante(encontrados.get(f.id)) for car, f in filas.items() if f.id in encontrados}
+
+
+@router.get("/empresas/{empresa_id}/hallazgos")
+def hallazgos(empresa_id: str, anio: int | None = None, usuario: Usuario = Depends(get_usuario_actual),
+              db: Session = Depends(get_db)):
+    """Los hallazgos del año, recalculados con el registro de hoy, con su revisión."""
+    empresa = obtener_empresa_visible(empresa_id, usuario, db)
+    anio = _anio(anio) if anio else hoy_peru().year
+    recalcular(db, empresa, anio)
+    filas = (
+        db.query(SireHallazgo)
+        .filter(SireHallazgo.empresa_id == empresa.id,
+                SireHallazgo.periodo >= f"{anio}-01", SireHallazgo.periodo <= f"{anio}-12")
+        .all()
+    )
+    orden_gravedad = {"alta": 0, "media": 1, "baja": 2}
+    filas.sort(key=lambda h: (not h.vigente, orden_gravedad.get(h.gravedad, 3), h.tipo, h.periodo, -(h.monto or 0)))
+    nombres = {
+        u.id: _nombre(u)
+        for u in db.query(Usuario).filter(Usuario.id.in_({h.revisado_por_usuario_id for h in filas if h.revisado_por_usuario_id}))
+    }
+    comprobantes = _comprobantes_por_car(db, empresa, {h.car_sunat for h in filas if h.car_sunat})
+    return {
+        "anio": anio,
+        "reglas": REGLAS,
+        "tipos": TIPOS,
+        "puede_revisar": puede_trabajar(db, empresa, usuario),
+        "archivos_visibles": bool(empresa.clave_sol_validada_en),
+        "hallazgos": [_hallazgo(h, comprobantes, nombres) for h in filas],
+    }
+
+
+class RevisionHallazgo(BaseModel):
+    estado: str = Field(pattern="^(abierto|corregido|justificado|no_aplica)$")
+    motivo: str = Field(default="", max_length=500)
+
+
+@router.put("/empresas/{empresa_id}/hallazgos/{hallazgo_id}")
+def revisar_hallazgo(empresa_id: str, hallazgo_id: str, datos: RevisionHallazgo,
+                     usuario: Usuario = Depends(get_usuario_actual), db: Session = Depends(get_db)):
+    """Corregido / Justificado (con motivo) / No aplica, o volver a abrirlo. Queda quién y cuándo."""
+    empresa = obtener_empresa_visible(empresa_id, usuario, db)
+    if not puede_trabajar(db, empresa, usuario):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN,
+                            detail="Solo quien lleva esta empresa o un administrador puede revisar sus hallazgos.")
+    h = db.get(SireHallazgo, hallazgo_id)
+    if h is None or h.empresa_id != empresa.id:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Hallazgo no encontrado")
+    motivo = datos.motivo.strip()
+    if datos.estado == "justificado" and len(motivo) < 5:
+        raise HTTPException(status_code=422, detail="Escribe por qué está justificado.")
+    h.estado = datos.estado
+    h.motivo = motivo if datos.estado != "abierto" else ""
+    h.revisado_por_usuario_id = usuario.id if datos.estado != "abierto" else None
+    h.revisado_en = datetime.now(timezone.utc) if datos.estado != "abierto" else None
+    db.commit()
+    return _hallazgo(h, _comprobantes_por_car(db, empresa, {h.car_sunat} if h.car_sunat else set()),
+                     {usuario.id: _nombre(usuario)})

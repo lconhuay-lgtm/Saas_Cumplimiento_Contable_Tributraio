@@ -1191,6 +1191,16 @@ def ejecutar_lecturas_liquidacion(lectura_ids: list[str]) -> None:
             logger.exception(f"Copia de la liquidacion de {empresa.ruc} a otros estudios")
             db.rollback()
 
+        # Hallazgos del modulo SIRE (app/hallazgos_sire.py) con el registro nuevo, de esta empresa y
+        # de las que recibieron la copia. Si algo falla, lo recalcula la madrugada.
+        sire = lecturas.get("sire")
+        if sire is not None and sire.estado == "completado":
+            from app.hallazgos_sire import recalcular_seguro
+
+            periodos = [sire.periodo_desde, sire.periodo_hasta]
+            for eid in [empresa.id] + [o.id for o in _con_sire(db, hermanas(db, empresa))]:
+                recalcular_seguro(db, eid, periodos)
+
         # 5. Foto del calculo con los datos nuevos (Bloque 2). Una falla aca no ensucia las lecturas.
         #    Las de solo SIRE no tienen calculo (app/lectura_sire.py).
         try:

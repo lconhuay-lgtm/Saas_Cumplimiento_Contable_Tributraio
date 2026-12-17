@@ -503,6 +503,14 @@ export const api = {
     apiFetch(`/sire/empresas/${empresaId}/registro?periodo=${periodo}&libro=${libro}`),
   /** "Leer ahora" (fase B): lo reciente y hasta 3 meses sin leer; el resto lo completa la tarde. */
   leerSireAhora: (empresaId) => apiFetch(`/sire/empresas/${empresaId}/leer`, { method: "POST" }),
+  /** Fase C: hallazgos del registro del año (se recalculan al pedirlos) y su revisión. */
+  hallazgosSire: (empresaId, anio) =>
+    apiFetch(`/sire/empresas/${empresaId}/hallazgos${anio ? `?anio=${anio}` : ""}`),
+  revisarHallazgoSire: (empresaId, hallazgoId, estado, motivo = "") =>
+    apiFetch(`/sire/empresas/${empresaId}/hallazgos/${hallazgoId}`, {
+      method: "PUT",
+      body: JSON.stringify({ estado, motivo }),
+    }),
   buscarSire: (empresaId, anio, q) =>
     apiFetch(`/sire/empresas/${empresaId}/buscar?anio=${anio}&q=${encodeURIComponent(q)}`),
   /** El registro en Excel: { periodo } o { anio }, libro opcional (RVIE o RCE). */

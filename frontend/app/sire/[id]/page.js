@@ -2,13 +2,15 @@
 import { Suspense, useEffect, useMemo, useState } from "react";
 import Link from "next/link";
 import { useParams, useRouter, useSearchParams } from "next/navigation";
-import { AlertTriangle, ArrowLeft, Download, FileSpreadsheet, Loader2, Search, X } from "lucide-react";
+import { AlertTriangle, ArrowLeft, Download, FileSpreadsheet, Loader2, LogIn, Search, X } from "lucide-react";
 import Sidebar from "../../../components/Sidebar";
 import { ChipsArchivos, TIPOS, VisorPdf, dia } from "../../../components/ArchivosComprobante";
 import { api, getToken } from "../../../lib/api";
+import { abrirIngresoDirecto } from "../../../lib/ingresoSunat";
 import { BOTON, CANTIDAD, SELECT, guardarComo, mayuscula } from "../../../lib/comprobantes";
 import { textoPeriodo } from "../../../lib/liquidacion";
 import { ConectarSire, LecturaSire } from "./Conexion";
+import Hallazgos from "./Hallazgos";
 import {
   COLOR_COMPRAS, COLOR_VENTAS, LECTURA, MESES_CORTOS, ORIGEN, PRESENTACION, compacto, fechaHora, mesActual, soles,
 } from "../../../lib/sire";
@@ -16,7 +18,8 @@ import {
 // Modulo SIRE de una empresa (PLAN_MODULO_SIRE.md, fase A): el registro de un mes
 // con el PDF / XML / CDR de cada comprobante (modulo Comprobantes), la busqueda en
 // todo el año, el Excel y el resumen anual. Fase B (./Conexion.js): conectar la API
-// del SIRE si no se lee, y si se lee, los meses del año leidos y "Leer ahora".
+// del SIRE si no se lee, y si se lee, los meses del año leidos y "Leer ahora". Fase C
+// (./Hallazgos.js): lo que SUNAT puede observar en el registro y su revision.
 // Backend: /sire/empresas/{id}/...
 
 const LIBROS = [
@@ -49,7 +52,7 @@ function SireEmpresa() {
   const [anio, setAnio] = useState(periodoInicial ? Number(periodoInicial.slice(0, 4)) : null);
   const [periodo, setPeriodo] = useState(periodoInicial);
   const [libro, setLibro] = useState(buscados.get("libro") === "RCE" ? "RCE" : "RVIE");
-  const [vista, setVista] = useState(buscados.get("vista") === "resumen" ? "resumen" : "registro");
+  const [vista, setVista] = useState(["resumen", "hallazgos"].includes(buscados.get("vista")) ? buscados.get("vista") : "registro");
   const [resumen, setResumen] = useState(null);
   const [error, setError] = useState("");
   const [aviso, setAviso] = useState("");
@@ -58,6 +61,7 @@ function SireEmpresa() {
   const [buscando, setBuscando] = useState(false);
   const [excel, setExcel] = useState("");
   const [visor, setVisor] = useState(null); // { lista, actual }
+  const [entrandoA, setEntrandoA] = useState(null); // "sunat" | "declaraciones"
 
   useEffect(() => {
     if (!getToken()) {
@@ -101,7 +105,7 @@ function SireEmpresa() {
   useEffect(() => {
     if (!periodo) return;
     const q = new URLSearchParams({ periodo, libro });
-    if (vista === "resumen") q.set("vista", "resumen");
+    if (vista !== "registro") q.set("vista", vista);
     router.replace(`/sire/${id}?${q.toString()}`, { scroll: false });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [periodo, libro, vista]);
@@ -133,6 +137,19 @@ function SireEmpresa() {
     }
   }
 
+  // A pedido: entrar a SUNAT SOL o a Declaraciones y Pagos ya logueado sin salir del modulo
+  // (el mismo ingreso directo de Empresas, lib/ingresoSunat.js).
+  async function entrarA(destino) {
+    setEntrandoA(destino);
+    try {
+      await abrirIngresoDirecto(id, destino);
+    } catch (err) {
+      setAviso(err.message);
+    } finally {
+      setEntrandoA(null);
+    }
+  }
+
   function verPdf(lista, c) {
     setVisor({ lista, actual: c });
   }
@@ -161,6 +178,24 @@ function SireEmpresa() {
                 </div>
               </div>
               <div className="flex flex-wrap items-center gap-2">
+                <button
+                  onClick={() => entrarA("sunat")}
+                  disabled={!!entrandoA}
+                  title="Entra directo a SUNAT Operaciones en Línea (SOL), ya logueado, sin escribir nada."
+                  className="flex items-center gap-1.5 rounded-lg bg-emerald-50 px-3.5 py-2 text-sm font-bold text-emerald-700 transition-colors hover:bg-emerald-100 disabled:cursor-not-allowed disabled:opacity-60"
+                >
+                  {entrandoA === "sunat" ? <Loader2 size={15} className="animate-spin" /> : <LogIn size={15} />}
+                  {entrandoA === "sunat" ? "Entrando..." : "Ir a SUNAT SOL"}
+                </button>
+                <button
+                  onClick={() => entrarA("declaraciones")}
+                  disabled={!!entrandoA}
+                  title="Entra directo a Mis Declaraciones y Pagos de SUNAT, ya logueado, sin escribir nada."
+                  className="flex items-center gap-1.5 rounded-lg bg-sky-50 px-3.5 py-2 text-sm font-bold text-sky-700 transition-colors hover:bg-sky-100 disabled:cursor-not-allowed disabled:opacity-60"
+                >
+                  {entrandoA === "declaraciones" ? <Loader2 size={15} className="animate-spin" /> : <LogIn size={15} />}
+                  {entrandoA === "declaraciones" ? "Entrando..." : "Declaraciones y Pagos"}
+                </button>
                 <select value={anio || ""} onChange={(e) => setAnio(Number(e.target.value))} className={SELECT} aria-label="Año">
                   {resumen.anios.map((a) => (
                     <option key={a} value={a}>{a}</option>
@@ -227,7 +262,8 @@ function SireEmpresa() {
                   {[
                     ["registro", "Registro del mes"],
                     ["resumen", `Resumen ${resumen.anio}`],
-                  ].map(([clave, texto]) => (
+                    ["hallazgos", "Hallazgos", resumen.hallazgos],
+                  ].map(([clave, texto, cuenta]) => (
                     <button
                       key={clave}
                       role="tab"
@@ -238,10 +274,32 @@ function SireEmpresa() {
                       }`}
                     >
                       {texto}
+                      {cuenta?.abiertos > 0 && (
+                        <span
+                          className={`ml-1.5 rounded-full px-1.5 py-0.5 text-[11px] font-bold ${
+                            cuenta.altas ? "bg-red-100 text-red-700" : "bg-amber-100 text-amber-800"
+                          }`}
+                        >
+                          {cuenta.abiertos}
+                        </span>
+                      )}
                     </button>
                   ))}
                 </div>
-                {vista === "registro" && periodo ? (
+                {vista === "hallazgos" ? (
+                  <Hallazgos
+                    empresaId={id}
+                    anio={resumen.anio}
+                    onError={setAviso}
+                    onVerPdf={verPdf}
+                    onCambio={recargar}
+                    onIrAlMes={(p, l) => {
+                      setVista("registro");
+                      setLibro(l);
+                      setPeriodo(p);
+                    }}
+                  />
+                ) : vista === "registro" && periodo ? (
                   <Registro
                     empresaId={id}
                     resumen={resumen}

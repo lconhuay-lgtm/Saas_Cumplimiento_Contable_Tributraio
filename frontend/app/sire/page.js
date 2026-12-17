@@ -2,10 +2,11 @@
 import { Suspense, useEffect, useMemo, useState } from "react";
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
-import { AlertTriangle, BookOpen, Loader2, Search } from "lucide-react";
+import { AlertOctagon, AlertTriangle, BookOpen, Loader2, LogIn, Search } from "lucide-react";
 import Sidebar from "../../components/Sidebar";
 import FiltroDigitoRuc, { coincideDigitoRuc } from "../cumplimiento/FiltroDigitoRuc";
 import { api, getToken } from "../../lib/api";
+import { abrirIngresoDirecto } from "../../lib/ingresoSunat";
 import { CANTIDAD, SELECT } from "../../lib/comprobantes";
 import { textoPeriodo } from "../../lib/liquidacion";
 import { LECTURA, MESES_CORTOS, PRESENTACION, compacto, fechaHora, mesActual, mesesDelAnio, peorPresentacion, soles } from "../../lib/sire";
@@ -26,6 +27,7 @@ const FILTROS = [
   { id: "con_datos", texto: "Leyendo el SIRE" },
   { id: "incompletas", texto: "Año incompleto" },
   { id: "vencidos", texto: "Con meses vencidos" },
+  { id: "hallazgos", texto: "Con hallazgos" },
   { id: "sin_lectura", texto: "Sin credenciales" },
 ];
 
@@ -74,6 +76,7 @@ function filtrar(e, filtro) {
   if (filtro === "todas") return true;
   if (filtro === "vencidos") return mesesVencidos(e) > 0;
   if (filtro === "incompletas") return incompleta(e);
+  if (filtro === "hallazgos") return (e.hallazgos?.abiertos || 0) > 0;
   return grupo(e) === filtro;
 }
 
@@ -96,6 +99,7 @@ function PanelSire() {
   const [responsable, setResponsable] = useState("");
   const [digitos, setDigitos] = useState([]);
   const [filtro, setFiltro] = useState("todas");
+  const [entrando, setEntrando] = useState(null); // `${empresa_id}:${destino}`
 
   useEffect(() => {
     if (!getToken()) {
@@ -129,11 +133,12 @@ function PanelSire() {
   }, [datos, busqueda, responsable, digitos]);
 
   const cuentas = useMemo(() => {
-    const c = { todas: base.length, con_datos: 0, incompletas: 0, vencidos: 0, sin_lectura: 0 };
+    const c = { todas: base.length, con_datos: 0, incompletas: 0, vencidos: 0, hallazgos: 0, sin_lectura: 0 };
     base.forEach((e) => {
       c[grupo(e)] += 1;
       if (incompleta(e)) c.incompletas += 1;
       if (mesesVencidos(e)) c.vencidos += 1;
+      if (e.hallazgos?.abiertos) c.hallazgos += 1;
     });
     return c;
   }, [base]);
@@ -144,7 +149,7 @@ function PanelSire() {
   );
 
   const totales = useMemo(() => {
-    const t = { ventas: 0, compras: 0, igv: 0, vencidos: 0 };
+    const t = { ventas: 0, compras: 0, igv: 0, vencidos: 0, hallazgos: 0, riesgo: 0 };
     base.forEach((e) => {
       Object.values(e.meses).forEach((m) => {
         t.ventas += m.rvie?.base || 0;
@@ -152,9 +157,23 @@ function PanelSire() {
         t.igv += (m.rvie?.igv || 0) - (m.rce?.igv || 0);
       });
       t.vencidos += mesesVencidos(e);
+      t.hallazgos += e.hallazgos?.abiertos || 0;
+      t.riesgo += e.hallazgos?.monto || 0;
     });
     return t;
   }, [base]);
+
+  // A pedido: entrar a SUNAT SOL o a Declaraciones y Pagos sin pasar por Empresas.
+  async function entrarA(e, destino) {
+    setEntrando(`${e.empresa_id}:${destino}`);
+    try {
+      await abrirIngresoDirecto(e.empresa_id, destino);
+    } catch (err) {
+      alert(err.message); // como en Empresas: el aviso no reemplaza la tabla
+    } finally {
+      setEntrando(null);
+    }
+  }
 
   function abrir(e, periodo) {
     const destino = periodo || datos.ultimo_periodo || `${datos.anio}-01`;
@@ -226,13 +245,15 @@ function PanelSire() {
 
         {datos && (
           <>
-            <div className="mt-5 grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+            <div className="mt-5 grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
               {[
                 ["Leyendo el SIRE", `${CANTIDAD.format(cuentas.con_datos)} de ${CANTIDAD.format(base.length)}`, "text-ink",
                   cuentas.sin_lectura ? `${CANTIDAD.format(cuentas.sin_lectura)} sin credenciales de la API` : "todas con credenciales"],
                 [`Ventas ${datos.anio}`, soles(totales.ventas), "text-ink", "base imponible, todas las empresas"],
                 [`Compras ${datos.anio}`, soles(totales.compras), "text-ink", "base imponible, todas las empresas"],
                 ["Meses vencidos sin presentar", CANTIDAD.format(totales.vencidos), totales.vencidos ? "text-red-700" : "text-ink", "ventas o compras, según SUNAT"],
+                ["Hallazgos por revisar", CANTIDAD.format(totales.hallazgos), totales.hallazgos ? "text-amber-700" : "text-ink",
+                  totales.riesgo ? `S/ ${soles(totales.riesgo)} en riesgo` : "lo que SUNAT puede observar"],
               ].map(([titulo, valor, tono, nota]) => (
                 <div key={titulo} className="rounded-xl border border-slate-200 bg-white px-4 py-3">
                   <div className="text-xs font-semibold text-slate-500">{titulo}</div>
@@ -309,6 +330,23 @@ function PanelSire() {
                               {e.responsable_nombre ? ` · ${e.responsable_nombre}` : " · sin responsable"}
                             </div>
                           </button>
+                          <div className="mt-0.5 flex gap-1">
+                            {[
+                              ["sunat", "SOL", "Ir a SUNAT SOL ya logueado", "bg-emerald-50 text-emerald-700 hover:bg-emerald-100"],
+                              ["declaraciones", "Declaraciones", "Ir a Mis Declaraciones y Pagos ya logueado", "bg-sky-50 text-sky-700 hover:bg-sky-100"],
+                            ].map(([destino, texto, ayuda, tono]) => (
+                              <button
+                                key={destino}
+                                onClick={() => entrarA(e, destino)}
+                                disabled={!!entrando}
+                                title={ayuda}
+                                className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] font-bold transition-colors disabled:opacity-60 ${tono}`}
+                              >
+                                {entrando === `${e.empresa_id}:${destino}` ? <Loader2 size={10} className="animate-spin" /> : <LogIn size={10} />}
+                                {texto}
+                              </button>
+                            ))}
+                          </div>
                           {e.en_curso ? (
                             <div className="mt-0.5 inline-flex items-center gap-1 rounded-full bg-accent-light px-2 py-0.5 text-[11px] font-semibold text-accent">
                               <Loader2 size={11} className="animate-spin" /> Leyendo ahora
@@ -333,6 +371,19 @@ function PanelSire() {
                               {e.lectura === "api_error" && <AlertTriangle size={11} />}
                               {estilo.texto}
                             </div>
+                          )}
+                          {e.hallazgos?.abiertos > 0 && (
+                            <button
+                              onClick={() => router.push(`/sire/${e.empresa_id}?vista=hallazgos`)}
+                              title={`${e.hallazgos.abiertos} hallazgos por revisar${e.hallazgos.monto ? `, S/ ${soles(e.hallazgos.monto)} en riesgo` : ""}`}
+                              className={`ml-1 mt-0.5 inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-semibold ${
+                                e.hallazgos.altas ? "bg-red-50 text-red-700 ring-1 ring-red-200" : "bg-amber-50 text-amber-800 ring-1 ring-amber-200"
+                              }`}
+                            >
+                              {e.hallazgos.altas ? <AlertOctagon size={11} /> : <AlertTriangle size={11} />}
+                              {e.hallazgos.abiertos} {e.hallazgos.abiertos === 1 ? "hallazgo" : "hallazgos"}
+                              {e.hallazgos.monto ? ` · ${compacto(e.hallazgos.monto)}` : ""}
+                            </button>
                           )}
                         </td>
                           <>

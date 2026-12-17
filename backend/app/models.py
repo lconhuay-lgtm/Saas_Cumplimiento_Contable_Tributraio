@@ -464,6 +464,46 @@ class SireEstadoPeriodo(Base):
     empresa: Mapped["Empresa"] = relationship(back_populates="sire_estados")
 
 
+class SireHallazgo(Base):
+    """
+    Hallazgo del modulo SIRE (PLAN_MODULO_SIRE.md, fase C; app/hallazgos_sire.py):
+    algo del registro que SUNAT puede observar (comprobante de baja anotado,
+    duplicado, boleta sin DNI, registrado distinto de lo declarado...). Se
+    recalcula con cada lectura; `clave` lo identifica entre calculos (tipo +
+    periodo + comprobante). Si deja de cumplirse queda vigente=False (resuelto
+    solo) con su revision. La revision es de cada estudio (por empresa): manda
+    la ultima, con quien y cuando.
+
+    gravedad: "alta" | "media" | "baja". monto: lo que esta en riesgo (IGV del
+    credito, total de la boleta, diferencia con el 0621), en soles.
+    estado: "abierto" | "corregido" | "justificado" | "no_aplica".
+    """
+    __tablename__ = "sire_hallazgos"
+    __table_args__ = (
+        UniqueConstraint("empresa_id", "clave", name="uq_sire_hallazgo_empresa_clave"),
+    )
+
+    id: Mapped[str] = mapped_column(UUID(as_uuid=False), primary_key=True, default=_uuid)
+    empresa_id: Mapped[str] = mapped_column(UUID(as_uuid=False), ForeignKey("empresas.id"), nullable=False, index=True)
+    clave: Mapped[str] = mapped_column(String(160), nullable=False)
+    tipo: Mapped[str] = mapped_column(String(4), nullable=False)  # "H1" ... "H10"
+    periodo: Mapped[str] = mapped_column(String(7), nullable=False, index=True)
+    libro: Mapped[str] = mapped_column(String(4), nullable=False, default="")
+    car_sunat: Mapped[str] = mapped_column(String(40), nullable=False, default="")
+    gravedad: Mapped[str] = mapped_column(String(6), nullable=False)
+    monto: Mapped[float] = mapped_column(Float, nullable=False, default=0)
+    descripcion: Mapped[str] = mapped_column(String(300), nullable=False, default="")
+    detalle: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
+    vigente: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    detectado_en: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now, nullable=False)
+    actualizado_en: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now, nullable=False)
+    resuelto_en: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    estado: Mapped[str] = mapped_column(String(12), nullable=False, default="abierto")
+    motivo: Mapped[str] = mapped_column(String(500), nullable=False, default="")
+    revisado_por_usuario_id: Mapped[str | None] = mapped_column(UUID(as_uuid=False), ForeignKey("usuarios.id"), nullable=True)
+    revisado_en: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
 class ConsultaDeudasJob(Base):
     """Cola/bitacora de lecturas de "Valores pendientes de pago" de una empresa."""
     __tablename__ = "consulta_deudas_jobs"

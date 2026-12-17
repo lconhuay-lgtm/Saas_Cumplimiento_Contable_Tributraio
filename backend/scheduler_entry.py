@@ -58,6 +58,7 @@ from app.scheduler_job import (
 )
 from app.jobs_liquidacion import encolar_historia_sire, encolar_liquidacion_automatica, encolar_sire_solo
 from app.cpe import encolar_descargas_nocturnas
+from app.hallazgos_sire import recalcular_todas as recalcular_hallazgos_sire
 from app.huerfanos import marcar_jobs_huerfanos
 from app.database import SessionLocal
 from app.cronograma_sunat import asegurar_cronograma_vigente
@@ -244,6 +245,14 @@ def job_sire_solo():
         logger.info(f"SIRE de solo SIRE encolado: {encolar_sire_solo()}")
     except Exception:
         logger.exception("Fallo el SIRE de solo SIRE")
+
+
+def job_hallazgos_sire():
+    """Hallazgos del modulo SIRE de todas las empresas (app/hallazgos_sire.py): solo la base, sin SUNAT."""
+    try:
+        recalcular_hallazgos_sire()
+    except Exception:
+        logger.exception("Fallo el recalculo de los hallazgos del SIRE")
 
 
 def job_comprobantes_nocturno():
@@ -470,6 +479,13 @@ if __name__ == "__main__":
         job_sire_solo,
         CronTrigger(hour=SIRE_SOLO_HORA_UTC, minute=SIRE_SOLO_MINUTO_UTC),
         id="sire_solo",
+    )
+    # 12:40 a.m. de Peru (05:40 UTC): despues del chequeo del buzon y antes de la Liquidacion de
+    # la madrugada; no usa robots ni SUNAT, solo la base.
+    scheduler.add_job(
+        job_hallazgos_sire,
+        CronTrigger(hour=5, minute=40),
+        id="hallazgos_sire",
     )
     # Sabado 2:00 p.m. de Peru: sin consultas masivas ni lecturas diarias cerca.
     scheduler.add_job(
