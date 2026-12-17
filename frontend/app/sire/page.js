@@ -1,0 +1,348 @@
+"use client";
+import { Suspense, useEffect, useMemo, useState } from "react";
+import Link from "next/link";
+import { useRouter, useSearchParams } from "next/navigation";
+import { AlertTriangle, Search } from "lucide-react";
+import Sidebar from "../../components/Sidebar";
+import FiltroDigitoRuc, { coincideDigitoRuc } from "../cumplimiento/FiltroDigitoRuc";
+import { api, getToken } from "../../lib/api";
+import { CANTIDAD, SELECT } from "../../lib/comprobantes";
+import { textoPeriodo } from "../../lib/liquidacion";
+import { LECTURA, MESES_CORTOS, PRESENTACION, compacto, fechaHora, mesActual, mesesDelAnio, peorPresentacion, soles } from "../../lib/sire";
+
+// Modulo SIRE (PLAN_MODULO_SIRE.md, fase A): el registro de ventas y compras de
+// cada empresa, mes por mes del año, con su estado de presentación. Solo muestra
+// lo ya leído con la API del SIRE; clic en un mes abre el registro de la empresa.
+// Backend: GET /sire/panel.
+
+const VISTAS = [
+  { id: "ventas", texto: "Ventas", libros: ["rvie"], libro: "RVIE", ayuda: "base imponible de ventas (sin IGV)" },
+  { id: "compras", texto: "Compras", libros: ["rce"], libro: "RCE", ayuda: "base imponible de compras (sin IGV)" },
+  { id: "igv", texto: "IGV del mes", libros: ["rvie", "rce"], libro: "RVIE", ayuda: "IGV de ventas menos IGV de compras" },
+];
+
+const FILTROS = [
+  { id: "todas", texto: "Todas" },
+  { id: "con_datos", texto: "Con registros" },
+  { id: "vencidos", texto: "Con meses vencidos" },
+  { id: "sin_lectura", texto: "Sin credenciales" },
+];
+
+/** La cifra de un mes segun la vista: null si no hay registro de ese mes. */
+function cifra(mes, vista) {
+  if (!mes) return null;
+  if (vista === "ventas") return mes.rvie ? mes.rvie.base : null;
+  if (vista === "compras") return mes.rce ? mes.rce.base : null;
+  if (!mes.rvie && !mes.rce) return null;
+  return (mes.rvie?.igv || 0) - (mes.rce?.igv || 0);
+}
+
+function detalleMes(mes, periodo) {
+  const partes = [textoPeriodo(periodo)];
+  if (mes?.rvie) partes.push(`Ventas: base ${soles(mes.rvie.base)} · IGV ${soles(mes.rvie.igv)} · ${mes.rvie.cantidad} comprobantes`);
+  if (mes?.rce) partes.push(`Compras: base ${soles(mes.rce.base)} · IGV ${soles(mes.rce.igv)} · ${mes.rce.cantidad} comprobantes`);
+  if (!mes?.rvie && !mes?.rce) partes.push("Sin registros leídos");
+  const p = mes?.presentacion;
+  if (p) {
+    partes.push(`Ventas: ${PRESENTACION[p.rvie]?.texto || "—"} · Compras: ${PRESENTACION[p.rce]?.texto || "—"}`);
+    if (p.vence_el) partes.push(`Vence: ${p.vence_el.slice(8, 10)}/${p.vence_el.slice(5, 7)}/${p.vence_el.slice(0, 4)}`);
+  }
+  return partes.join("\n");
+}
+
+function tieneDatos(e) {
+  return Object.values(e.meses).some((m) => m.rvie || m.rce);
+}
+
+function mesesVencidos(e) {
+  return Object.values(e.meses).filter((m) => m.presentacion && (m.presentacion.rvie === "vencido" || m.presentacion.rce === "vencido")).length;
+}
+
+function grupo(e) {
+  if (!tieneDatos(e) && e.lectura !== "lee") return "sin_lectura";
+  return "con_datos";
+}
+
+export default function PanelSirePage() {
+  return (
+    <Suspense fallback={null}>
+      <PanelSire />
+    </Suspense>
+  );
+}
+
+function PanelSire() {
+  const router = useRouter();
+  const buscados = useSearchParams();
+  const [anio, setAnio] = useState(Number(buscados.get("anio")) || null);
+  const [datos, setDatos] = useState(null);
+  const [error, setError] = useState("");
+  const [vista, setVista] = useState("ventas");
+  const [busqueda, setBusqueda] = useState("");
+  const [responsable, setResponsable] = useState("");
+  const [digitos, setDigitos] = useState([]);
+  const [filtro, setFiltro] = useState("todas");
+
+  useEffect(() => {
+    if (!getToken()) {
+      router.replace("/login");
+      return;
+    }
+    setDatos(null);
+    setError("");
+    api
+      .panelSire(anio)
+      .then((d) => {
+        setDatos(d);
+        if (!anio) setAnio(d.anio);
+      })
+      .catch((err) => setError(err.message));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [anio]);
+
+  const meses = useMemo(() => (datos ? mesesDelAnio(datos.anio) : []), [datos]);
+  const actual = mesActual();
+  const config = VISTAS.find((v) => v.id === vista);
+
+  const base = useMemo(() => {
+    const q = busqueda.trim().toLowerCase();
+    return (datos?.empresas || []).filter(
+      (e) =>
+        coincideDigitoRuc(e.ruc, digitos) &&
+        (!responsable || (responsable === "-" ? !e.responsable_id : e.responsable_id === responsable)) &&
+        (!q || `${e.razon_social} ${e.ruc}`.toLowerCase().includes(q)),
+    );
+  }, [datos, busqueda, responsable, digitos]);
+
+  const cuentas = useMemo(() => {
+    const c = { todas: base.length, con_datos: 0, vencidos: 0, sin_lectura: 0 };
+    base.forEach((e) => {
+      c[grupo(e)] += 1;
+      if (mesesVencidos(e)) c.vencidos += 1;
+    });
+    return c;
+  }, [base]);
+
+  const visibles = useMemo(
+    () => base.filter((e) => filtro === "todas" || (filtro === "vencidos" ? mesesVencidos(e) > 0 : grupo(e) === filtro)),
+    [base, filtro],
+  );
+
+  const totales = useMemo(() => {
+    const t = { ventas: 0, compras: 0, igv: 0, vencidos: 0 };
+    base.forEach((e) => {
+      Object.values(e.meses).forEach((m) => {
+        t.ventas += m.rvie?.base || 0;
+        t.compras += m.rce?.base || 0;
+        t.igv += (m.rvie?.igv || 0) - (m.rce?.igv || 0);
+      });
+      t.vencidos += mesesVencidos(e);
+    });
+    return t;
+  }, [base]);
+
+  function abrir(e, periodo) {
+    const destino = periodo || datos.ultimo_periodo || `${datos.anio}-01`;
+    router.push(`/sire/${e.empresa_id}?periodo=${destino}&libro=${config.libro}`);
+  }
+
+  return (
+    <div className="flex min-h-screen bg-surface">
+      <Sidebar />
+      <main className="min-w-0 flex-1 px-8 pb-8 pt-24 xl:px-12">
+        <div className="max-w-3xl">
+          <h1 className="font-heading text-3xl font-bold tracking-tight text-ink">SIRE</h1>
+          <p className="mt-1 text-sm text-slate-600">
+            El Registro de Ventas (RVIE) y de Compras (RCE) de cada empresa, mes por mes, tal como está en el SIRE: lo registrado
+            por la empresa si el mes está presentado y, si no, la propuesta de SUNAT. Clic en un mes para ver el registro con sus PDF.
+          </p>
+        </div>
+
+        <div className="sticky top-16 z-20 -mx-8 mt-5 border-b border-slate-200 bg-surface/95 px-8 py-3 backdrop-blur xl:-mx-12 xl:px-12">
+          <div className="flex flex-wrap items-center gap-3">
+            <select value={anio || ""} onChange={(e) => setAnio(Number(e.target.value))} className={SELECT} aria-label="Año">
+              {(datos?.anios || (anio ? [anio] : [])).map((a) => (
+                <option key={a} value={a}>{a}</option>
+              ))}
+            </select>
+            <div className="inline-flex rounded-lg bg-white p-0.5 ring-1 ring-slate-200" role="tablist" aria-label="Qué cifra mostrar">
+              {VISTAS.map((v) => (
+                <button
+                  key={v.id}
+                  role="tab"
+                  aria-selected={vista === v.id}
+                  onClick={() => setVista(v.id)}
+                  className={`rounded-md px-3 py-1.5 text-sm font-semibold transition-colors ${
+                    vista === v.id ? "bg-accent text-white" : "text-slate-600 hover:text-accent"
+                  }`}
+                >
+                  {v.texto}
+                </button>
+              ))}
+            </div>
+            <div className="ml-auto flex flex-wrap items-center gap-2">
+              {datos?.responsables?.length > 1 && (
+                <select value={responsable} onChange={(e) => setResponsable(e.target.value)} className={SELECT} aria-label="Responsable">
+                  <option value="">Todos los responsables</option>
+                  {datos.responsables.map((r) => (
+                    <option key={r.id} value={r.id}>{r.nombre}</option>
+                  ))}
+                  <option value="-">Sin responsable</option>
+                </select>
+              )}
+              <label className="relative">
+                <Search size={15} className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
+                <input
+                  value={busqueda}
+                  onChange={(e) => setBusqueda(e.target.value)}
+                  placeholder="Buscar empresa o RUC"
+                  className="w-60 rounded-lg border border-slate-200 bg-white py-2 pl-9 pr-3 text-sm"
+                />
+              </label>
+            </div>
+          </div>
+          <div className="mt-2">
+            <FiltroDigitoRuc digitos={digitos} onCambio={setDigitos} />
+          </div>
+        </div>
+
+        {error && <div className="mt-6 rounded-lg border border-red-100 bg-red-50 px-3 py-2.5 text-sm text-red-600">{error}</div>}
+        {!datos && !error && <p className="mt-8 text-sm text-slate-500">Cargando...</p>}
+
+        {datos && (
+          <>
+            <div className="mt-5 grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+              {[
+                ["Empresas con registros", CANTIDAD.format(cuentas.con_datos), "text-ink", `de ${CANTIDAD.format(base.length)} empresas`],
+                [`Ventas ${datos.anio}`, soles(totales.ventas), "text-ink", "base imponible, todas las empresas"],
+                [`Compras ${datos.anio}`, soles(totales.compras), "text-ink", "base imponible, todas las empresas"],
+                ["Meses vencidos sin presentar", CANTIDAD.format(totales.vencidos), totales.vencidos ? "text-red-700" : "text-ink", "ventas o compras, según SUNAT"],
+              ].map(([titulo, valor, tono, nota]) => (
+                <div key={titulo} className="rounded-xl border border-slate-200 bg-white px-4 py-3">
+                  <div className="text-xs font-semibold text-slate-500">{titulo}</div>
+                  <div className={`mt-0.5 font-heading text-2xl font-bold tabular-nums ${tono}`}>{valor}</div>
+                  <div className="text-xs text-slate-500">{nota}</div>
+                </div>
+              ))}
+            </div>
+
+            <div className="mt-6 flex flex-wrap items-center gap-2">
+              <h2 className="mr-2 font-heading text-lg font-bold text-ink">
+                {datos.anio} · {visibles.length} {visibles.length === 1 ? "empresa" : "empresas"}
+              </h2>
+              {FILTROS.filter((f) => f.id === "todas" || cuentas[f.id]).map((f) => (
+                <button
+                  key={f.id}
+                  onClick={() => setFiltro(f.id)}
+                  className={`rounded-full px-3 py-1 text-xs font-semibold transition-colors ${
+                    filtro === f.id ? "bg-accent text-white" : "bg-white text-slate-600 ring-1 ring-slate-200 hover:text-accent"
+                  }`}
+                >
+                  {f.texto} · {cuentas[f.id] || 0}
+                </button>
+              ))}
+              <span className="ml-auto flex flex-wrap items-center gap-3 text-xs text-slate-500">
+                <span>Cifras: {config.ayuda}</span>
+                {Object.entries(PRESENTACION).map(([id, p]) => (
+                  <span key={id} className="inline-flex items-center gap-1">
+                    <span className={`h-2 w-2 rounded-full ${p.punto}`} />
+                    {p.texto}
+                  </span>
+                ))}
+              </span>
+            </div>
+
+            <div className="mt-3 overflow-x-auto rounded-xl border border-slate-200 bg-white">
+              <table className="w-full text-sm">
+                <thead>
+                  <tr className="border-b border-slate-200 text-left text-xs font-semibold uppercase tracking-wide text-slate-500">
+                    <th className="sticky left-0 z-10 min-w-[220px] max-w-[260px] bg-white px-4 py-3">Empresa</th>
+                    {meses.map((p, i) => (
+                      <th key={p} className={`px-1.5 py-3 text-right ${p === actual ? "text-accent" : ""}`}>{MESES_CORTOS[i]}</th>
+                    ))}
+                    <th className="px-3 py-3 text-right">Año</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {visibles.map((e) => {
+                    const sinLectura = grupo(e) === "sin_lectura";
+                    const estilo = LECTURA[e.lectura] || LECTURA.sin_api;
+                    const totalAnio = meses.reduce((s, p) => s + (cifra(e.meses[p], vista) || 0), 0);
+                    return (
+                      <tr key={e.empresa_id} className="group border-b border-slate-100 last:border-0 hover:bg-slate-50">
+                        <td className="sticky left-0 z-10 max-w-[260px] bg-white px-4 py-2.5 group-hover:bg-slate-50">
+                          <button onClick={() => abrir(e)} className="text-left">
+                            <div className={`font-semibold hover:text-accent ${sinLectura ? "text-slate-500" : "text-ink"}`}>{e.razon_social}</div>
+                            <div className="text-xs text-slate-500">
+                              RUC {e.ruc}
+                              {e.responsable_nombre ? ` · ${e.responsable_nombre}` : " · sin responsable"}
+                            </div>
+                          </button>
+                          {e.ultima_lectura && <div className="text-[11px] text-slate-400">Leído {fechaHora(e.ultima_lectura)}</div>}
+                          {e.lectura !== "lee" && !sinLectura && (
+                            <div className={`mt-0.5 inline-block rounded-full px-2 py-0.5 text-[11px] font-semibold ${estilo.chip}`}>{estilo.texto}</div>
+                          )}
+                        </td>
+                        {sinLectura ? (
+                          <td colSpan={13} className="px-4 py-2.5 text-xs text-slate-500">
+                            <span className={`mr-2 inline-flex items-center gap-1 rounded-full px-2.5 py-1 font-semibold ${estilo.chip}`}>
+                              {e.lectura === "api_error" && <AlertTriangle size={12} />}
+                              {estilo.texto}
+                            </span>
+                            {estilo.ayuda}{" "}
+                            <Link href={`/empresas/${e.empresa_id}`} className="font-semibold text-accent hover:underline">
+                              Ir a la empresa
+                            </Link>
+                          </td>
+                        ) : (
+                          <>
+                            {meses.map((p) => {
+                              const mes = e.meses[p];
+                              const valor = cifra(mes, vista);
+                              const estado = peorPresentacion(mes?.presentacion, config.libros);
+                              const futuro = p > actual;
+                              return (
+                                <td key={p} className="px-0.5 py-1.5 text-right">
+                                  {futuro ? null : (
+                                    <button
+                                      onClick={() => abrir(e, p)}
+                                      title={detalleMes(mes, p)}
+                                      className={`flex w-full items-center justify-end gap-1 rounded-md px-1 py-1 tabular-nums transition-colors hover:bg-accent-light ${
+                                        valor === null ? "text-slate-300" : valor < 0 ? "text-red-700" : "text-ink"
+                                      }`}
+                                    >
+                                      <span className="whitespace-nowrap text-xs">{valor === null ? "—" : compacto(valor)}</span>
+                                      <span className={`h-2 w-2 shrink-0 rounded-full ${estado ? PRESENTACION[estado].punto : "bg-transparent"}`} />
+                                    </button>
+                                  )}
+                                </td>
+                              );
+                            })}
+                            <td className="whitespace-nowrap px-3 py-2.5 text-right text-xs font-semibold tabular-nums text-ink" title={soles(totalAnio)}>
+                              {compacto(totalAnio)}
+                            </td>
+                          </>
+                        )}
+                      </tr>
+                    );
+                  })}
+                  {!visibles.length && (
+                    <tr>
+                      <td colSpan={14} className="px-4 py-6 text-center text-sm text-slate-500">
+                        {base.length ? "Ninguna empresa en ese filtro." : "No hay empresas para mostrar."}
+                      </td>
+                    </tr>
+                  )}
+                </tbody>
+              </table>
+            </div>
+            <p className="mt-2 text-xs text-slate-500">
+              El SIRE se lee con las credenciales de la API de cada empresa, cada tarde y cada madrugada. Pasa el mouse por un mes para ver
+              el detalle; el estado de presentación sale de Cumplimiento › SIRE.
+            </p>
+          </>
+        )}
+      </main>
+    </div>
+  );
+}

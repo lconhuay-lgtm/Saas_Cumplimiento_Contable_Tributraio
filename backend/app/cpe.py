@@ -140,6 +140,25 @@ def _numero(numero: str) -> str:
     return str(int(n)) if n.isdigit() else n.upper()
 
 
+def clave_cpe(ruc: str, fila) -> tuple[tuple[str, str, str, str], bool]:
+    """
+    Con que CpeComprobante del RUC se une una fila del SIRE (LiquidacionComprobante):
+    ((ruc_emisor, tipo, serie, numero sin ceros), si SUNAT lo entrega como electronico).
+    La usan sincronizar_lista y el modulo SIRE (app/registro_sire.py).
+    """
+    tipo = (fila.tipo_comprobante or "").strip() or "00"
+    serie, numero = (fila.serie or "").strip().upper() or "-", _numero(fila.numero)
+    doc = (fila.doc_contraparte or "").strip()
+    electronico = tipo in TIPOS
+    if fila.libro == "RVIE" or tipo == "04":  # la liquidacion de compra la emite el comprador
+        emisor = ruc
+    elif len(doc) == 11 and doc.isdigit():
+        emisor = doc
+    else:
+        emisor, electronico = doc[:11], False  # sin RUC no hay comprobante electronico que consultar
+    return (emisor, tipo, serie, numero), electronico
+
+
 def _es_de_boleta(tipo: str, serie: str) -> bool:
     return tipo == "03" or (tipo in ("07", "08") and serie.upper().startswith(("B", "EB")))
 
@@ -194,17 +213,9 @@ def sincronizar_lista(db: Session, ruc: str, desde_periodo: str | None = None) -
     }
     nuevos = 0
     for f in q.all():
-        tipo = (f.tipo_comprobante or "").strip() or "00"
-        serie, numero = (f.serie or "").strip().upper() or "-", _numero(f.numero)
+        clave, electronico = clave_cpe(ruc, f)
+        emisor, tipo, serie, numero = clave
         doc = (f.doc_contraparte or "").strip()
-        electronico = tipo in TIPOS
-        if f.libro == "RVIE" or tipo == "04":  # la liquidacion de compra la emite el comprador
-            emisor = ruc
-        elif len(doc) == 11 and doc.isdigit():
-            emisor = doc
-        else:
-            emisor, electronico = doc[:11], False  # sin RUC no hay comprobante electronico que consultar
-        clave = (emisor, tipo, serie, numero)
         if not numero or clave in vistos:
             continue
         vistos.add(clave)

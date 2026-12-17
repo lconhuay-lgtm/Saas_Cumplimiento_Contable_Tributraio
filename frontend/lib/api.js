@@ -496,6 +496,19 @@ export const api = {
   leerHistorialCompras: (empresaId) =>
     apiFetch(`/empresas/${empresaId}/liquidacion/compras/historial`, { method: "POST" }),
 
+  // Modulo SIRE (PLAN_MODULO_SIRE.md, fase A): el registro del año con lo ya leído; no pide nada a SUNAT.
+  panelSire: (anio) => apiFetch(`/sire/panel${anio ? `?anio=${anio}` : ""}`),
+  resumenSire: (empresaId, anio) => apiFetch(`/sire/empresas/${empresaId}/resumen${anio ? `?anio=${anio}` : ""}`),
+  registroSire: (empresaId, periodo, libro) =>
+    apiFetch(`/sire/empresas/${empresaId}/registro?periodo=${periodo}&libro=${libro}`),
+  buscarSire: (empresaId, anio, q) =>
+    apiFetch(`/sire/empresas/${empresaId}/buscar?anio=${anio}&q=${encodeURIComponent(q)}`),
+  /** El registro en Excel: { periodo } o { anio }, libro opcional (RVIE o RCE). */
+  excelSireUrl: (empresaId, { periodo, anio }, libro) =>
+    blobUrl(
+      `/sire/empresas/${empresaId}/excel?${periodo ? `periodo=${periodo}` : `anio=${anio}`}${libro ? `&libro=${libro}` : ""}`,
+      "No se pudo armar el Excel",
+    ),
   // Comprobantes de pago (PLAN_COMPROBANTES_DE_PAGO.md, Fase 3): datos por RUC.
   resumenComprobantes: (periodo) => apiFetch(`/comprobantes/resumen?periodo=${periodo}`),
   listarComprobantes: (empresaId, periodo) =>
