@@ -17,6 +17,14 @@ hace antes, para que el responsable lo corrija o lo justifique.
   H8  el mismo comprobante anotado dos veces
   H9  percepcion de importacion de Aduanas cuya DAM no esta en el registro de compras
   H10 lo registrado en el SIRE distinto de lo declarado en el 0621
+  H6  tipo de cambio de un comprobante en dolares distinto del publicado para su fecha (fase E)
+
+Con los padrones publicos de SUNAT (fase E, app/padrones.py):
+  P1  compra a un proveedor no habido o de baja (al emitir, si lo sabemos)
+  P2  la empresa es agente de retencion y compro mas de S/ 700 a quien no esta exceptuado
+  P3  compra a un agente de percepcion sin percepcion recibida de el
+  P4  cliente o proveedor que hoy figura no habido o de baja (aviso)
+  P5  proveedor sujeto sin capacidad operativa (SSCO) o vinculado a uno
 
 Se calculan sobre el registro vigente (app/comprobantes_vigentes.py) de un ano
 y se guardan en SireHallazgo (una fila por hallazgo, con su clave), para que la
@@ -35,8 +43,9 @@ from sqlalchemy.orm import Session
 
 from app.comprobantes_vigentes import FUENTE_PRELIMINAR
 from app.hora_peru import hoy_peru
+from app import padrones
 from app.models import (
-    Empresa, LiquidacionComprobante, LiquidacionDeclaracion, LiquidacionRetencionPercepcion, SireHallazgo,
+    Empresa, LiquidacionComprobante, LiquidacionDeclaracion, LiquidacionEmpresa, LiquidacionRetencionPercepcion, SireHallazgo,
 )
 from app.registro_sire import _comprobantes_de, _declarado, _r, base_de, cifras_por_mes, filas_vigentes, igv_de, tipo_cambio
 from app.versiones_sire import _campo, _sin_ceros, comparaciones, meses_entre, periodo_mas
@@ -51,6 +60,9 @@ REGLAS = {
     "plazo_credito_meses": 12,  # H3: meses desde el mes siguiente a la emision para anotar la compra (Ley 29215)
     "aviso_credito_meses": 3,  # H3: con esto o menos por delante, gravedad alta
     "tolerancia_propuesta": 1.0,  # H2: diferencias de IGV o total menores no cuentan
+    "retencion_desde": 700.0,  # P2: importe de la operacion desde el que el agente retiene (RS 037-2002/SUNAT)
+    "tasa_retencion": 0.03,  # P2
+    "tolerancia_tipo_cambio": 0.0005,  # H6: diferencias menores no cuentan
 }
 
 TIPOS = {
@@ -101,6 +113,46 @@ TIPOS = {
                        "(prorrata, ajustes, compras anotadas en otro mes), pero SUNAT compara las dos cosas.",
     },
 }
+
+TIPOS.update({
+    "H6": {
+        "titulo": "Tipo de cambio distinto del publicado",
+        "explicacion": "Un comprobante en dólares se anotó con un tipo de cambio distinto del que SUNAT publicó para "
+                       "su fecha de emisión (si ese día no hubo publicación, vale el último). Cambia la base y el IGV en "
+                       "soles. Cuando aún no teníamos el de SUNAT de esa fecha, se compara con el que usan la mayoría "
+                       "de los registros de las demás empresas ese día.",
+    },
+    "P1": {
+        "titulo": "Proveedor no habido o de baja",
+        "explicacion": "Según el padrón de SUNAT, el proveedor estaba no habido o con el RUC de baja al emitir el "
+                       "comprobante: su IGV no da crédito fiscal (salvo los casos que permite la ley, como el pago por "
+                       "banco al no habido). El padrón solo dice cómo está cada día; para comprobantes anteriores a "
+                       "nuestra primera lectura se avisa con lo que figura hoy, para verificarlo.",
+    },
+    "P2": {
+        "titulo": "Compra sujeta a retención del IGV",
+        "explicacion": "La empresa es agente de retención y compró más de S/ 700 a un proveedor que no es agente de "
+                       "retención ni buen contribuyente: debió retenerle el 3 % al pagar. No aplica si la operación "
+                       "tuvo detracción o percepción. Es un recordatorio: aún no leemos las retenciones emitidas.",
+    },
+    "P3": {
+        "titulo": "Compra a un agente de percepción sin percepción",
+        "explicacion": "El proveedor es agente de percepción, pero no hay percepciones suyas ese mes ni el siguiente "
+                       "entre las que leemos de SUNAT. Solo aplica a ciertos bienes (combustibles, cerveza, harina, "
+                       "etc.): si los hubo, la percepción es crédito contra el IGV que se está dejando de usar.",
+    },
+    "P4": {
+        "titulo": "Cliente o proveedor que hoy figura no habido o de baja",
+        "explicacion": "Aviso preventivo: la contraparte hoy está no habida, no hallada o de baja en el padrón de "
+                       "SUNAT. Conviene no seguir operando con ella sin verificar y revisar los comprobantes recientes.",
+    },
+    "P5": {
+        "titulo": "Proveedor sin capacidad operativa (SSCO)",
+        "explicacion": "SUNAT declaró al proveedor sujeto sin capacidad operativa: desde que la resolución quedó firme, "
+                       "sus comprobantes no sustentan crédito fiscal ni gasto. Los vinculados a un SSCO se avisan para "
+                       "revisar la operación.",
+    },
+})
 
 ESTADOS = ("abierto", "corregido", "justificado", "no_aplica")
 GRAVEDADES = ("alta", "media", "baja")
@@ -470,6 +522,184 @@ def _h10(db: Session, empresa: Empresa, anio: int) -> list[dict]:
     return salida
 
 
+def _fecha_texto(d: date | None) -> str:
+    return d.strftime("%d/%m/%Y") if d else "?"
+
+
+def _es_ruc(doc: str) -> bool:
+    return bool(padrones.RUC.match((doc or "").strip()))
+
+
+def _p_padron(db: Session, empresa: Empresa, ventas: list[LiquidacionComprobante],
+              compras: list[LiquidacionComprobante]) -> list[dict]:
+    """P1, P4 y P5: estado y condicion de las contrapartes en el padron reducido y en el de SSCO."""
+    sits = padrones.situaciones(db, {(f.doc_contraparte or "").strip() for f in ventas + compras})
+    if not sits:
+        return []
+    salida = []
+    avisos: dict[tuple[str, str], list[LiquidacionComprobante]] = defaultdict(list)
+    vinculados: dict[str, list[LiquidacionComprobante]] = defaultdict(list)
+    for f in compras:
+        doc = (f.doc_contraparte or "").strip()
+        s = sits.get(doc)
+        if s is None:
+            continue
+        fecha = f.fecha_emision
+        ssco = s.lista("ssco")
+        if ssco is not None and fecha is not None and (
+                (ssco.firme and fecha >= ssco.firme) or (ssco.desde and fecha >= ssco.desde)):
+            firme = bool(ssco.firme and fecha >= ssco.firme)
+            salida.append(_hallazgo(
+                "P5", f.periodo, "alta" if firme else "media", igv_de(f),
+                f"{_texto_cp(f)} del {_fecha_texto(fecha)} de {_quien(f)}: sujeto sin capacidad operativa "
+                + (f"(resolución firme desde el {_fecha_texto(ssco.firme)})" if firme
+                   else f"(resolución del {_fecha_texto(ssco.desde)}, aún no firme)"),
+                libro="RCE", fila=f, detalle={"resolucion": ssco.resolucion},
+            ))
+            continue
+        if s.lista("ssco_vinculado") is not None:
+            vinculados[doc].append(f)
+        hoy_mal = padrones.problema(s.contribuyente.estado, s.contribuyente.condicion) if s.contribuyente else None
+        al_emitir = s.en_fecha(fecha)
+        mal_al_emitir = padrones.problema(*al_emitir) if al_emitir else None
+        if mal_al_emitir:
+            texto, grave = mal_al_emitir
+            salida.append(_hallazgo(
+                "P1", f.periodo, "alta" if grave else "media", igv_de(f),
+                f"{_texto_cp(f)} del {_fecha_texto(fecha)} de {_quien(f)}: al emitirlo figuraba {texto.lower()}",
+                libro="RCE", fila=f, detalle={"al_emitir": list(al_emitir)},
+            ))
+        elif al_emitir is None and hoy_mal:
+            salida.append(_hallazgo(
+                "P1", f.periodo, "media", igv_de(f),
+                f"{_texto_cp(f)} del {_fecha_texto(fecha)} de {_quien(f)}: hoy figura {hoy_mal[0].lower()} "
+                f"(desde antes del {_fecha_texto(s.contribuyente.primera_vez)}): verificar cómo estaba al emitirlo",
+                libro="RCE", fila=f, detalle={"hoy": [s.contribuyente.estado, s.contribuyente.condicion]},
+            ))
+        elif hoy_mal:
+            avisos[("RCE", doc)].append(f)
+    for f in ventas:
+        doc = (f.doc_contraparte or "").strip()
+        s = sits.get(doc)
+        if s is not None and s.contribuyente is not None and padrones.problema(s.contribuyente.estado, s.contribuyente.condicion):
+            avisos[("RVIE", doc)].append(f)
+    for (libro, doc), filas in avisos.items():
+        c = sits[doc].contribuyente
+        ultima = max(filas, key=lambda x: (x.fecha_emision or date.min, x.periodo))
+        texto, _ = padrones.problema(c.estado, c.condicion)
+        quien = "cliente" if libro == "RVIE" else "proveedor"
+        salida.append(_hallazgo(
+            "P4", ultima.periodo, "baja", sum(x.total or 0 for x in filas),
+            f"El {quien} {_quien(ultima)} hoy figura {texto.lower()} (desde el {_fecha_texto(c.desde)}): "
+            f"{len(filas)} comprobante(s) en el año, el último del {_fecha_texto(ultima.fecha_emision)}",
+            libro=libro, clave=doc, detalle={"doc": doc, "cantidad": len(filas)},
+        ))
+    for doc, filas in vinculados.items():
+        p = sits[doc].lista("ssco_vinculado")
+        ultima = max(filas, key=lambda x: (x.fecha_emision or date.min, x.periodo))
+        salida.append(_hallazgo(
+            "P5", ultima.periodo, "baja", sum(igv_de(x) for x in filas),
+            f"{_quien(ultima)} está vinculado a un sujeto sin capacidad operativa ({p.resolucion or 'relación de SUNAT'}): "
+            f"{len(filas)} compra(s) en el año",
+            libro="RCE", clave=f"vinculado:{doc}", detalle={"doc": doc, "cantidad": len(filas)},
+        ))
+    return salida
+
+
+def _p2(db: Session, empresa: Empresa, compras: list[LiquidacionComprobante]) -> list[dict]:
+    """P2: la empresa es agente de retencion; por proveedor y mes, las compras que debieron tener retencion."""
+    propia = padrones.situaciones(db, {empresa.ruc}).get(empresa.ruc)
+    if propia is None or propia.listas.get("agente_retencion") is None:
+        return []
+    proveedores = padrones.situaciones(db, {(f.doc_contraparte or "").strip() for f in compras})
+    grupos: dict[tuple[str, str], list[LiquidacionComprobante]] = defaultdict(list)
+    for f in compras:
+        doc = (f.doc_contraparte or "").strip()
+        if (f.tipo_comprobante not in ("01", "08") or not _es_ruc(doc) or (f.total or 0) <= REGLAS["retencion_desde"]
+                or (f.detraccion or "").strip() or propia.lista("agente_retencion", f.fecha_emision) is None):
+            continue
+        s = proveedores.get(doc)
+        if s is not None and (s.lista("agente_retencion", f.fecha_emision) or s.lista("buen_contribuyente", f.fecha_emision)):
+            continue
+        grupos[(f.periodo, doc)].append(f)
+    salida = []
+    for (periodo, doc), filas in grupos.items():
+        total = sum(x.total or 0 for x in filas)
+        salida.append(_hallazgo(
+            "P2", periodo, "baja", total * REGLAS["tasa_retencion"],
+            f"{_quien(filas[0])}: {len(filas)} compra(s) de más de S/ {REGLAS['retencion_desde']:,.0f} por "
+            f"S/ {total:,.2f} en {_texto_mes(periodo)}: verificar la retención del 3 %",
+            libro="RCE", clave=doc,
+            detalle={"doc": doc, "comprobantes": [_comprobante(x) for x in filas[:20]], "cantidad": len(filas)},
+        ))
+    return salida
+
+
+def _p3(db: Session, empresa: Empresa, compras: list[LiquidacionComprobante]) -> list[dict]:
+    """P3: compras a agentes de percepcion sin percepciones de ese agente (solo si leemos las percepciones)."""
+    liq = db.get(LiquidacionEmpresa, empresa.id)
+    if liq is None or not liq.activa:
+        return []
+    proveedores = padrones.situaciones(db, {(f.doc_contraparte or "").strip() for f in compras})
+    grupos: dict[tuple[str, str], list[LiquidacionComprobante]] = defaultdict(list)
+    for f in compras:
+        doc = (f.doc_contraparte or "").strip()
+        s = proveedores.get(doc)
+        if s is None or f.tipo_comprobante not in ("01", "03", "08"):
+            continue
+        if s.lista("agente_percepcion_vi", f.fecha_emision) or s.lista("agente_percepcion", f.fecha_emision):
+            grupos[(f.periodo, doc)].append(f)
+    if not grupos:
+        return []
+    percibidos = {
+        (r.ruc_agente.strip(), r.periodo)
+        for r in db.query(LiquidacionRetencionPercepcion).filter(
+            LiquidacionRetencionPercepcion.empresa_id == empresa.id, LiquidacionRetencionPercepcion.tipo == "percepcion",
+            LiquidacionRetencionPercepcion.origen == "comprobante",
+        )
+    }
+    salida = []
+    for (periodo, doc), filas in grupos.items():
+        if (doc, periodo) in percibidos or (doc, periodo_mas(periodo, 1)) in percibidos:
+            continue
+        total = sum(x.total or 0 for x in filas)
+        salida.append(_hallazgo(
+            "P3", periodo, "baja", 0,
+            f"{_quien(filas[0])} es agente de percepción: {len(filas)} compra(s) por S/ {total:,.2f} en "
+            f"{_texto_mes(periodo)} sin percepción suya ese mes ni el siguiente",
+            libro="RCE", clave=doc,
+            detalle={"doc": doc, "comprobantes": [_comprobante(x) for x in filas[:20]], "cantidad": len(filas)},
+        ))
+    return salida
+
+
+def _h6(db: Session, filas: list[LiquidacionComprobante]) -> list[dict]:
+    """H6: tipo de cambio del registro vs el publicado (o el de los registros) para la fecha de emision."""
+    en_dolares = [f for f in filas if f.moneda == "USD" and f.fecha_emision and tipo_cambio(f)]
+    if not en_dolares:
+        return []
+    oficiales = padrones.tipos_de_cambio(db, {f.fecha_emision for f in en_dolares})
+    salida = []
+    for f in en_dolares:
+        if f.fecha_emision not in oficiales:
+            continue
+        oficial, fuente = oficiales[f.fecha_emision]
+        tc = tipo_cambio(f)
+        if abs(tc - oficial) <= REGLAS["tolerancia_tipo_cambio"]:
+            continue
+        igv = igv_de(f)
+        diferencia = igv - igv * oficial / tc
+        favorable = (tc > oficial) if f.libro == "RCE" else (tc < oficial)
+        origen = "SUNAT publicó" if fuente == "sunat" else "la mayoría de los registros usó"
+        salida.append(_hallazgo(
+            "H6", f.periodo, "media" if favorable and abs(diferencia) >= 1 else "baja", diferencia,
+            f"{_texto_cp(f)} del {_fecha_texto(f.fecha_emision)} de {_quien(f)} con TC {tc:.3f}; {origen} "
+            f"{oficial:.3f} para esa fecha (IGV S/ {abs(diferencia):,.2f} de diferencia)",
+            libro=f.libro, fila=f, detalle={"tc": tc, "oficial": oficial, "fuente": fuente},
+        ))
+    return salida
+
+
 # ---------------------------------------------------------------- calculo y guardado
 
 def calcular(db: Session, empresa: Empresa, anio: int, hoy: date | None = None) -> list[dict]:
@@ -483,6 +713,8 @@ def calcular(db: Session, empresa: Empresa, anio: int, hoy: date | None = None) 
         _h1(cpe, ventas + compras) + _h4(ventas) + _h5(cpe, compras) + _h7(ventas, compras)
         + _h8(ventas, compras) + _h9(db, empresa, anio, compras) + _h10(db, empresa, anio)
         + _h2_h3(db, empresa, anio, hoy or hoy_peru())
+        + _h6(db, ventas + compras) + _p_padron(db, empresa, ventas, compras) + _p2(db, empresa, compras)
+        + _p3(db, empresa, compras)
     )
     unicos = {}
     for h in hallazgos:

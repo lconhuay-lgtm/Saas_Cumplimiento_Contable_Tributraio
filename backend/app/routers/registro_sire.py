@@ -4,7 +4,8 @@ Ventas y de Compras del ano con lo que ya se lee (app/registro_sire.py, fase A)
 y la cobertura (fase B): que meses del ano faltan leer, por que una empresa no
 se lee y "Leer ahora". Fase C: hallazgos del registro y su revision
 (app/hallazgos_sire.py). Fase D: propuesta de SUNAT vs registrado por mes e
-historial de cambios despues de presentado (app/versiones_sire.py). Las credenciales se guardan y prueban con las rutas de la
+historial de cambios despues de presentado (app/versiones_sire.py). Fase E: padrones publicos
+de SUNAT y tipo de cambio (app/padrones.py) en los hallazgos y en cada fila del registro. Las credenciales se guardan y prueban con las rutas de la
 Liquidacion (/empresas/{id}/liquidacion/api y /probar), que no exigen activarla.
 El estado de presentacion sigue en Cumplimiento > SIRE (app/routers/sire.py).
 """
@@ -27,6 +28,7 @@ from app.jobs_liquidacion import MESES_LECTURA_AHORA, leer_sire_ahora, tiene_api
 from app.jobs_liquidacion import lecturas_en_curso as lecturas_pendientes
 from app.hallazgos_sire import REGLAS, TIPOS, abiertos_por_empresa, recalcular
 from app.lectura_sire import lee_sire
+from app.padrones import estado_descargas
 from app.models import CredencialSol, Empresa, LiquidacionComprobante, LiquidacionEmpresa, SireCambio, SireHallazgo, Usuario
 from app.versiones_sire import DIAS_REFRESCO_PROPUESTA, comparaciones
 from app.registro_sire import (
@@ -325,6 +327,7 @@ def hallazgos(empresa_id: str, anio: int | None = None, usuario: Usuario = Depen
         "anio": anio,
         "reglas": REGLAS,
         "tipos": TIPOS,
+        "padrones": estado_descargas(db),
         "puede_revisar": puede_trabajar(db, empresa, usuario),
         "archivos_visibles": bool(empresa.clave_sol_validada_en),
         "hallazgos": [_hallazgo(h, comprobantes, nombres) for h in filas],

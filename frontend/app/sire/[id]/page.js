@@ -12,6 +12,26 @@ import { textoPeriodo } from "../../../lib/liquidacion";
 import { ConectarSire, LecturaSire, SinSire } from "./Conexion";
 import Hallazgos from "./Hallazgos";
 import EnDolares from "../../../components/EnDolares";
+
+// Situacion de hoy de la contraparte en los padrones de SUNAT (fase E): no habido, de baja, SSCO, agentes.
+const TONO_PADRON = {
+  rojo: "bg-red-50 text-red-700 ring-red-200",
+  ambar: "bg-amber-50 text-amber-800 ring-amber-200",
+  gris: "bg-slate-50 text-slate-600 ring-slate-200",
+};
+
+function ChipsPadron({ chips }) {
+  if (!chips?.length) return null;
+  return (
+    <div className="mt-1 flex flex-wrap gap-1">
+      {chips.map((c) => (
+        <span key={c.texto} className={`rounded px-1.5 py-0.5 text-[10px] font-semibold ring-1 ${TONO_PADRON[c.tono] || TONO_PADRON.gris}`}>
+          {c.texto}
+        </span>
+      ))}
+    </div>
+  );
+}
 import Versiones from "./Versiones";
 import {
   COLOR_COMPRAS, COLOR_VENTAS, LECTURA, MESES_CORTOS, ORIGEN, PRESENTACION, compacto, fechaHora, mesActual, soles,
@@ -565,6 +585,7 @@ function TablaRegistro({ empresaId, filas, archivos, libro, vacio, onError, onVe
                 <td className="max-w-xs px-3 py-2">
                   <div className="truncate text-ink" title={f.nombre_contraparte}>{f.nombre_contraparte || "—"}</div>
                   <div className="text-xs text-slate-500">{f.doc_contraparte}</div>
+                  <ChipsPadron chips={f.padron} />
                 </td>
                 <td className={`whitespace-nowrap px-3 py-2 text-right tabular-nums ${negativo ? "text-red-700" : ""}`}>{soles(f.base)}</td>
                 <td className={`whitespace-nowrap px-3 py-2 text-right tabular-nums ${negativo ? "text-red-700" : ""}`}>{soles(f.igv)}</td>

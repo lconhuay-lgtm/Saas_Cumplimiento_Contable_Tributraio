@@ -59,6 +59,7 @@ from app.scheduler_job import (
 from app.jobs_liquidacion import encolar_historia_sire, encolar_liquidacion_automatica, encolar_sire_solo
 from app.cpe import encolar_descargas_nocturnas
 from app.hallazgos_sire import recalcular_todas as recalcular_hallazgos_sire
+from app.padrones import actualizar_todo as actualizar_padrones, solo_tipo_cambio
 from app.huerfanos import marcar_jobs_huerfanos
 from app.database import SessionLocal
 from app.cronograma_sunat import asegurar_cronograma_vigente
@@ -253,6 +254,21 @@ def job_hallazgos_sire():
         recalcular_hallazgos_sire()
     except Exception:
         logger.exception("Fallo el recalculo de los hallazgos del SIRE")
+
+
+def job_padrones():
+    """Padrones publicos de SUNAT y tipo de cambio (app/padrones.py): descarga publica, sin clave SOL ni robots."""
+    try:
+        actualizar_padrones()
+    except Exception:
+        logger.exception("Fallo la lectura de los padrones de SUNAT")
+
+
+def job_tipo_cambio():
+    try:
+        solo_tipo_cambio()
+    except Exception:
+        logger.exception("Fallo la lectura del tipo de cambio de SUNAT")
 
 
 def job_comprobantes_nocturno():
@@ -486,6 +502,19 @@ if __name__ == "__main__":
         job_hallazgos_sire,
         CronTrigger(hour=5, minute=40),
         id="hallazgos_sire",
+    )
+    # 12:10 a.m. de Peru (05:10 UTC): los padrones (SUNAT los renueva ~2:45 a.m.: se lee el de ayer) antes
+    # de los hallazgos de las 05:40. Descarga publica de ~400 MB y 1-2 minutos de lectura, sin robots.
+    scheduler.add_job(
+        job_padrones,
+        CronTrigger(hour=5, minute=10),
+        id="padrones",
+    )
+    # 10:05 a.m. de Peru: el tipo de cambio del dia ya publicado (a la madrugada aun es el de ayer).
+    scheduler.add_job(
+        job_tipo_cambio,
+        CronTrigger(hour=15, minute=5),
+        id="tipo_cambio",
     )
     # Sabado 2:00 p.m. de Peru: sin consultas masivas ni lecturas diarias cerca.
     scheduler.add_job(

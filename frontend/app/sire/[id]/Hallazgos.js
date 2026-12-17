@@ -26,7 +26,8 @@ const ESTADO = {
 
 // Primero lo que afecta el credito fiscal; la bancarizacion (recordatorio) al final.
 // H2 / H3 (fase D): propuesta de SUNAT vs registrado y credito por anotar.
-const ORDEN_TIPOS = ["H1", "H8", "H2", "H3", "H9", "H10", "H4", "H7", "H5"];
+// Fase E: P1-P5 (padrones publicos de SUNAT) y H6 (tipo de cambio), entre los de la misma gravedad tipica.
+const ORDEN_TIPOS = ["H1", "P5", "P1", "H8", "H2", "H3", "H6", "H9", "H10", "H4", "H7", "P2", "P3", "H5", "P4"];
 
 const FILTROS = [
   { id: "abiertos", texto: "Por revisar" },
@@ -38,6 +39,16 @@ const FILTROS = [
 function grupoEstado(h) {
   if (!h.vigente) return "resueltos";
   return h.estado === "abierto" ? "abiertos" : "revisados";
+}
+
+function textoPadrones(padrones) {
+  const reducido = padrones?.reducido;
+  if (!reducido?.leido_en) {
+    return "Los padrones de SUNAT (no habidos, agentes, SSCO) aún no se han leído: se leen cada madrugada.";
+  }
+  const fallas = Object.entries(padrones).filter(([, p]) => p.error).length;
+  const texto = `Padrones de SUNAT leídos el ${fechaHora(reducido.leido_en)}${fallas ? ` (${fallas} no se pudieron leer la última vez)` : ""}`;
+  return texto.endsWith(".") ? texto : `${texto}.`;
 }
 
 export default function Hallazgos({ empresaId, anio, onIrAlMes, onError, onVerPdf, onCambio }) {
@@ -111,7 +122,9 @@ export default function Hallazgos({ empresaId, anio, onIrAlMes, onError, onVerPd
           S/ {CANTIDAD.format(r.bancarizacion_soles)} o US$ {CANTIDAD.format(r.bancarizacion_dolares)}, diferencias con el 0621
           desde S/ {CANTIDAD.format(r.tolerancia_declarado)}, crédito fiscal anotable hasta {r.plazo_credito_meses} meses
           después de la emisión (gravedad alta con {r.aviso_credito_meses} o menos por delante), diferencias con la propuesta
-          desde S/ {CANTIDAD.format(r.tolerancia_propuesta)}.
+          desde S/ {CANTIDAD.format(r.tolerancia_propuesta)}, retención del {CANTIDAD.format((r.tasa_retencion || 0) * 100)} %
+          en compras de más de S/ {CANTIDAD.format(r.retencion_desde)}, tipo de cambio con diferencias desde{" "}
+          {r.tolerancia_tipo_cambio}. {textoPadrones(datos.padrones)}{" "}
           El estado en SUNAT de cada comprobante sale del módulo Comprobantes
           {datos.archivos_visibles ? "." : " y necesita la Clave SOL validada: sin ella no se revisan los anulados."}
         </span>

@@ -31,6 +31,7 @@ from app.inicio_actividades import desde_periodo
 from app.jobs_liquidacion import VIDA_MAXIMA_LECTURA
 from app.lectura_sire import lee_sire
 from app.moneda import importe_en_moneda, tipo_cambio_sire
+from app.padrones import etiquetas, situaciones
 from app.models import (
     ConsultaSireJob, CpeComprobante, CronogramaVencimiento, Empresa, LiquidacionComprobante, LiquidacionDeclaracion,
     LiquidacionEmpresa, LiquidacionLectura, SireEstadoPeriodo,
@@ -346,8 +347,16 @@ def registro_del_mes(db: Session, empresa: Empresa, libro: str, periodo: str) ->
         "fuente": FUENTE_PRELIMINAR if FUENTE_PRELIMINAR in fuentes else FUENTE_PROPUESTA,
         "archivos_visibles": con_archivos,
         "totales": _totales(filas),
-        "filas": [fila(f, comprobantes.get(f.id)) for f in filas],
+        "filas": _con_padron(db, filas, [fila(f, comprobantes.get(f.id)) for f in filas]),
     }
+
+
+def _con_padron(db: Session, filas: list[LiquidacionComprobante], salida: list[dict]) -> list[dict]:
+    """Agrega a cada fila la situacion de HOY de la contraparte en los padrones de SUNAT (fase E)."""
+    sits = situaciones(db, {(f.doc_contraparte or "").strip() for f in filas})
+    for f, d in zip(filas, salida):
+        d["padron"] = etiquetas(sits.get((f.doc_contraparte or "").strip()))
+    return salida
 
 
 def _monto_buscado(texto: str) -> float | None:
@@ -393,7 +402,7 @@ def buscar(db: Session, empresa: Empresa, anio: int, texto: str) -> dict:
     comprobantes = _comprobantes_de(db, empresa.ruc, encontradas) if empresa.clave_sol_validada_en else {}
     return {
         "anio": anio, "texto": q, "mas": mas, "archivos_visibles": bool(empresa.clave_sol_validada_en),
-        "resultados": [fila(f, comprobantes.get(f.id)) for f in encontradas],
+        "resultados": _con_padron(db, encontradas, [fila(f, comprobantes.get(f.id)) for f in encontradas]),
     }
 
 

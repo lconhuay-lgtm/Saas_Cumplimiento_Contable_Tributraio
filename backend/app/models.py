@@ -562,6 +562,89 @@ class SireCambio(Base):
     despues: Mapped[dict | None] = mapped_column(JSON, nullable=True)
 
 
+class PadronContribuyente(Base):
+    """
+    Estado y condicion de domicilio de un RUC en el padron reducido de SUNAT
+    (PLAN_MODULO_SIRE.md, fase E; app/padrones.py). Se guardan solo los RUC que
+    aparecen en los registros del SIRE (contrapartes) y las propias empresas.
+    El padron es una foto del dia: `desde` es el primer dia en que lo vimos en su
+    estado y condicion actuales y `primera_vez` el primer dia que lo leimos;
+    antes de esa fecha no sabemos como estaba (los cambios quedan en
+    PadronCambio desde entonces).
+    """
+    __tablename__ = "padron_contribuyentes"
+
+    ruc: Mapped[str] = mapped_column(String(11), primary_key=True)
+    nombre: Mapped[str] = mapped_column(String(200), nullable=False, default="")
+    estado: Mapped[str] = mapped_column(String(40), nullable=False, default="")  # ACTIVO, BAJA DE OFICIO...
+    condicion: Mapped[str] = mapped_column(String(40), nullable=False, default="")  # HABIDO, NO HABIDO, NO HALLADO...
+    desde: Mapped[date] = mapped_column(Date, nullable=False)
+    primera_vez: Mapped[date] = mapped_column(Date, nullable=False)
+    visto_en: Mapped[date] = mapped_column(Date, nullable=False)
+
+
+class PadronCambio(Base):
+    """Un cambio de estado o condicion de un RUC entre dos lecturas del padron reducido."""
+    __tablename__ = "padron_cambios"
+
+    id: Mapped[str] = mapped_column(UUID(as_uuid=False), primary_key=True, default=_uuid)
+    ruc: Mapped[str] = mapped_column(String(11), nullable=False, index=True)
+    fecha: Mapped[date] = mapped_column(Date, nullable=False)
+    estado_antes: Mapped[str] = mapped_column(String(40), nullable=False, default="")
+    condicion_antes: Mapped[str] = mapped_column(String(40), nullable=False, default="")
+    estado: Mapped[str] = mapped_column(String(40), nullable=False, default="")
+    condicion: Mapped[str] = mapped_column(String(40), nullable=False, default="")
+
+
+class PadronLista(Base):
+    """
+    Un RUC en un padron publico de SUNAT (app/padrones.py::LISTAS): agentes de
+    retencion, de percepcion, buenos contribuyentes, sujetos sin capacidad
+    operativa (SSCO) y sus vinculados. desde: "A partir del" del padron (o la
+    resolucion en SSCO); firme: SSCO, fecha en que la resolucion quedo firme.
+    retirado_en: el dia que ya no aparecio en el padron.
+    """
+    __tablename__ = "padron_listas"
+
+    lista: Mapped[str] = mapped_column(String(24), primary_key=True)
+    ruc: Mapped[str] = mapped_column(String(11), primary_key=True)
+    nombre: Mapped[str] = mapped_column(String(200), nullable=False, default="")
+    desde: Mapped[date | None] = mapped_column(Date, nullable=True)
+    firme: Mapped[date | None] = mapped_column(Date, nullable=True)
+    resolucion: Mapped[str] = mapped_column(String(200), nullable=False, default="")
+    visto_en: Mapped[date] = mapped_column(Date, nullable=False)
+    retirado_en: Mapped[date | None] = mapped_column(Date, nullable=True)
+
+
+class TipoCambio(Base):
+    """
+    Tipo de cambio del dolar por fecha (app/padrones.py). fuente "sunat": el que
+    SUNAT publica cada dia (www.sunat.gob.pe/a/txt/tipoCambio.txt, solo el del
+    dia: se guarda desde que existe la fase E). fuente "registros": para fechas
+    anteriores, el que repiten los registros del SIRE de varias empresas y
+    emisores (votos) para esa fecha; nunca reemplaza al de SUNAT.
+    """
+    __tablename__ = "tipos_cambio"
+
+    fecha: Mapped[date] = mapped_column(Date, primary_key=True)
+    compra: Mapped[float | None] = mapped_column(Float, nullable=True)
+    venta: Mapped[float] = mapped_column(Float, nullable=False)
+    fuente: Mapped[str] = mapped_column(String(10), nullable=False)  # sunat | registros
+    votos: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    leido_en: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now, nullable=False)
+
+
+class PadronDescarga(Base):
+    """La ultima lectura de cada padron (app/padrones.py): para mostrar "padrones al ..." y sus errores."""
+    __tablename__ = "padron_descargas"
+
+    fuente: Mapped[str] = mapped_column(String(24), primary_key=True)
+    leido_en: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    filas: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    intento_en: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now, nullable=False)
+    error: Mapped[str | None] = mapped_column(String(300), nullable=True)
+
+
 class ConsultaDeudasJob(Base):
     """Cola/bitacora de lecturas de "Valores pendientes de pago" de una empresa."""
     __tablename__ = "consulta_deudas_jobs"
