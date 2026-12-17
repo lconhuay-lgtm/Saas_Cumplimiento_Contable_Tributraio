@@ -8,13 +8,16 @@ import { ChipsArchivos, TIPOS, VisorPdf, dia } from "../../../components/Archivo
 import { api, getToken } from "../../../lib/api";
 import { BOTON, CANTIDAD, SELECT, guardarComo, mayuscula } from "../../../lib/comprobantes";
 import { textoPeriodo } from "../../../lib/liquidacion";
+import { ConectarSire, LecturaSire } from "./Conexion";
 import {
   COLOR_COMPRAS, COLOR_VENTAS, LECTURA, MESES_CORTOS, ORIGEN, PRESENTACION, compacto, fechaHora, mesActual, soles,
 } from "../../../lib/sire";
 
 // Modulo SIRE de una empresa (PLAN_MODULO_SIRE.md, fase A): el registro de un mes
 // con el PDF / XML / CDR de cada comprobante (modulo Comprobantes), la busqueda en
-// todo el año, el Excel y el resumen anual. Backend: /sire/empresas/{id}/...
+// todo el año, el Excel y el resumen anual. Fase B (./Conexion.js): conectar la API
+// del SIRE si no se lee, y si se lee, los meses del año leidos y "Leer ahora".
+// Backend: /sire/empresas/{id}/...
 
 const LIBROS = [
   { id: "RVIE", texto: "Ventas (RVIE)", clave: "rvie" },
@@ -80,6 +83,20 @@ function SireEmpresa() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [id, anio]);
 
+  // Sin "Cargando...": despues de conectar la API o de pedir "Leer ahora".
+  function recargar() {
+    api.resumenSire(id, anio).then(setResumen).catch((err) => setAviso(err.message));
+  }
+
+  // Mientras se lee el SIRE, se vuelve a mirar cada 30 segundos (los meses aparecen al terminar).
+  const leyendo = Boolean(resumen?.en_curso);
+  useEffect(() => {
+    if (!leyendo) return undefined;
+    const t = setInterval(recargar, 30000);
+    return () => clearInterval(t);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [leyendo, id, anio]);
+
   // La URL guarda el mes, el libro y la vista: se puede compartir o volver con el boton atras.
   useEffect(() => {
     if (!periodo) return;
@@ -142,12 +159,6 @@ function SireEmpresa() {
                   <span className={`rounded-full px-2.5 py-0.5 text-xs font-semibold ${lectura.chip}`}>{lectura.texto}</span>
                   {resumen.ultima_lectura && <span className="text-xs">Última lectura del SIRE: {fechaHora(resumen.ultima_lectura)}</span>}
                 </div>
-                {resumen.lectura !== "lee" && (
-                  <p className="mt-2 max-w-2xl text-xs text-slate-600">
-                    {lectura.ayuda} {resumen.lectura_detalle && <span className="text-red-600">SUNAT dijo: {resumen.lectura_detalle}</span>}{" "}
-                    <Link href={`/empresas/${resumen.empresa_id}`} className="font-semibold text-accent hover:underline">Ir a la ficha</Link>
-                  </p>
-                )}
               </div>
               <div className="flex flex-wrap items-center gap-2">
                 <select value={anio || ""} onChange={(e) => setAnio(Number(e.target.value))} className={SELECT} aria-label="Año">
@@ -166,6 +177,12 @@ function SireEmpresa() {
                 </button>
               </div>
             </div>
+
+            {resumen.lectura === "lee" ? (
+              <LecturaSire resumen={resumen} onLeido={recargar} />
+            ) : (
+              <ConectarSire resumen={resumen} onCambio={recargar} />
+            )}
 
             <form onSubmit={buscar} className="mt-5 flex flex-wrap items-center gap-2">
               <label className="relative min-w-[280px] flex-1 sm:max-w-xl">

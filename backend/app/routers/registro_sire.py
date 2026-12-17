@@ -1,24 +1,33 @@
 """
-Modulo SIRE del menu (PLAN_MODULO_SIRE.md, fase A): la consulta del Registro
-de Ventas y de Compras del ano con lo que ya se lee (app/registro_sire.py).
-Solo lee: no pide nada a SUNAT. El estado de presentacion sigue en
-Cumplimiento > SIRE (app/routers/sire.py), aca solo se muestra.
+Modulo SIRE del menu (PLAN_MODULO_SIRE.md): la consulta del Registro de
+Ventas y de Compras del ano con lo que ya se lee (app/registro_sire.py, fase A)
+y la cobertura (fase B): que meses del ano faltan leer, por que una empresa no
+se lee y "Leer ahora". Las credenciales se guardan y prueban con las rutas de la
+Liquidacion (/empresas/{id}/liquidacion/api y /probar), que no exigen activarla.
+El estado de presentacion sigue en Cumplimiento > SIRE (app/routers/sire.py).
 """
 import re
+from datetime import datetime, timezone
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 from fastapi.responses import Response
 from sqlalchemy.orm import Session
 
 from app.acceso import filtrar_empresas_visibles, obtener_empresa_visible
+from app.cartera import puede_trabajar
 from app.cumplimiento import filtrar_activas_en_sunat
 from app.database import get_db
 from app.deps import get_usuario_actual
 from app.hora_peru import hoy_peru
-from app.models import Empresa, LiquidacionEmpresa, Usuario
+from app.datos_por_ruc import clave_en_pausa
+from app.jobs_liquidacion import MESES_LECTURA_AHORA, leer_sire_ahora, tiene_api_sire
+from app.jobs_liquidacion import lecturas_en_curso as lecturas_pendientes
+from app.lectura_sire import lee_sire
+from app.models import CredencialSol, Empresa, LiquidacionEmpresa, Usuario
 from app.registro_sire import (
-    LIBROS, anios_con_datos, buscar, cifras_por_mes, excel_registro, meses_del_anio, presentacion,
-    registro_del_mes, resumen_anual, situacion_lectura, ultima_lectura,
+    LIBROS, anios_con_datos, buscar, cifras_por_mes, excel_registro, lecturas_en_curso, meses_del_anio,
+    meses_esperados, meses_leidos, presentacion, registro_del_mes, resumen_anual, situacion_lectura,
+    ultima_lectura, ultima_lectura_con_error,
 )
 
 router = APIRouter(prefix="/sire", tags=["modulo-sire"])
@@ -75,6 +84,8 @@ def panel(anio: int | None = None, usuario: Usuario = Depends(get_usuario_actual
     estados = presentacion(db, empresas, anio)
     lecturas = ultima_lectura(db, ids)
     configs = {c.empresa_id: c for c in db.query(LiquidacionEmpresa).filter(LiquidacionEmpresa.empresa_id.in_(ids))} if ids else {}
+    leidos = meses_leidos(db, ids, meses[0], meses[-1])
+    en_curso = lecturas_en_curso(db, ids)
     responsables = {
         u.id: _nombre(u)
         for u in db.query(Usuario).filter(Usuario.id.in_({e.asignado_a_usuario_id for e in empresas if e.asignado_a_usuario_id}))
@@ -89,6 +100,8 @@ def panel(anio: int | None = None, usuario: Usuario = Depends(get_usuario_actual
             "responsable_id": e.asignado_a_usuario_id, "responsable_nombre": responsables.get(e.asignado_a_usuario_id),
             "lectura": lectura, "lectura_detalle": detalle, "ultima_lectura": lecturas.get(e.id),
             "archivos_visibles": bool(e.clave_sol_validada_en),
+            **_cobertura(e, anio, leidos.get(e.id, set())),
+            "en_curso": en_curso.get(e.id),
             "meses": {
                 p: {"rvie": de_la_empresa.get(p, {}).get("RVIE"), "rce": de_la_empresa.get(p, {}).get("RCE"),
                     "presentacion": de_estado.get(p)}
@@ -105,13 +118,37 @@ def panel(anio: int | None = None, usuario: Usuario = Depends(get_usuario_actual
     }
 
 
-def _cabecera(db: Session, empresa: Empresa) -> dict:
-    lectura, detalle = situacion_lectura(_config(db, empresa.id))
+def _cobertura(empresa: Empresa, anio: int, leidos: set[str]) -> dict:
+    """Cuantos meses del ano (hasta hoy, desde el inicio de actividades) ya tienen el SIRE leido."""
+    esperados = meses_esperados(empresa, anio)
+    return {"meses_esperados": len(esperados), "meses_leidos": len([m for m in esperados if m in leidos]),
+            "meses_sin_leer": [m for m in esperados if m not in leidos]}
+
+
+def _cabecera(db: Session, empresa: Empresa, usuario: Usuario, anio: int) -> dict:
+    config = _config(db, empresa.id)
+    lectura, detalle = situacion_lectura(config)
+    responsable = db.get(Usuario, empresa.asignado_a_usuario_id) if empresa.asignado_a_usuario_id else None
+    tiene_clave = db.query(CredencialSol.id).filter(CredencialSol.empresa_id == empresa.id).first() is not None
+    leidos = meses_leidos(db, [empresa.id], f"{anio}-01", f"{anio}-12").get(empresa.id, set())
     return {
         "empresa_id": empresa.id, "ruc": empresa.ruc, "razon_social": empresa.razon_social,
         "lectura": lectura, "lectura_detalle": detalle,
         "ultima_lectura": ultima_lectura(db, [empresa.id]).get(empresa.id),
         "archivos_visibles": bool(empresa.clave_sol_validada_en),
+        # Fase B: quien puede cargar las credenciales y leer, y como va el ano.
+        "responsable_nombre": _nombre(responsable),
+        "puede_editar_api": bool(empresa.asignado_a_usuario_id) and empresa.asignado_a_usuario_id == usuario.id,
+        "puede_trabajar": puede_trabajar(db, empresa, usuario),
+        "tiene_api": bool(config and config.api_client_id and config.api_secret_cifrado),
+        "api_estado": config.api_estado if config else "sin_configurar",
+        "api_mensaje": config.api_mensaje if config else None,
+        "api_probado_en": config.api_probado_en if config else None,
+        "tiene_clave_sol": tiene_clave,
+        "clave_en_pausa": clave_en_pausa(empresa),
+        "en_curso": lecturas_en_curso(db, [empresa.id]).get(empresa.id),
+        "ultimo_error": ultima_lectura_con_error(db, empresa.id),
+        **_cobertura(empresa, anio, leidos),
     }
 
 
@@ -123,7 +160,7 @@ def resumen(empresa_id: str, anio: int | None = None, usuario: Usuario = Depends
     anios = anios_con_datos(db, [empresa.id])
     anio = _anio_elegido(anio, anios)
     return {
-        **_cabecera(db, empresa),
+        **_cabecera(db, empresa, usuario, anio),
         "anios": sorted(set(anios) | {hoy_peru().year}, reverse=True),
         **resumen_anual(db, empresa, anio),
     }
@@ -179,3 +216,32 @@ def excel(
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         headers={"Content-Disposition": f'attachment; filename="{nombre}"', "Cache-Control": "no-store"},
     )
+
+
+@router.post("/empresas/{empresa_id}/leer", status_code=status.HTTP_202_ACCEPTED)
+def leer_ahora(empresa_id: str, usuario: Usuario = Depends(get_usuario_actual), db: Session = Depends(get_db)):
+    """
+    "Leer ahora" (fase B): el SIRE del mes en curso (y del anterior hasta el dia 20) y, si
+    caben, los meses mas recientes sin leer; como mucho MESES_LECTURA_AHORA. El resto del
+    ano lo completa la historia de cada tarde.
+    """
+    empresa = obtener_empresa_visible(empresa_id, usuario, db)
+    if not puede_trabajar(db, empresa, usuario):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN,
+                            detail="Solo quien lleva esta empresa o un administrador puede leer el SIRE.")
+    config = _config(db, empresa.id)
+    if not lee_sire(config) or not tiene_api_sire(db, empresa, config):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST,
+                            detail="Primero guarda las credenciales de la API del SIRE y prueba la conexión.")
+    if db.query(CredencialSol.id).filter(CredencialSol.empresa_id == empresa.id).first() is None:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="La empresa no tiene clave SOL guardada.")
+    if clave_en_pausa(empresa):
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT,
+                            detail="SUNAT no está dejando entrar con la clave SOL de esta empresa: revisa la clave antes de leer.")
+    if lecturas_pendientes(db, empresa.id, datetime.now(timezone.utc)):
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT,
+                            detail="Ya hay una lectura en curso para esta empresa. Espera a que termine.")
+    meses = leer_sire_ahora(db, empresa, usuario.id)
+    if not meses:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="No hay meses para leer todavía.")
+    return {"meses": meses, "maximo": MESES_LECTURA_AHORA, "minutos": len(meses) * 3}

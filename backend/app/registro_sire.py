@@ -18,7 +18,7 @@ credito en negativo (app/calculo_liquidacion.py::sumar_sire).
 import io
 import re
 from collections import defaultdict
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 
 from sqlalchemy import and_, exists, func, or_
 from sqlalchemy.orm import Session, aliased, selectinload
@@ -27,6 +27,8 @@ from app.comprobantes_vigentes import FUENTE_LC, FUENTE_PRELIMINAR, FUENTE_PROPU
 from app.cpe import clave_cpe, es_reporte, estado_a_mostrar
 from app.cronograma_sunat import grupo_para_empresa
 from app.hora_peru import hoy_peru
+from app.inicio_actividades import desde_periodo
+from app.jobs_liquidacion import VIDA_MAXIMA_LECTURA
 from app.lectura_sire import lee_sire
 from app.models import (
     CpeComprobante, CronogramaVencimiento, Empresa, LiquidacionComprobante, LiquidacionDeclaracion,
@@ -164,6 +166,64 @@ def ultima_lectura(db: Session, empresa_ids: list[str]) -> dict:
         .group_by(L.empresa_id)
         .all()
     )
+
+
+def meses_esperados(empresa: Empresa, anio: int, hoy: date | None = None) -> list[str]:
+    """Los meses del ano que deberian tener registro: desde el inicio de actividades hasta el mes en curso."""
+    actual = (hoy or hoy_peru()).strftime("%Y-%m")
+    inicio = desde_periodo(empresa, f"{anio}-01")
+    return [p for p in meses_del_anio(anio) if inicio <= p <= actual]
+
+
+def meses_leidos(db: Session, empresa_ids: list[str], desde: str, hasta: str) -> dict:
+    """
+    {empresa_id: {meses}} con el SIRE ya leido: una lectura completada que los cubre
+    (aunque el mes no tenga comprobantes) o comprobantes del SIRE guardados (copiados
+    de otro estudio, por ejemplo). Misma regla que jobs_liquidacion.meses_sin_sire.
+    """
+    if not empresa_ids:
+        return {}
+    todos = meses_del_anio(int(desde[:4])) if desde[:4] == hasta[:4] else []
+    salida: dict = defaultdict(set)
+    L = LiquidacionLectura
+    for eid, d, h in db.query(L.empresa_id, L.periodo_desde, L.periodo_hasta).filter(
+        L.empresa_id.in_(empresa_ids), L.fuente == "sire", L.estado == "completado",
+        L.periodo_desde <= hasta, L.periodo_hasta >= desde,
+    ).distinct():
+        salida[eid].update(m for m in todos if d <= m <= h)
+    C = LiquidacionComprobante
+    for eid, periodo in db.query(C.empresa_id, C.periodo).filter(
+        C.empresa_id.in_(empresa_ids), C.fuente.in_((FUENTE_PRELIMINAR, FUENTE_PROPUESTA)),
+        C.periodo >= desde, C.periodo <= hasta,
+    ).distinct():
+        salida[eid].add(periodo)
+    return salida
+
+
+def lecturas_en_curso(db: Session, empresa_ids: list[str]) -> dict:
+    """{empresa_id: {desde, hasta, estado, etapa}} de la lectura del SIRE pendiente o en marcha (la mas reciente)."""
+    if not empresa_ids:
+        return {}
+    L = LiquidacionLectura
+    salida = {}
+    for l in db.query(L).filter(
+        L.empresa_id.in_(empresa_ids), L.fuente == "sire", L.estado.in_(("pendiente", "en_progreso")),
+        L.creado_en >= datetime.now(timezone.utc) - VIDA_MAXIMA_LECTURA,
+    ).order_by(L.creado_en):
+        salida[l.empresa_id] = {"desde": l.periodo_desde, "hasta": l.periodo_hasta, "estado": l.estado, "etapa": l.etapa}
+    return salida
+
+
+def ultima_lectura_con_error(db: Session, empresa_id: str) -> dict | None:
+    """La ultima lectura del SIRE terminada, si termino con error (para mostrar que dijo SUNAT)."""
+    L = LiquidacionLectura
+    ultima = (
+        db.query(L).filter(L.empresa_id == empresa_id, L.fuente == "sire", L.estado.in_(("completado", "error")))
+        .order_by(L.creado_en.desc()).first()
+    )
+    if ultima is None or ultima.estado != "error":
+        return None
+    return {"error": ultima.error, "fecha": ultima.finalizado_en, "desde": ultima.periodo_desde, "hasta": ultima.periodo_hasta}
 
 
 def situacion_lectura(config: LiquidacionEmpresa | None) -> tuple[str, str | None]:

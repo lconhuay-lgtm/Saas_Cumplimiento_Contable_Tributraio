@@ -2,7 +2,7 @@
 import { Suspense, useEffect, useMemo, useState } from "react";
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
-import { AlertTriangle, Search } from "lucide-react";
+import { AlertTriangle, BookOpen, Loader2, Search } from "lucide-react";
 import Sidebar from "../../components/Sidebar";
 import FiltroDigitoRuc, { coincideDigitoRuc } from "../cumplimiento/FiltroDigitoRuc";
 import { api, getToken } from "../../lib/api";
@@ -23,7 +23,8 @@ const VISTAS = [
 
 const FILTROS = [
   { id: "todas", texto: "Todas" },
-  { id: "con_datos", texto: "Con registros" },
+  { id: "con_datos", texto: "Leyendo el SIRE" },
+  { id: "incompletas", texto: "Año incompleto" },
   { id: "vencidos", texto: "Con meses vencidos" },
   { id: "sin_lectura", texto: "Sin credenciales" },
 ];
@@ -58,9 +59,22 @@ function mesesVencidos(e) {
   return Object.values(e.meses).filter((m) => m.presentacion && (m.presentacion.rvie === "vencido" || m.presentacion.rce === "vencido")).length;
 }
 
+// Si el SIRE de la empresa se lee (con credenciales que funcionan) o no; sin credenciales
+// igual se ve su estado de presentacion, que se lee con la Clave SOL.
 function grupo(e) {
-  if (!tieneDatos(e) && e.lectura !== "lee") return "sin_lectura";
-  return "con_datos";
+  return e.lectura === "lee" || tieneDatos(e) ? "con_datos" : "sin_lectura";
+}
+
+/** Se lee, pero todavia faltan meses del año: los completa la lectura de cada tarde o "Leer ahora". */
+function incompleta(e) {
+  return grupo(e) === "con_datos" && e.meses_leidos < e.meses_esperados;
+}
+
+function filtrar(e, filtro) {
+  if (filtro === "todas") return true;
+  if (filtro === "vencidos") return mesesVencidos(e) > 0;
+  if (filtro === "incompletas") return incompleta(e);
+  return grupo(e) === filtro;
 }
 
 export default function PanelSirePage() {
@@ -115,16 +129,17 @@ function PanelSire() {
   }, [datos, busqueda, responsable, digitos]);
 
   const cuentas = useMemo(() => {
-    const c = { todas: base.length, con_datos: 0, vencidos: 0, sin_lectura: 0 };
+    const c = { todas: base.length, con_datos: 0, incompletas: 0, vencidos: 0, sin_lectura: 0 };
     base.forEach((e) => {
       c[grupo(e)] += 1;
+      if (incompleta(e)) c.incompletas += 1;
       if (mesesVencidos(e)) c.vencidos += 1;
     });
     return c;
   }, [base]);
 
   const visibles = useMemo(
-    () => base.filter((e) => filtro === "todas" || (filtro === "vencidos" ? mesesVencidos(e) > 0 : grupo(e) === filtro)),
+    () => base.filter((e) => filtrar(e, filtro)),
     [base, filtro],
   );
 
@@ -213,7 +228,8 @@ function PanelSire() {
           <>
             <div className="mt-5 grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
               {[
-                ["Empresas con registros", CANTIDAD.format(cuentas.con_datos), "text-ink", `de ${CANTIDAD.format(base.length)} empresas`],
+                ["Leyendo el SIRE", `${CANTIDAD.format(cuentas.con_datos)} de ${CANTIDAD.format(base.length)}`, "text-ink",
+                  cuentas.sin_lectura ? `${CANTIDAD.format(cuentas.sin_lectura)} sin credenciales de la API` : "todas con credenciales"],
                 [`Ventas ${datos.anio}`, soles(totales.ventas), "text-ink", "base imponible, todas las empresas"],
                 [`Compras ${datos.anio}`, soles(totales.compras), "text-ink", "base imponible, todas las empresas"],
                 ["Meses vencidos sin presentar", CANTIDAD.format(totales.vencidos), totales.vencidos ? "text-red-700" : "text-ink", "ventas o compras, según SUNAT"],
@@ -225,6 +241,21 @@ function PanelSire() {
                 </div>
               ))}
             </div>
+
+            {cuentas.sin_lectura > 0 && (
+              <div className="mt-4 flex flex-wrap items-center gap-3 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-900">
+                <AlertTriangle size={16} className="shrink-0" />
+                <span className="min-w-0 flex-1">
+                  {cuentas.sin_lectura === 1 ? "1 empresa no tiene" : `${CANTIDAD.format(cuentas.sin_lectura)} empresas no tienen`} credenciales de la
+                  API del SIRE que funcionen: de ellas solo se ve el estado de presentación. El responsable de cada una las carga desde su
+                  pantalla de SIRE.
+                </span>
+                <Link href="/liquidacion/guia" target="_blank" className="inline-flex items-center gap-1 font-semibold text-amber-900 underline">
+                  <BookOpen size={14} /> Guía para generarlas (imprimible)
+                </Link>
+                <button onClick={() => setFiltro("sin_lectura")} className="font-semibold underline">Ver cuáles</button>
+              </div>
+            )}
 
             <div className="mt-6 flex flex-wrap items-center gap-2">
               <h2 className="mr-2 font-heading text-lg font-bold text-ink">
@@ -278,23 +309,32 @@ function PanelSire() {
                               {e.responsable_nombre ? ` · ${e.responsable_nombre}` : " · sin responsable"}
                             </div>
                           </button>
-                          {e.ultima_lectura && <div className="text-[11px] text-slate-400">Leído {fechaHora(e.ultima_lectura)}</div>}
-                          {e.lectura !== "lee" && !sinLectura && (
-                            <div className={`mt-0.5 inline-block rounded-full px-2 py-0.5 text-[11px] font-semibold ${estilo.chip}`}>{estilo.texto}</div>
+                          {e.en_curso ? (
+                            <div className="mt-0.5 inline-flex items-center gap-1 rounded-full bg-accent-light px-2 py-0.5 text-[11px] font-semibold text-accent">
+                              <Loader2 size={11} className="animate-spin" /> Leyendo ahora
+                            </div>
+                          ) : (
+                            !sinLectura && (
+                              <div className="text-[11px] text-slate-400">
+                                {e.ultima_lectura ? `Leído ${fechaHora(e.ultima_lectura)}` : "Todavía sin leer"}
+                                {e.meses_esperados > 0 && (
+                                  <span className={e.meses_leidos < e.meses_esperados ? "text-amber-600" : ""}>
+                                    {" "}· {e.meses_leidos} de {e.meses_esperados} meses
+                                  </span>
+                                )}
+                              </div>
+                            )
+                          )}
+                          {e.lectura !== "lee" && (
+                            <div
+                              className={`mt-0.5 inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-semibold ${estilo.chip}`}
+                              title={[estilo.ayuda, e.lectura_detalle].filter(Boolean).join(" ")}
+                            >
+                              {e.lectura === "api_error" && <AlertTriangle size={11} />}
+                              {estilo.texto}
+                            </div>
                           )}
                         </td>
-                        {sinLectura ? (
-                          <td colSpan={13} className="px-4 py-2.5 text-xs text-slate-500">
-                            <span className={`mr-2 inline-flex items-center gap-1 rounded-full px-2.5 py-1 font-semibold ${estilo.chip}`}>
-                              {e.lectura === "api_error" && <AlertTriangle size={12} />}
-                              {estilo.texto}
-                            </span>
-                            {estilo.ayuda}{" "}
-                            <Link href={`/empresas/${e.empresa_id}`} className="font-semibold text-accent hover:underline">
-                              Ir a la empresa
-                            </Link>
-                          </td>
-                        ) : (
                           <>
                             {meses.map((p) => {
                               const mes = e.meses[p];
@@ -319,10 +359,9 @@ function PanelSire() {
                               );
                             })}
                             <td className="whitespace-nowrap px-3 py-2.5 text-right text-xs font-semibold tabular-nums text-ink" title={soles(totalAnio)}>
-                              {compacto(totalAnio)}
+                              {sinLectura ? <span className="text-slate-300">—</span> : compacto(totalAnio)}
                             </td>
                           </>
-                        )}
                       </tr>
                     );
                   })}
@@ -337,8 +376,9 @@ function PanelSire() {
               </table>
             </div>
             <p className="mt-2 text-xs text-slate-500">
-              El SIRE se lee con las credenciales de la API de cada empresa, cada tarde y cada madrugada. Pasa el mouse por un mes para ver
-              el detalle; el estado de presentación sale de Cumplimiento › SIRE.
+              El SIRE se lee con las credenciales de la API de cada empresa: lo reciente cada día y los meses que faltan del año, de a
+              pocos, cada tarde. Pasa el mouse por un mes para ver el detalle; el estado de presentación (el punto) sale de Cumplimiento ›
+              SIRE y se ve aunque la empresa no tenga credenciales.
             </p>
           </>
         )}

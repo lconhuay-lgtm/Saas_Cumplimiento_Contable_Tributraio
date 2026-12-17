@@ -501,6 +501,8 @@ export const api = {
   resumenSire: (empresaId, anio) => apiFetch(`/sire/empresas/${empresaId}/resumen${anio ? `?anio=${anio}` : ""}`),
   registroSire: (empresaId, periodo, libro) =>
     apiFetch(`/sire/empresas/${empresaId}/registro?periodo=${periodo}&libro=${libro}`),
+  /** "Leer ahora" (fase B): lo reciente y hasta 3 meses sin leer; el resto lo completa la tarde. */
+  leerSireAhora: (empresaId) => apiFetch(`/sire/empresas/${empresaId}/leer`, { method: "POST" }),
   buscarSire: (empresaId, anio, q) =>
     apiFetch(`/sire/empresas/${empresaId}/buscar?anio=${anio}&q=${encodeURIComponent(q)}`),
   /** El registro en Excel: { periodo } o { anio }, libro opcional (RVIE o RCE). */

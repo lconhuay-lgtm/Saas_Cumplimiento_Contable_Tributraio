@@ -754,6 +754,57 @@ def encolar_sire_solo(hoy: date | None = None) -> dict:
         db.close()
 
 
+# --- "Leer ahora" del modulo SIRE (PLAN_MODULO_SIRE.md, fase B) ---
+# A pedido de una persona, sin esperar a la tarde: lo reciente (como encolar_sire_solo)
+# y, si cabe, los meses mas recientes que todavia no se leyeron. Como mucho 3 meses
+# (~9 minutos de un robot con el turno del SIRE): el resto lo completa la historia de
+# cada tarde, para no ocupar los 2 robots que tambien hacen el buzon.
+MESES_LECTURA_AHORA = 3
+
+
+def meses_para_leer_ahora(db, empresa: Empresa, hoy: date | None = None) -> list[str]:
+    """Los meses ("AAAA-MM", ordenados) que lee "Leer ahora"."""
+    hoy = hoy or hoy_peru()
+    actual = hoy.strftime("%Y-%m")
+    reciente = sumar_meses(actual, -1) if hoy.day <= DIA_LIMITE_MES_ANTERIOR else actual
+    inicio = desde_periodo(empresa, reciente)
+    meses = [m for m in (reciente, actual) if m >= inicio]
+    if not meses:
+        return []
+    historia = desde_periodo(empresa, sumar_meses(actual, -MESES_HISTORIA_SIRE))
+    faltan = [m for m in meses_sin_sire(db, empresa.id, historia, actual) if m not in meses] if historia <= actual else []
+    while len(meses) < MESES_LECTURA_AHORA and faltan:
+        meses.append(faltan.pop())  # el mas reciente primero
+    return sorted(set(meses))
+
+
+def tramos(meses: list[str]) -> list[tuple[str, str]]:
+    """Meses ordenados -> tramos seguidos [(desde, hasta)]."""
+    salida: list[list[str]] = []
+    for m in meses:
+        if salida and sumar_meses(salida[-1][1], 1) == m:
+            salida[-1][1] = m
+        else:
+            salida.append([m, m])
+    return [(d, h) for d, h in salida]
+
+
+def leer_sire_ahora(db, empresa: Empresa, usuario_id: str | None, hoy: date | None = None) -> list[str]:
+    """
+    Crea y encola la lectura del SIRE de "Leer ahora". Devuelve los meses. Commitea.
+    Un trabajo por tramo seguido: ejecutar_lecturas_liquidacion toma una lectura por fuente.
+    """
+    meses = meses_para_leer_ahora(db, empresa, hoy)
+    por_tramo = [
+        crear_lecturas(db, empresa.id, usuario_id, hasta, ["sire"], rangos={"sire": (desde, hasta)})
+        for desde, hasta in tramos(meses)
+    ]
+    db.commit()
+    for lecturas in por_tramo:
+        encolar_lecturas(lecturas)
+    return meses
+
+
 def _ahora_utc() -> datetime:
     return datetime.now(timezone.utc)
 
