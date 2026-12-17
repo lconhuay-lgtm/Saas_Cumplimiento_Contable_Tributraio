@@ -25,7 +25,8 @@ const ESTADO = {
 };
 
 // Primero lo que afecta el credito fiscal; la bancarizacion (recordatorio) al final.
-const ORDEN_TIPOS = ["H1", "H8", "H9", "H10", "H4", "H7", "H5"];
+// H2 / H3 (fase D): propuesta de SUNAT vs registrado y credito por anotar.
+const ORDEN_TIPOS = ["H1", "H8", "H2", "H3", "H9", "H10", "H4", "H7", "H5"];
 
 const FILTROS = [
   { id: "abiertos", texto: "Por revisar" },
@@ -108,7 +109,9 @@ export default function Hallazgos({ empresaId, anio, onIrAlMes, onError, onVerPd
         <span>
           Reglas por validar con el contador: boletas desde S/ {CANTIDAD.format(r.boleta_identificar_desde)}, bancarización desde
           S/ {CANTIDAD.format(r.bancarizacion_soles)} o US$ {CANTIDAD.format(r.bancarizacion_dolares)}, diferencias con el 0621
-          desde S/ {CANTIDAD.format(r.tolerancia_declarado)}.
+          desde S/ {CANTIDAD.format(r.tolerancia_declarado)}, crédito fiscal anotable hasta {r.plazo_credito_meses} meses
+          después de la emisión (gravedad alta con {r.aviso_credito_meses} o menos por delante), diferencias con la propuesta
+          desde S/ {CANTIDAD.format(r.tolerancia_propuesta)}.
           El estado en SUNAT de cada comprobante sale del módulo Comprobantes
           {datos.archivos_visibles ? "." : " y necesita la Clave SOL validada: sin ella no se revisan los anulados."}
         </span>

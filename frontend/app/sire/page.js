@@ -2,7 +2,7 @@
 import { Suspense, useEffect, useMemo, useState } from "react";
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
-import { AlertOctagon, AlertTriangle, BookOpen, Loader2, LogIn, Search } from "lucide-react";
+import { AlertOctagon, AlertTriangle, Ban, BookOpen, Loader2, LogIn, Search } from "lucide-react";
 import Sidebar from "../../components/Sidebar";
 import FiltroDigitoRuc, { coincideDigitoRuc } from "../cumplimiento/FiltroDigitoRuc";
 import { api, getToken } from "../../lib/api";
@@ -29,6 +29,8 @@ const FILTROS = [
   { id: "vencidos", texto: "Con meses vencidos" },
   { id: "hallazgos", texto: "Con hallazgos" },
   { id: "sin_lectura", texto: "Sin credenciales" },
+  { id: "sugerir", texto: "SUNAT no las lista en el SIRE" },
+  { id: "sin_sire", texto: "No llevan SIRE" },
 ];
 
 /** La cifra de un mes segun la vista: null si no hay registro de ese mes. */
@@ -77,6 +79,7 @@ function filtrar(e, filtro) {
   if (filtro === "vencidos") return mesesVencidos(e) > 0;
   if (filtro === "incompletas") return incompleta(e);
   if (filtro === "hallazgos") return (e.hallazgos?.abiertos || 0) > 0;
+  if (filtro === "sugerir") return !!e.sugerir_sin_sire;
   return grupo(e) === filtro;
 }
 
@@ -122,7 +125,7 @@ function PanelSire() {
   const actual = mesActual();
   const config = VISTAS.find((v) => v.id === vista);
 
-  const base = useMemo(() => {
+  const filtradas = useMemo(() => {
     const q = busqueda.trim().toLowerCase();
     return (datos?.empresas || []).filter(
       (e) =>
@@ -131,21 +134,25 @@ function PanelSire() {
         (!q || `${e.razon_social} ${e.ruc}`.toLowerCase().includes(q)),
     );
   }, [datos, busqueda, responsable, digitos]);
+  // Las que el estudio marco como que no llevan SIRE no cuentan en nada: solo se ven con su filtro.
+  const base = useMemo(() => filtradas.filter((e) => !e.sin_sire), [filtradas]);
+  const sinSire = useMemo(() => filtradas.filter((e) => e.sin_sire), [filtradas]);
 
   const cuentas = useMemo(() => {
-    const c = { todas: base.length, con_datos: 0, incompletas: 0, vencidos: 0, hallazgos: 0, sin_lectura: 0 };
+    const c = { todas: base.length, con_datos: 0, incompletas: 0, vencidos: 0, hallazgos: 0, sin_lectura: 0, sugerir: 0, sin_sire: sinSire.length };
     base.forEach((e) => {
       c[grupo(e)] += 1;
       if (incompleta(e)) c.incompletas += 1;
       if (mesesVencidos(e)) c.vencidos += 1;
       if (e.hallazgos?.abiertos) c.hallazgos += 1;
+      if (e.sugerir_sin_sire) c.sugerir += 1;
     });
     return c;
-  }, [base]);
+  }, [base, sinSire]);
 
   const visibles = useMemo(
-    () => base.filter((e) => filtrar(e, filtro)),
-    [base, filtro],
+    () => (filtro === "sin_sire" ? sinSire : base.filter((e) => filtrar(e, filtro))),
+    [base, sinSire, filtro],
   );
 
   const totales = useMemo(() => {
@@ -269,7 +276,7 @@ function PanelSire() {
                 <span className="min-w-0 flex-1">
                   {cuentas.sin_lectura === 1 ? "1 empresa no tiene" : `${CANTIDAD.format(cuentas.sin_lectura)} empresas no tienen`} credenciales de la
                   API del SIRE que funcionen: de ellas solo se ve el estado de presentación. El responsable de cada una las carga desde su
-                  pantalla de SIRE.
+                  pantalla de SIRE; si alguna no lleva SIRE (Nuevo RUS, por ejemplo), la marca ahí mismo y sale de esta lista.
                 </span>
                 <Link href="/liquidacion/guia" target="_blank" className="inline-flex items-center gap-1 font-semibold text-amber-900 underline">
                   <BookOpen size={14} /> Guía para generarlas (imprimible)
@@ -363,7 +370,22 @@ function PanelSire() {
                               </div>
                             )
                           )}
-                          {e.lectura !== "lee" && (
+                          {e.sin_sire ? (
+                            <div
+                              className="mt-0.5 inline-flex items-center gap-1 rounded-full bg-slate-100 px-2 py-0.5 text-[11px] font-semibold text-slate-600"
+                              title={`${e.sin_sire.motivo}${e.sin_sire.por ? ` · marcó ${e.sin_sire.por}` : ""}`}
+                            >
+                              <Ban size={11} /> No lleva SIRE: {e.sin_sire.motivo}
+                            </div>
+                          ) : e.sugerir_sin_sire ? (
+                            <div
+                              className="mr-1 mt-0.5 inline-flex items-center gap-1 rounded-full bg-sky-50 px-2 py-0.5 text-[11px] font-semibold text-sky-700"
+                              title="El robot de Cumplimiento › SIRE consultó con la clave SOL y SUNAT no le lista ningún periodo. Ábrela para marcar que no lleva SIRE."
+                            >
+                              SUNAT no la lista en el SIRE
+                            </div>
+                          ) : null}
+                          {!e.sin_sire && e.lectura !== "lee" && (
                             <div
                               className={`mt-0.5 inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-semibold ${estilo.chip}`}
                               title={[estilo.ayuda, e.lectura_detalle].filter(Boolean).join(" ")}
@@ -419,7 +441,7 @@ function PanelSire() {
                   {!visibles.length && (
                     <tr>
                       <td colSpan={14} className="px-4 py-6 text-center text-sm text-slate-500">
-                        {base.length ? "Ninguna empresa en ese filtro." : "No hay empresas para mostrar."}
+                        {filtradas.length ? "Ninguna empresa en ese filtro." : "No hay empresas para mostrar."}
                       </td>
                     </tr>
                   )}

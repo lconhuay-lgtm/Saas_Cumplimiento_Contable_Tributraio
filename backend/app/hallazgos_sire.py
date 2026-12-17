@@ -5,6 +5,11 @@ estos mismos datos de forma automatica (esquelas, cartas inductivas); aqui se
 hace antes, para que el responsable lo corrija o lo justifique.
 
   H1  comprobante de baja o anulado en SUNAT anotado en el registro
+  H2  propuesta vs registrado (fase D, app/versiones_sire.py): lo que la empresa
+      excluyo de la propuesta de SUNAT, lo que agrego sin que SUNAT lo tenga y
+      lo que registro con otro monto
+  H3  compra con IGV de la propuesta que no se anoto y todavia esta en plazo
+      para tomar el credito (12 meses)
   H4  boleta de venta de mas de S/ 700 sin el documento del comprador
   H5  compra de S/ 2,000 (o US$ 500) o mas: verificar que se pago por banco
   H7  nota de credito o debito sin el comprobante que modifica, o que no esta
@@ -34,6 +39,7 @@ from app.models import (
     Empresa, LiquidacionComprobante, LiquidacionDeclaracion, LiquidacionRetencionPercepcion, SireHallazgo,
 )
 from app.registro_sire import _comprobantes_de, _declarado, _r, base_de, cifras_por_mes, filas_vigentes, igv_de, tipo_cambio
+from app.versiones_sire import _campo, _sin_ceros, comparaciones, meses_entre, periodo_mas
 
 logger = logging.getLogger(__name__)
 
@@ -42,6 +48,9 @@ REGLAS = {
     "bancarizacion_soles": 2000.0,  # H5: Ley 28194
     "bancarizacion_dolares": 500.0,
     "tolerancia_declarado": 10.0,  # H10: diferencias menores no se muestran (como la conciliacion de la Liquidacion)
+    "plazo_credito_meses": 12,  # H3: meses desde el mes siguiente a la emision para anotar la compra (Ley 29215)
+    "aviso_credito_meses": 3,  # H3: con esto o menos por delante, gravedad alta
+    "tolerancia_propuesta": 1.0,  # H2: diferencias de IGV o total menores no cuentan
 }
 
 TIPOS = {
@@ -49,6 +58,18 @@ TIPOS = {
         "titulo": "Comprobante de baja o anulado en SUNAT",
         "explicacion": "Está anotado en el registro, pero SUNAT lo tiene de baja o anulado. En compras, su IGV no "
                        "da crédito fiscal ni el gasto tiene sustento; en ventas, se estaría declarando una venta que no existe.",
+    },
+    "H2": {
+        "titulo": "Propuesta de SUNAT distinta de lo registrado",
+        "explicacion": "Compara lo que SUNAT propuso con lo que la empresa registró al presentar. Una venta de la "
+                       "propuesta que no está en el registro es lo primero que SUNAT pregunta; una compra agregada que "
+                       "SUNAT no tiene necesita el comprobante físico, la DAM o el de contingencia; y un monto distinto "
+                       "debe tener su explicación.",
+    },
+    "H3": {
+        "titulo": "Crédito fiscal por anotar",
+        "explicacion": "Compra con IGV que SUNAT propuso y la empresa no anotó en ningún mes. Todavía se puede anotar "
+                       "dentro del plazo para usar el crédito; pasado el plazo, se pierde.",
     },
     "H4": {
         "titulo": "Boleta de más de S/ 700 sin documento del comprador",
@@ -87,18 +108,6 @@ DOCS_VACIOS = {"", "-", "0"}
 
 
 # ---------------------------------------------------------------- ayudas
-
-def _campo(datos: dict | None, *partes: str) -> str:
-    """El primer valor no vacio de una columna del SIRE cuyo nombre (normalizado) contiene todas las partes."""
-    for clave, valor in (datos or {}).items():
-        if all(p in clave for p in partes) and str(valor or "").strip():
-            return str(valor).strip()
-    return ""
-
-
-def _sin_ceros(numero: str) -> str:
-    return (numero or "").strip().lstrip("0") or "0"
-
 
 def _doc_vacio(doc: str) -> bool:
     doc = (doc or "").strip()
@@ -173,6 +182,89 @@ def _h1(cpe: dict, filas: list[LiquidacionComprobante]) -> list[dict]:
             + (" y su IGV entra al crédito fiscal" if compras and igv_de(f) else ""),
             libro=f.libro, fila=f, detalle={"estado_sunat": c.estado_sunat},
         ))
+    return salida
+
+
+def _quien(f: LiquidacionComprobante) -> str:
+    return f.nombre_contraparte or f.doc_contraparte or "sin nombre"
+
+
+def _texto_mes(periodo: str) -> str:
+    return f"{periodo[5:]}/{periodo[:4]}"
+
+
+def _h2_h3(db: Session, empresa: Empresa, anio: int, hoy: date) -> list[dict]:
+    comparadas = [c for c in comparaciones(db, empresa.id, f"{anio}-01", f"{anio}-12") if c["comparable"]]
+    excluidos = [p for c in comparadas for p in c["excluidos"]]
+    # Los que SUNAT tiene de baja o anulados estan bien fuera del registro (mismo cruce que H1).
+    cpe = _comprobantes_de(db, empresa.ruc, excluidos) if empresa.clave_sol_validada_en and excluidos else {}
+    tolerancia = REGLAS["tolerancia_propuesta"]
+    mes_actual = hoy.strftime("%Y-%m")
+    salida = []
+    for c in comparadas:
+        libro, periodo = c["libro"], c["periodo"]
+        for p in c["excluidos"]:
+            estado = cpe.get(p.id)
+            if estado is not None and estado.estado_sunat in ("1", "2"):
+                continue
+            igv = igv_de(p)
+            clave = f"excluido:{p.doc_contraparte if libro == 'RCE' else ''}-{p.tipo_comprobante}-{p.serie}-{_sin_ceros(p.numero)}"
+            if libro == "RVIE":
+                salida.append(_hallazgo(
+                    "H2", periodo, "alta" if (p.total or igv) else "baja", igv or (p.total or 0),
+                    f"Venta {_texto_cp(p)} a {_quien(p)} por S/ {p.total or 0:,.2f} está en la propuesta de SUNAT "
+                    "pero no en el registro presentado",
+                    libro=libro, fila=p, clave=clave, detalle={"motivo": "excluido"},
+                ))
+                continue
+            if igv <= tolerancia:
+                continue  # compra sin IGV fuera del registro: no hay credito en juego
+            emision = p.fecha_emision.strftime("%Y-%m") if p.fecha_emision else periodo
+            ultimo = periodo_mas(emision, REGLAS["plazo_credito_meses"])
+            quedan = meses_entre(mes_actual, ultimo)
+            if quedan >= 0:
+                salida.append(_hallazgo(
+                    "H3", periodo, "alta" if quedan <= REGLAS["aviso_credito_meses"] else "media", igv,
+                    f"{_texto_cp(p)} de {_quien(p)} con IGV de S/ {igv:,.2f} no se anotó: se puede anotar hasta el "
+                    f"periodo {_texto_mes(ultimo)}",
+                    libro=libro, fila=p, clave=clave,
+                    detalle={"motivo": "por_anotar", "ultimo_periodo": ultimo, "meses_restantes": quedan},
+                ))
+            else:
+                salida.append(_hallazgo(
+                    "H2", periodo, "baja", igv,
+                    f"{_texto_cp(p)} de {_quien(p)} con IGV de S/ {igv:,.2f} no se anotó y el plazo venció en "
+                    f"{_texto_mes(ultimo)}: el crédito ya no se puede usar",
+                    libro=libro, fila=p, clave=clave, detalle={"motivo": "plazo_vencido", "ultimo_periodo": ultimo},
+                ))
+        for r in c["agregados"]:
+            igv = igv_de(r)
+            compras = libro == "RCE"
+            gravedad = "media" if compras and igv > tolerancia and not (r.tipo_comprobante or "").startswith("5") else "baja"
+            salida.append(_hallazgo(
+                "H2", periodo, gravedad, igv,
+                f"{_texto_cp(r)}{' de ' + _quien(r) if compras else ''} está en el registro pero no en la propuesta de "
+                "SUNAT: " + ("verificar que se tiene el comprobante físico, la DAM o el de contingencia" if compras
+                             else "comprobante que SUNAT no tiene como electrónico"),
+                libro=libro, fila=r,
+                clave=f"agregado:{r.doc_contraparte if compras else ''}-{r.tipo_comprobante}-{r.serie}-{_sin_ceros(r.numero)}",
+                detalle={"motivo": "agregado"},
+            ))
+        for p, r in c["distintos"]:
+            d_igv, d_total = igv_de(r) - igv_de(p), (r.total or 0) - (p.total or 0)
+            if libro == "RCE":
+                gravedad = "media" if d_igv > tolerancia else "baja"  # mas credito del que SUNAT conoce
+            else:
+                gravedad = "alta" if d_igv < -tolerancia or d_total < -tolerancia else "baja"  # menos venta
+            salida.append(_hallazgo(
+                "H2", periodo, gravedad, d_igv or d_total,
+                f"{_texto_cp(r)}{' de ' + _quien(r) if libro == 'RCE' else ''} registrado con "
+                + (f"IGV S/ {igv_de(r):,.2f} y SUNAT propuso S/ {igv_de(p):,.2f}" if abs(d_igv) > tolerancia
+                   else f"total S/ {r.total or 0:,.2f} y SUNAT propuso S/ {p.total or 0:,.2f}"),
+                libro=libro, fila=r,
+                clave=f"distinto:{r.doc_contraparte if libro == 'RCE' else ''}-{r.tipo_comprobante}-{r.serie}-{_sin_ceros(r.numero)}",
+                detalle={"motivo": "distinto", "propuesta": _comprobante(p)},
+            ))
     return salida
 
 
@@ -380,7 +472,7 @@ def _h10(db: Session, empresa: Empresa, anio: int) -> list[dict]:
 
 # ---------------------------------------------------------------- calculo y guardado
 
-def calcular(db: Session, empresa: Empresa, anio: int) -> list[dict]:
+def calcular(db: Session, empresa: Empresa, anio: int, hoy: date | None = None) -> list[dict]:
     desde, hasta = f"{anio}-01", f"{anio}-12"
     ventas = filas_vigentes(db, empresa.id, "RVIE", desde, hasta)
     compras = filas_vigentes(db, empresa.id, "RCE", desde, hasta)
@@ -390,6 +482,7 @@ def calcular(db: Session, empresa: Empresa, anio: int) -> list[dict]:
     hallazgos = (
         _h1(cpe, ventas + compras) + _h4(ventas) + _h5(cpe, compras) + _h7(ventas, compras)
         + _h8(ventas, compras) + _h9(db, empresa, anio, compras) + _h10(db, empresa, anio)
+        + _h2_h3(db, empresa, anio, hoy or hoy_peru())
     )
     unicos = {}
     for h in hallazgos:

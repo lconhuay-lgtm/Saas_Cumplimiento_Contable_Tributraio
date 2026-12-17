@@ -1586,7 +1586,9 @@ class CpeComprobanteItem(BaseModel):
     doc_contraparte: str
     nombre_contraparte: str
     moneda: str
-    total: float
+    total: float  # en soles si viene del SIRE
+    tipo_cambio: float | None = None
+    total_moneda: float | None = None  # en la moneda del comprobante (dolares), app/moneda.py
     origen: str  # sire | lc
     estado_sunat: str  # 0 activo, 1 baja, 2 anulado o revertido
     estado_consulta: str

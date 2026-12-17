@@ -178,10 +178,12 @@ def test_lectura_con_preliminar_y_liquidaciones_de_compra(client, db_session, mo
         "liquidaciones_compra": ("completado", None), "sire": ("completado", None)}
     assert sol == [(date(2026, 10, 1), date(2026, 10, 31))]
     # Presentado: primero el preliminar; sin preliminar (agosto), la propuesta. No presentado: solo la propuesta.
+    # Presentado con preliminar (setiembre): tambien la propuesta, para compararlas (modulo SIRE, fase D).
     assert pedidos == [
         ("preliminar", "RVIE", "2026-08"), ("propuesta", "RVIE", "2026-08"),
         ("preliminar", "RCE", "2026-08"), ("propuesta", "RCE", "2026-08"),
-        ("preliminar", "RVIE", "2026-09"), ("preliminar", "RCE", "2026-09"),
+        ("preliminar", "RVIE", "2026-09"), ("propuesta", "RVIE", "2026-09"),
+        ("preliminar", "RCE", "2026-09"), ("propuesta", "RCE", "2026-09"),
         ("propuesta", "RVIE", "2026-10"), ("propuesta", "RCE", "2026-10"),
     ]
     (lc,) = db_session.query(LiquidacionComprobante).filter(LiquidacionComprobante.fuente == "lc").all()

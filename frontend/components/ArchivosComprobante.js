@@ -153,7 +153,9 @@ export function VisorPdf({ empresaId, lista, actual, onCambiar, onCerrar }) {
             <div className="truncate text-xs text-slate-500">
               {actual.nombre_contraparte || "Sin nombre"} · {actual.doc_contraparte} ·{" "}
               <span className="font-semibold text-ink">
-                {actual.moneda && actual.moneda !== "PEN" ? `${actual.moneda} ` : ""}{monto(actual.total)}
+                {/* Del SIRE el total esta en soles: el importe en dolares va aparte (total_moneda). */}
+                {actual.origen === "lc" && actual.moneda && actual.moneda !== "PEN" ? `${actual.moneda} ` : ""}{monto(actual.total)}
+                {actual.total_moneda != null && ` (${actual.moneda === "USD" ? "US$" : actual.moneda} ${monto(actual.total_moneda)})`}
               </span>
             </div>
           </div>

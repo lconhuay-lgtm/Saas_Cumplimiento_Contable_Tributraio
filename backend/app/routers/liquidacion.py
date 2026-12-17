@@ -32,6 +32,7 @@ from app.acceso import es_admin, filtrar_empresas_visibles, obtener_empresa_visi
 from app.cartera import puede_trabajar
 from app.inicio_actividades import desde_periodo
 from app.calculo_liquidacion import ACCION_VENTAS_ESCRITAS, calcular_periodo, serie_diaria
+from app.moneda import extranjera, importe_en_moneda, tipo_cambio_sire
 from app.comprobantes_vigentes import (
     FUENTE_LC, filtro_vigentes, fuente_del_periodo, lc_fuera_del_preliminar, periodos_con_preliminar,
 )
@@ -689,6 +690,14 @@ def actualizar_panel(
 # --- Fase 5: revision de compras y credito fiscal (app/credito_compras.py) ---
 
 
+def _en_moneda(c: LiquidacionComprobante) -> dict:
+    """Tipo de cambio e importe en dolares de una compra del SIRE (app/moneda.py); las LC ya vienen en su moneda."""
+    if c.fuente == FUENTE_LC:
+        return {"tipo_cambio": None, "total_moneda": None}
+    tc = tipo_cambio_sire(c.datos)
+    return {"tipo_cambio": tc if extranjera(c.moneda) else None, "total_moneda": importe_en_moneda(c.moneda, c.total, tc)}
+
+
 def _lc_fuera(c: LiquidacionComprobante) -> dict:
     """Una liquidacion de compra emitida que no esta en el preliminar de su mes (alerta)."""
     return {
@@ -928,6 +937,7 @@ def ver_compras_del_anio(
                 "base_gravada": round((c.base_gravada or 0) + (c.base_dgng or 0), 2),
                 "igv": round((c.igv or 0) + (c.igv_dgng or 0), 2), "no_gravado": round(c.no_gravado or 0, 2),
                 "total": round(c.total or 0, 2), "moneda": c.moneda or "PEN",
+                **_en_moneda(c),
             }
             for c in compras
         ],

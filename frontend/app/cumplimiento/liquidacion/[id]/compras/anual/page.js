@@ -4,6 +4,7 @@ import Link from "next/link";
 import { useParams, useRouter, useSearchParams } from "next/navigation";
 import { AlertTriangle, ArrowLeft, ChevronRight, Download, Loader2, RefreshCw } from "lucide-react";
 import Sidebar from "../../../../../../components/Sidebar";
+import EnDolares from "../../../../../../components/EnDolares";
 import { api, getToken } from "../../../../../../lib/api";
 import { hoyPeruIso } from "../../../../../../lib/fechas";
 import { textoPeriodo } from "../../../../../../lib/liquidacion";
@@ -338,7 +339,10 @@ function ComprasDelAnio() {
                       <td className="whitespace-nowrap px-4 py-2.5 text-right tabular-nums">{soles(f.base_gravada)}</td>
                       <td className="whitespace-nowrap px-4 py-2.5 text-right tabular-nums">{soles(f.igv)}</td>
                       <td className="whitespace-nowrap px-4 py-2.5 text-right tabular-nums">{soles(f.no_gravado)}</td>
-                      <td className="whitespace-nowrap px-4 py-2.5 text-right font-semibold tabular-nums text-ink">{soles(f.total)}</td>
+                      <td className="whitespace-nowrap px-4 py-2.5 text-right font-semibold tabular-nums text-ink">
+                        {soles(f.total)}
+                        <EnDolares moneda={f.fuente === "lc" ? "PEN" : f.moneda} totalMoneda={f.total_moneda} tipoCambio={f.tipo_cambio} />
+                      </td>
                     </tr>
                   ))}
                   {!visibles.length && (

@@ -30,8 +30,9 @@ from app.hora_peru import hoy_peru
 from app.inicio_actividades import desde_periodo
 from app.jobs_liquidacion import VIDA_MAXIMA_LECTURA
 from app.lectura_sire import lee_sire
+from app.moneda import importe_en_moneda, tipo_cambio_sire
 from app.models import (
-    CpeComprobante, CronogramaVencimiento, Empresa, LiquidacionComprobante, LiquidacionDeclaracion,
+    ConsultaSireJob, CpeComprobante, CronogramaVencimiento, Empresa, LiquidacionComprobante, LiquidacionDeclaracion,
     LiquidacionEmpresa, LiquidacionLectura, SireEstadoPeriodo,
 )
 
@@ -71,12 +72,7 @@ def igv_de(f: LiquidacionComprobante) -> float:
 
 
 def tipo_cambio(f: LiquidacionComprobante) -> float | None:
-    datos = f.datos or {}
-    for clave in ("tipo cambio", "tipo de cambio", "tc"):
-        if datos.get(clave):
-            valor = _num(datos[clave])
-            return valor or None
-    return None
+    return tipo_cambio_sire(f.datos)
 
 
 # ---------------------------------------------------------------- cifras del mes (todas las empresas)
@@ -154,6 +150,22 @@ def presentacion(db: Session, empresas: list[Empresa], anio: int, hoy: date | No
         item = salida[f.empresa_id].setdefault(f.periodo, {"rvie": None, "rce": None, "vence_el": vence})
         item[f.libro.lower()] = situacion
     return salida
+
+
+def sin_periodos_en_sunat(db: Session, empresa_ids: list[str]) -> set[str]:
+    """
+    Empresas a las que el robot de Cumplimiento > SIRE ya consulto (con la clave SOL) y SUNAT no les
+    lista ningun periodo: no estan obligadas al SIRE. Solo se sugiere marcarlas "no lleva SIRE".
+    """
+    if not empresa_ids:
+        return set()
+    consultadas = {eid for (eid,) in db.query(ConsultaSireJob.empresa_id).filter(
+        ConsultaSireJob.empresa_id.in_(empresa_ids), ConsultaSireJob.estado == "completado",
+    ).distinct()}
+    con_periodos = {eid for (eid,) in db.query(SireEstadoPeriodo.empresa_id).filter(
+        SireEstadoPeriodo.empresa_id.in_(empresa_ids),
+    ).distinct()}
+    return consultadas - con_periodos
 
 
 def ultima_lectura(db: Session, empresa_ids: list[str]) -> dict:
@@ -277,7 +289,9 @@ def _comprobante(c: CpeComprobante | None) -> dict | None:
     return {
         "id": c.id, "ruc_emisor": c.ruc_emisor, "tipo": c.tipo, "serie": c.serie, "numero": c.numero,
         "fecha_emision": c.fecha_emision, "doc_contraparte": c.doc_contraparte, "nombre_contraparte": c.nombre_contraparte,
-        "moneda": c.moneda, "total": c.total, "estado_consulta": c.estado_consulta, "estado_sunat": c.estado_sunat,
+        "moneda": c.moneda, "total": c.total, "tipo_cambio": c.tipo_cambio,
+        "total_moneda": importe_en_moneda(c.moneda, c.total, c.tipo_cambio),
+        "estado_consulta": c.estado_consulta, "estado_sunat": c.estado_sunat,
         "archivos": [
             {"tipo": a.tipo, "estado": estado_a_mostrar(c, a), "reporte": a.estado == "ok" and es_reporte(a), "nombre": a.nombre}
             for a in c.archivos
@@ -293,7 +307,9 @@ def fila(f: LiquidacionComprobante, comprobante: CpeComprobante | None = None) -
         "tipo_doc": str(datos.get("tipo doc identidad") or ""), "doc_contraparte": f.doc_contraparte,
         "nombre_contraparte": f.nombre_contraparte,
         "base": _r(base_de(f)), "igv": _r(igv_de(f)), "no_gravado": _r(f.no_gravado), "exportacion": _r(f.exportacion),
-        "total": _r(f.total), "moneda": f.moneda, "tipo_cambio": tipo_cambio(f), "detraccion": f.detraccion, "dam": f.dam,
+        "total": _r(f.total), "moneda": f.moneda, "tipo_cambio": tipo_cambio(f),
+        "total_moneda": importe_en_moneda(f.moneda, f.total, tipo_cambio(f)) if f.fuente != FUENTE_LC else None,
+        "detraccion": f.detraccion, "dam": f.dam,
         "comprobante": _comprobante(comprobante),
     }
 
@@ -480,6 +496,11 @@ def resumen_anual(db: Session, empresa: Empresa, anio: int) -> dict:
 
 # ---------------------------------------------------------------- Excel
 
+def _total_moneda(f: LiquidacionComprobante) -> float | None:
+    """Total en la moneda del comprobante (dolares); los montos del SIRE estan en soles (app/moneda.py)."""
+    return importe_en_moneda(f.moneda, f.total, tipo_cambio(f)) if f.fuente != FUENTE_LC else None
+
+
 COLUMNAS = {
     "RVIE": [
         ("Periodo", lambda f: f.periodo, 9), ("CAR SUNAT", lambda f: f.car_sunat, 28),
@@ -494,6 +515,7 @@ COLUMNAS = {
         ("Inafecto", lambda f: _num((f.datos or {}).get("mto inafecto")), 12),
         ("Valor facturado exportación", lambda f: f.exportacion, 14), ("Total CP", lambda f: f.total, 14),
         ("Moneda", lambda f: f.moneda, 7), ("Tipo de cambio", tipo_cambio, 9),
+        ("Total en moneda", _total_moneda, 14),
         ("Origen", lambda f: ORIGEN.get(f.fuente, f.fuente), 24),
     ],
     "RCE": [
@@ -507,6 +529,7 @@ COLUMNAS = {
         ("BI gravado DGNG", lambda f: f.base_dgng, 14), ("IGV / IPM DGNG", lambda f: f.igv_dgng, 13),
         ("Valor adq. no gravadas", lambda f: f.no_gravado, 14), ("Total CP", lambda f: f.total, 14),
         ("Moneda", lambda f: f.moneda, 7), ("Tipo de cambio", tipo_cambio, 9),
+        ("Total en moneda", _total_moneda, 14),
         ("Detracción", lambda f: f.detraccion, 14), ("DAM o DSI", lambda f: f.dam, 16),
         ("Origen", lambda f: ORIGEN.get(f.fuente, f.fuente), 24),
     ],
@@ -540,7 +563,7 @@ def excel_registro(db: Session, empresa: Empresa, libros: tuple[str, ...], desde
         for r, f in enumerate(filas, start=5):
             for i, (titulo, valor, _) in enumerate(columnas, start=1):
                 celda = ws.cell(row=r, column=i, value=valor(f))
-                if titulo in COLUMNAS_SUMA or titulo == "Tipo de cambio":
+                if titulo in COLUMNAS_SUMA or titulo in ("Tipo de cambio", "Total en moneda"):
                     celda.number_format = "#,##0.00" if titulo != "Tipo de cambio" else "0.000"
                 elif titulo == "Fecha de emisión":
                     celda.number_format = "DD/MM/YYYY"

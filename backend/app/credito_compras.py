@@ -31,6 +31,7 @@ from sqlalchemy import or_
 from sqlalchemy.orm import Session
 
 from app.comprobantes_vigentes import filtro_vigentes
+from app.moneda import extranjera, importe_en_moneda, tipo_cambio_sire
 from app.detracciones_spot import (
     TOLERANCIA_SOLES, descripcion, habiles_hasta, monto_minimo, plazo_deposito, tasa,
 )
@@ -149,6 +150,9 @@ class RevisionCompras:
             "car": compra.car_sunat, "periodo": periodo, "fecha_emision": compra.fecha_emision, "fuente": compra.fuente,
             "tipo_comprobante": compra.tipo_comprobante, "serie": compra.serie, "numero": compra.numero,
             "ruc": ruc, "proveedor": html.unescape(compra.nombre_contraparte or ""), "total": round(compra.total or 0, 2), "igv": round(igv, 2),
+            "moneda": compra.moneda or "PEN",
+            "tipo_cambio": tipo_cambio_sire(compra.datos) if extranjera(compra.moneda) and compra.fuente != "lc" else None,
+            "total_moneda": importe_en_moneda(compra.moneda, compra.total, tipo_cambio_sire(compra.datos)) if compra.fuente != "lc" else None,
             "marca_sire": bool((compra.detraccion or "").strip()), "plazo": plazo, "codigo": None, "descripcion_codigo": "",
             "tasa": None, "esperado": None, "depositado": None,
             "depositos": [{"constancia": d.constancia, "fecha": d.fecha, "monto": d.monto} for d in depositos],

@@ -24,7 +24,7 @@ from app.database import SessionLocal
 from app.hora_peru import ZONA_PERU, hoy_peru
 from app.models import (
     CredencialSol, Empresa, LiquidacionComprobante, LiquidacionCuentaControl, LiquidacionDeclaracion,
-    LiquidacionEmpresa, LiquidacionLectura, LiquidacionRetencionPercepcion,
+    LiquidacionEmpresa, LiquidacionLectura, LiquidacionRetencionPercepcion, SireCambio, SireVersion,
 )
 from app.comprobantes_vigentes import FUENTE_LC, FUENTE_PRELIMINAR, FUENTE_PROPUESTA
 from app.datos_por_ruc import clave_en_pausa, copiar_filas, hermanas, registrar_ingreso, una_por_ruc
@@ -32,6 +32,9 @@ from app.inicio_actividades import desde_periodo
 from app.lectura_sire import condicion_lee_sire, condicion_solo_sire, es_solo_sire
 from app.liquidaciones_compra import normalizar_liquidacion_compra
 from app.rate_limit import adquirir_slot_global, liberar_slot_global
+from app.versiones_sire import (
+    anotar_cambios as anotar_cambios_sire, meses_por_completar, propuesta_por_leer, registrar_version,
+)
 from app.security import descifrar_clave_sol
 from app.sire_api import (
     ErrorApiSire, TicketPendiente, descargar_preliminar, descargar_propuesta, estados_periodos, obtener_token, presentado,
@@ -141,8 +144,13 @@ def aplicar_declaraciones(db, empresa_id: str, declaraciones: list[dict], ahora:
 
 def aplicar_comprobantes(
     db, empresa_id: str, libro: str, periodo: str, filas: list[dict], ahora: datetime, fuente: str = "propuesta",
+    anotar_cambios: bool = False,
 ) -> int:
-    """Reemplaza los comprobantes del libro y periodo por la lectura completa (por CAR SUNAT)."""
+    """
+    Reemplaza los comprobantes del libro y periodo por la lectura completa (por CAR SUNAT).
+    anotar_cambios: guarda en el historial lo que cambio desde la lectura anterior (mes presentado,
+    app/versiones_sire.py).
+    """
     base = db.query(LiquidacionComprobante).filter(
         LiquidacionComprobante.empresa_id == empresa_id,
         LiquidacionComprobante.libro == libro,
@@ -150,6 +158,11 @@ def aplicar_comprobantes(
     )
     cars = [f["car_sunat"][:40] for f in filas]
     existentes = {c.car_sunat: c for c in base.filter(LiquidacionComprobante.car_sunat.in_(cars or [""]))}
+    if anotar_cambios:
+        # Antes de tocar nada: lo guardado del periodo y lo de los CAR que llegan (pueden venir de otro mes).
+        antes = {c.car_sunat: c for c in base.filter(LiquidacionComprobante.periodo == periodo)}
+        antes.update(existentes)
+        anotar_cambios_sire(db, empresa_id, libro, periodo, fuente, antes, filas, ahora)
     for f, car in zip(filas, cars):
         fila = existentes.get(car)
         if fila is None:
@@ -261,7 +274,11 @@ def _tablas_de_la_fuente(fuente: str, desde: str | None, hasta: str | None) -> l
         "aduanas": [(R, [R.tipo == "percepcion", R.origen == "aduanas", *rango(R)])],
         "cuenta_control": [(K, rango(K))],
         "liquidaciones_compra": [(C, [C.fuente == FUENTE_LC, *rango(C)])],
-        "sire": [(C, [C.fuente.in_((FUENTE_PRELIMINAR, FUENTE_PROPUESTA)), *rango(C)])],
+        "sire": [
+            (C, [C.fuente.in_((FUENTE_PRELIMINAR, FUENTE_PROPUESTA)), *rango(C)]),
+            (SireVersion, rango(SireVersion)),
+            (SireCambio, rango(SireCambio)),
+        ],
     }.get(fuente, [])
 
 
@@ -389,7 +406,12 @@ def api_sire_del_ruc(db, empresa: Empresa, config: LiquidacionEmpresa | None, cr
 
 
 def tiene_api_sire(db, empresa: Empresa, config: LiquidacionEmpresa | None) -> bool:
-    """Si el SIRE de la empresa se puede leer: con su API o con la de la misma empresa en otro estudio."""
+    """
+    Si el SIRE de la empresa se puede leer: con su API o con la de la misma empresa en otro estudio.
+    Las marcadas como que no llevan SIRE (modulo SIRE) no se leen.
+    """
+    if empresa.sin_sire_en is not None:
+        return False
     if config is not None and config.api_client_id and config.api_secret_cifrado:
         return True
     for otra in hermanas(db, empresa):
@@ -557,7 +579,7 @@ def _empresas_con_sire(db) -> tuple[list[Empresa], set[str]]:
     empresas = (
         filtrar_activas_en_sunat(empresas_de_tenants_activos(db))
         .join(LiquidacionEmpresa, LiquidacionEmpresa.empresa_id == Empresa.id)
-        .filter(condicion_lee_sire())
+        .filter(condicion_lee_sire(), Empresa.sin_sire_en.is_(None))
         .order_by(Empresa.razon_social)
         .all()
     )
@@ -613,11 +635,14 @@ def encolar_liquidacion_automatica(hoy: date | None = None) -> dict:
 # La lista de comprobantes (app/cpe.py) sale del SIRE guardado, y la lectura de
 # cada madrugada solo trae el mes que se sigue. Cada tarde, de 6 p.m. a 9 p.m. de
 # Lima (antes del chequeo del buzon), se leen de a pocos los meses que faltan de
-# los 12 anteriores: unos 55 meses por tarde, un pedido al SIRE por minuto.
+# los 12 anteriores: unos 40 meses por tarde, un pedido al SIRE por minuto. Con lo
+# que sobra se completan los meses presentados sin propuesta o con la propuesta de
+# mas de 30 dias (fase D del modulo SIRE, app/versiones_sire.py): asi tambien se
+# releen los preliminares y queda el historial de cambios despues de presentado.
 MESES_HISTORIA_SIRE = 12
 MESES_POR_LECTURA_HISTORIA = 3
-# Un mes son 2 libros (y a veces el preliminar y la propuesta): 3 minutos con el turno del SIRE.
-MINUTOS_POR_MES_HISTORIA = 3
+# Un mes presentado son 2 libros, cada uno con el preliminar y la propuesta: 4 minutos con el turno del SIRE.
+MINUTOS_POR_MES_HISTORIA = 4
 MINUTOS_HISTORIA_SIRE = 170
 
 
@@ -676,7 +701,7 @@ def encolar_historia_sire(hoy: date | None = None) -> dict:
             if faltan:
                 candidatas.append((empresa, faltan))
         candidatas.sort(key=lambda c: (-len(c[1]), c[0].ruc))
-        minutos, encoladas, meses = 0, [], 0
+        minutos, encoladas, meses, ya = 0, [], 0, set()
         for empresa, faltan in candidatas:
             inicio, fin, n = tramo_de_historia(faltan)
             if minutos + n * MINUTOS_POR_MES_HISTORIA > MINUTOS_HISTORIA_SIRE:
@@ -686,14 +711,41 @@ def encolar_historia_sire(hoy: date | None = None) -> dict:
             encolar_lecturas(lecturas, espera=timedelta(minutes=minutos) if minutos else None)
             minutos += n * MINUTOS_POR_MES_HISTORIA
             meses += n
+            ya.add(empresa.id)
             encoladas.append(f"{empresa.ruc} {inicio}..{fin}")
         faltan_total = sum(len(f) for _, f in candidatas)
+
+        # Con lo que sobra: meses presentados sin la propuesta, o con la propuesta vieja (fase D).
+        por_completar = []
+        for empresa in empresas:
+            if (empresa.id in ya or empresa.id not in con_clave or clave_en_pausa(empresa)
+                    or not tiene_api_sire(db, empresa, db.get(LiquidacionEmpresa, empresa.id))
+                    or lecturas_en_curso(db, empresa.id, ahora)):
+                continue
+            desde_empresa = desde_periodo(empresa, desde)
+            completar = meses_por_completar(db, empresa.id, desde_empresa, hasta, ahora) if desde_empresa <= hasta else []
+            if completar:
+                por_completar.append((empresa, completar))
+        por_completar.sort(key=lambda c: (c[1][-1], len(c[1]), c[0].ruc), reverse=True)  # los meses recientes primero
+        completados = 0
+        for empresa, completar in por_completar:
+            inicio, fin, n = tramo_de_historia(completar)
+            if minutos + n * MINUTOS_POR_MES_HISTORIA > MINUTOS_HISTORIA_SIRE:
+                continue
+            lecturas = crear_lecturas(db, empresa.id, None, fin, ["sire"], rangos={"sire": (inicio, fin)})
+            db.commit()
+            encolar_lecturas(lecturas, espera=timedelta(minutes=minutos) if minutos else None)
+            minutos += n * MINUTOS_POR_MES_HISTORIA
+            completados += n
+            encoladas.append(f"{empresa.ruc} {inicio}..{fin} (propuesta)")
         logger.info(
-            f"Historia del SIRE: {len(encoladas)} empresa(s), {meses} mes(es) esta tarde; "
-            f"faltaban {faltan_total} mes(es) en {len(candidatas)} empresa(s)"
+            f"Historia del SIRE: {len(encoladas)} lectura(s), {meses} mes(es) nuevos y {completados} por completar "
+            f"esta tarde; faltaban {faltan_total} mes(es) en {len(candidatas)} empresa(s) y "
+            f"{sum(len(c) for _, c in por_completar)} por completar en {len(por_completar)}"
         )
         return {"empresas": len(encoladas), "meses": meses, "minutos": minutos, "faltan_meses": faltan_total,
-                "faltan_empresas": len(candidatas), "detalle": encoladas}
+                "faltan_empresas": len(candidatas), "completados": completados,
+                "por_completar": sum(len(c) for _, c in por_completar), "detalle": encoladas}
     finally:
         db.close()
 
@@ -705,6 +757,8 @@ def encolar_historia_sire(hoy: date | None = None) -> dict:
 # en la lectura de la madrugada para no alargarla: esa ya ocupa a los robots.
 # Primero las que hace mas tiempo no se leen; lo que no entra va la tarde siguiente.
 MINUTOS_SIRE_SOLO = 170
+# Lo reciente casi siempre tiene la propuesta del dia anterior: el preliminar de los 2 libros y a veces la propuesta.
+MINUTOS_POR_MES_SOLO = 3
 
 
 def encolar_sire_solo(hoy: date | None = None) -> dict:
@@ -741,12 +795,12 @@ def encolar_sire_solo(hoy: date | None = None) -> dict:
         minutos, encoladas = 0, []
         for _, empresa, inicio in candidatas:
             n = 1 if inicio == actual else 2
-            if minutos + n * MINUTOS_POR_MES_HISTORIA > MINUTOS_SIRE_SOLO:
+            if minutos + n * MINUTOS_POR_MES_SOLO > MINUTOS_SIRE_SOLO:
                 continue
             lecturas = crear_lecturas(db, empresa.id, None, actual, ["sire"], rangos={"sire": (inicio, actual)})
             db.commit()
             encolar_lecturas(lecturas, espera=timedelta(minutes=minutos) if minutos else None)
-            minutos += n * MINUTOS_POR_MES_HISTORIA
+            minutos += n * MINUTOS_POR_MES_SOLO
             encoladas.append(f"{empresa.ruc} {inicio}..{actual}")
         logger.info(f"SIRE de solo SIRE: {len(encoladas)} de {len(candidatas)} empresa(s) esta tarde, {minutos} min")
         return {"empresas": len(encoladas), "candidatas": len(candidatas), "minutos": minutos, "detalle": encoladas}
@@ -888,6 +942,28 @@ def leer_propuesta(
                 "se conservan.", reintentable=False,
             )
     return filas
+
+
+def _leer_propuesta_del_presentado(db, empresa_id: str, token: str, libro: str, periodo: str, reportar, etapa: str) -> None:
+    """
+    La propuesta de un mes ya presentado (la segunda version). reportar: escribe la etapa en
+    pantalla. Un ticket pendiente corta la lectura como siempre.
+    """
+    reportar("esperando_turno_sire")
+    try:
+        filas = leer_propuesta(
+            db, empresa_id, token, libro, periodo, al_empezar=lambda: reportar(etapa), fuente="propuesta",
+        )
+        ahora = datetime.now(timezone.utc)
+        aplicar_comprobantes(db, empresa_id, libro, periodo, filas, ahora, fuente="propuesta", anotar_cambios=True)
+        registrar_version(db, empresa_id, libro, periodo, "propuesta", len(filas), ahora=ahora)
+    except TicketPendiente:
+        raise
+    except ErrorApiSire as e:
+        logger.warning(f"Propuesta {libro} {periodo} de la empresa {empresa_id} (mes presentado): {e}")
+        db.rollback()
+        registrar_version(db, empresa_id, libro, periodo, "propuesta", None, error=str(e))
+    db.commit()
 
 
 def estados_sire(token: str, ruc: str) -> dict[str, dict[str, str]]:
@@ -1157,7 +1233,9 @@ def ejecutar_lecturas_liquidacion(lectura_ids: list[str]) -> None:
                 periodo = lectura.periodo_desde
                 while periodo <= lectura.periodo_hasta:
                     for libro, etapa in (("RVIE", "leyendo_ventas"), ("RCE", "leyendo_compras")):
-                        fuentes_libro = ["preliminar", "propuesta"] if presentado(estados[libro].get(periodo)) else ["propuesta"]
+                        es_presentado = presentado(estados[libro].get(periodo))
+                        fuentes_libro = ["preliminar", "propuesta"] if es_presentado else ["propuesta"]
+                        leida = None
                         for fuente in fuentes_libro:
                             _reportero(lectura.id)("esperando_turno_sire")
                             filas = leer_propuesta(
@@ -1166,11 +1244,20 @@ def ejecutar_lecturas_liquidacion(lectura_ids: list[str]) -> None:
                             )
                             if filas is None:
                                 continue  # presentado sin preliminar: se lee la propuesta
+                            ahora = datetime.now(timezone.utc)
+                            # Historial de cambios (fase D del modulo SIRE): solo despues de presentado.
                             leidos += aplicar_comprobantes(
-                                db, empresa.id, libro, periodo, filas, datetime.now(timezone.utc), fuente=fuente,
+                                db, empresa.id, libro, periodo, filas, ahora, fuente=fuente, anotar_cambios=es_presentado,
                             )
+                            registrar_version(db, empresa.id, libro, periodo, fuente, len(filas), ahora=ahora)
                             db.commit()
+                            leida = fuente
                             break
+                        # Mes presentado con su preliminar: tambien la propuesta de SUNAT, para comparar lo
+                        # que se registro con lo que SUNAT propuso (app/versiones_sire.py). Si SUNAT no la da,
+                        # se anota y la lectura sigue: el registro ya esta.
+                        if leida == "preliminar" and propuesta_por_leer(db, empresa.id, libro, periodo):
+                            _leer_propuesta_del_presentado(db, empresa.id, token, libro, periodo, _reportero(lectura.id), etapa)
                     periodo = sumar_meses(periodo, 1)
                 _terminar(lectura, leidos)
             except ErrorApiSire as e:

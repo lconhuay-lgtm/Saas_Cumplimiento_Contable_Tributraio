@@ -9,8 +9,10 @@ import { api, getToken } from "../../../lib/api";
 import { abrirIngresoDirecto } from "../../../lib/ingresoSunat";
 import { BOTON, CANTIDAD, SELECT, guardarComo, mayuscula } from "../../../lib/comprobantes";
 import { textoPeriodo } from "../../../lib/liquidacion";
-import { ConectarSire, LecturaSire } from "./Conexion";
+import { ConectarSire, LecturaSire, SinSire } from "./Conexion";
 import Hallazgos from "./Hallazgos";
+import EnDolares from "../../../components/EnDolares";
+import Versiones from "./Versiones";
 import {
   COLOR_COMPRAS, COLOR_VENTAS, LECTURA, MESES_CORTOS, ORIGEN, PRESENTACION, compacto, fechaHora, mesActual, soles,
 } from "../../../lib/sire";
@@ -19,7 +21,8 @@ import {
 // con el PDF / XML / CDR de cada comprobante (modulo Comprobantes), la busqueda en
 // todo el año, el Excel y el resumen anual. Fase B (./Conexion.js): conectar la API
 // del SIRE si no se lee, y si se lee, los meses del año leidos y "Leer ahora". Fase C
-// (./Hallazgos.js): lo que SUNAT puede observar en el registro y su revision.
+// (./Hallazgos.js): lo que SUNAT puede observar en el registro y su revision. Fase D
+// (./Versiones.js): la propuesta de SUNAT contra lo registrado y los cambios despues de presentar.
 // Backend: /sire/empresas/{id}/...
 
 const LIBROS = [
@@ -52,7 +55,7 @@ function SireEmpresa() {
   const [anio, setAnio] = useState(periodoInicial ? Number(periodoInicial.slice(0, 4)) : null);
   const [periodo, setPeriodo] = useState(periodoInicial);
   const [libro, setLibro] = useState(buscados.get("libro") === "RCE" ? "RCE" : "RVIE");
-  const [vista, setVista] = useState(["resumen", "hallazgos"].includes(buscados.get("vista")) ? buscados.get("vista") : "registro");
+  const [vista, setVista] = useState(["resumen", "hallazgos", "versiones"].includes(buscados.get("vista")) ? buscados.get("vista") : "registro");
   const [resumen, setResumen] = useState(null);
   const [error, setError] = useState("");
   const [aviso, setAviso] = useState("");
@@ -213,10 +216,15 @@ function SireEmpresa() {
               </div>
             </div>
 
-            {resumen.lectura === "lee" ? (
+            {resumen.sin_sire ? (
+              <SinSire resumen={resumen} onCambio={recargar} />
+            ) : resumen.lectura === "lee" ? (
               <LecturaSire resumen={resumen} onLeido={recargar} />
             ) : (
-              <ConectarSire resumen={resumen} onCambio={recargar} />
+              <>
+                <ConectarSire resumen={resumen} onCambio={recargar} />
+                <SinSire resumen={resumen} onCambio={recargar} />
+              </>
             )}
 
             <form onSubmit={buscar} className="mt-5 flex flex-wrap items-center gap-2">
@@ -263,6 +271,7 @@ function SireEmpresa() {
                     ["registro", "Registro del mes"],
                     ["resumen", `Resumen ${resumen.anio}`],
                     ["hallazgos", "Hallazgos", resumen.hallazgos],
+                    ["versiones", "Propuesta vs registrado"],
                   ].map(([clave, texto, cuenta]) => (
                     <button
                       key={clave}
@@ -286,7 +295,9 @@ function SireEmpresa() {
                     </button>
                   ))}
                 </div>
-                {vista === "hallazgos" ? (
+                {vista === "versiones" ? (
+                  <Versiones empresaId={id} anio={resumen.anio} onError={setAviso} onVerHallazgos={() => setVista("hallazgos")} />
+                ) : vista === "hallazgos" ? (
                   <Hallazgos
                     empresaId={id}
                     anio={resumen.anio}
@@ -562,11 +573,7 @@ function TablaRegistro({ empresaId, filas, archivos, libro, vacio, onError, onVe
                 </td>
                 <td className={`whitespace-nowrap px-3 py-2 text-right font-semibold tabular-nums ${negativo ? "text-red-700" : "text-ink"}`}>
                   {soles(f.total)}
-                  {f.moneda && f.moneda !== "PEN" && (
-                    <div className="text-[11px] font-normal text-slate-500">
-                      {f.moneda}{f.tipo_cambio ? ` · TC ${f.tipo_cambio}` : ""}
-                    </div>
-                  )}
+                  <EnDolares moneda={f.moneda} totalMoneda={f.total_moneda} tipoCambio={f.tipo_cambio} />
                 </td>
                 <td className="px-3 py-2">
                   {f.comprobante ? (

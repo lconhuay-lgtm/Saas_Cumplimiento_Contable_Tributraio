@@ -62,7 +62,7 @@ def test_leer_ahora(client, db_session, monkeypatch):
     _leida(db_session, emp, "2026-10", "2026-10")
     r = client.post(url, headers=ctx["headers_miembro"])
     assert r.status_code == 202, r.text
-    assert r.json() == {"meses": ["2026-09", "2026-11", "2026-12"], "maximo": 3, "minutos": 9}
+    assert r.json() == {"meses": ["2026-09", "2026-11", "2026-12"], "maximo": 3, "minutos": 12}
     assert encolados == [[("2026-09", "2026-09")], [("2026-11", "2026-12")]]
     # Con su lectura pendiente no se pide otra.
     assert client.post(url, headers=ctx["headers_miembro"]).status_code == 409

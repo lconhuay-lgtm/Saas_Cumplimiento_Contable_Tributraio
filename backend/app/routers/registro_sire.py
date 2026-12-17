@@ -3,7 +3,8 @@ Modulo SIRE del menu (PLAN_MODULO_SIRE.md): la consulta del Registro de
 Ventas y de Compras del ano con lo que ya se lee (app/registro_sire.py, fase A)
 y la cobertura (fase B): que meses del ano faltan leer, por que una empresa no
 se lee y "Leer ahora". Fase C: hallazgos del registro y su revision
-(app/hallazgos_sire.py). Las credenciales se guardan y prueban con las rutas de la
+(app/hallazgos_sire.py). Fase D: propuesta de SUNAT vs registrado por mes e
+historial de cambios despues de presentado (app/versiones_sire.py). Las credenciales se guardan y prueban con las rutas de la
 Liquidacion (/empresas/{id}/liquidacion/api y /probar), que no exigen activarla.
 El estado de presentacion sigue en Cumplimiento > SIRE (app/routers/sire.py).
 """
@@ -26,11 +27,12 @@ from app.jobs_liquidacion import MESES_LECTURA_AHORA, leer_sire_ahora, tiene_api
 from app.jobs_liquidacion import lecturas_en_curso as lecturas_pendientes
 from app.hallazgos_sire import REGLAS, TIPOS, abiertos_por_empresa, recalcular
 from app.lectura_sire import lee_sire
-from app.models import CredencialSol, Empresa, LiquidacionComprobante, LiquidacionEmpresa, SireHallazgo, Usuario
+from app.models import CredencialSol, Empresa, LiquidacionComprobante, LiquidacionEmpresa, SireCambio, SireHallazgo, Usuario
+from app.versiones_sire import DIAS_REFRESCO_PROPUESTA, comparaciones
 from app.registro_sire import (
     LIBROS, _comprobante, _comprobantes_de, anios_con_datos, buscar, cifras_por_mes, excel_registro, lecturas_en_curso, meses_del_anio,
-    meses_esperados, meses_leidos, presentacion, registro_del_mes, resumen_anual, situacion_lectura,
-    ultima_lectura, ultima_lectura_con_error,
+    meses_esperados, meses_leidos, presentacion, registro_del_mes, resumen_anual, sin_periodos_en_sunat,
+    situacion_lectura, ultima_lectura, ultima_lectura_con_error,
 )
 
 router = APIRouter(prefix="/sire", tags=["modulo-sire"])
@@ -90,9 +92,14 @@ def panel(anio: int | None = None, usuario: Usuario = Depends(get_usuario_actual
     leidos = meses_leidos(db, ids, meses[0], meses[-1])
     en_curso = lecturas_en_curso(db, ids)
     hallazgos = abiertos_por_empresa(db, ids, anio)
+    sin_periodos = sin_periodos_en_sunat(db, ids)
     responsables = {
         u.id: _nombre(u)
         for u in db.query(Usuario).filter(Usuario.id.in_({e.asignado_a_usuario_id for e in empresas if e.asignado_a_usuario_id}))
+    }
+    marcaron = {
+        u.id: _nombre(u)
+        for u in db.query(Usuario).filter(Usuario.id.in_({e.sin_sire_por_usuario_id for e in empresas if e.sin_sire_por_usuario_id}))
     }
 
     filas = []
@@ -107,6 +114,8 @@ def panel(anio: int | None = None, usuario: Usuario = Depends(get_usuario_actual
             **_cobertura(e, anio, leidos.get(e.id, set())),
             "en_curso": en_curso.get(e.id),
             "hallazgos": hallazgos.get(e.id),
+            "sin_sire": _sin_sire(e, marcaron),
+            "sugerir_sin_sire": e.sin_sire_en is None and e.id in sin_periodos and not de_la_empresa,
             "meses": {
                 p: {"rvie": de_la_empresa.get(p, {}).get("RVIE"), "rce": de_la_empresa.get(p, {}).get("RCE"),
                     "presentacion": de_estado.get(p)}
@@ -121,6 +130,13 @@ def panel(anio: int | None = None, usuario: Usuario = Depends(get_usuario_actual
         "responsables": sorted(({"id": k, "nombre": v} for k, v in responsables.items()), key=lambda r: r["nombre"] or ""),
         "empresas": filas,
     }
+
+
+def _sin_sire(empresa: Empresa, nombres: dict) -> dict | None:
+    if empresa.sin_sire_en is None:
+        return None
+    return {"en": empresa.sin_sire_en, "motivo": empresa.sin_sire_motivo or "",
+            "por": nombres.get(empresa.sin_sire_por_usuario_id)}
 
 
 def _cobertura(empresa: Empresa, anio: int, leidos: set[str]) -> dict:
@@ -155,6 +171,9 @@ def _cabecera(db: Session, empresa: Empresa, usuario: Usuario, anio: int) -> dic
         "hallazgos": abiertos_por_empresa(db, [empresa.id], anio).get(empresa.id),
         "ultimo_error": ultima_lectura_con_error(db, empresa.id),
         **_cobertura(empresa, anio, leidos),
+        "sin_sire": _sin_sire(empresa, {empresa.sin_sire_por_usuario_id: _nombre(db.get(Usuario, empresa.sin_sire_por_usuario_id))}
+                              if empresa.sin_sire_por_usuario_id else {}),
+        "sugerir_sin_sire": empresa.sin_sire_en is None and not leidos and bool(sin_periodos_en_sunat(db, [empresa.id])),
     }
 
 
@@ -235,6 +254,9 @@ def leer_ahora(empresa_id: str, usuario: Usuario = Depends(get_usuario_actual), 
     if not puede_trabajar(db, empresa, usuario):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN,
                             detail="Solo quien lleva esta empresa o un administrador puede leer el SIRE.")
+    if empresa.sin_sire_en is not None:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT,
+                            detail="La empresa está marcada como que no lleva SIRE. Vuelve a incluirla para leerlo.")
     config = _config(db, empresa.id)
     if not lee_sire(config) or not tiene_api_sire(db, empresa, config):
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST,
@@ -250,7 +272,7 @@ def leer_ahora(empresa_id: str, usuario: Usuario = Depends(get_usuario_actual), 
     meses = leer_sire_ahora(db, empresa, usuario.id)
     if not meses:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="No hay meses para leer todavía.")
-    return {"meses": meses, "maximo": MESES_LECTURA_AHORA, "minutos": len(meses) * 3}
+    return {"meses": meses, "maximo": MESES_LECTURA_AHORA, "minutos": len(meses) * 4}
 
 
 # ---------------------------------------------------------------- Fase C: hallazgos
@@ -335,3 +357,80 @@ def revisar_hallazgo(empresa_id: str, hallazgo_id: str, datos: RevisionHallazgo,
     db.commit()
     return _hallazgo(h, _comprobantes_por_car(db, empresa, {h.car_sunat} if h.car_sunat else set()),
                      {usuario.id: _nombre(usuario)})
+
+
+# ---------------------------------------------------------------- Fase D: propuesta vs registrado y cambios
+
+MAX_CAMBIOS = 500
+
+
+def _suma_igv(filas) -> float:
+    return round(sum((f.igv or 0) + (f.descuento_igv or 0) + (f.igv_dgng or 0) for f in filas), 2)
+
+
+@router.get("/empresas/{empresa_id}/versiones")
+def versiones(empresa_id: str, anio: int | None = None, usuario: Usuario = Depends(get_usuario_actual),
+              db: Session = Depends(get_db)):
+    """
+    Por libro y mes presentado: la propuesta de SUNAT contra lo registrado (cuantos excluidos,
+    agregados, anotados en otro mes y con monto distinto), y el historial de cambios del año.
+    El detalle de cada diferencia está en los hallazgos H2 / H3.
+    """
+    empresa = obtener_empresa_visible(empresa_id, usuario, db)
+    anio = _anio(anio) if anio else hoy_peru().year
+    meses = []
+    for c in comparaciones(db, empresa.id, f"{anio}-01", f"{anio}-12"):
+        meses.append({
+            "libro": c["libro"], "periodo": c["periodo"], "comparable": c["comparable"],
+            "propuesta_leida_en": c["propuesta_leida_en"], "propuesta_error": c["propuesta_error"],
+            "registrado": c["registrado"], "propuesta": c["propuesta"],
+            "excluidos": {"cantidad": len(c["excluidos"]), "igv": _suma_igv(c["excluidos"])},
+            "agregados": {"cantidad": len(c["agregados"]), "igv": _suma_igv(c["agregados"])},
+            "en_otro_mes": len(c["en_otro_mes"]),
+            "distintos": len(c["distintos"]),
+        })
+    base = db.query(SireCambio).filter(
+        SireCambio.empresa_id == empresa.id, SireCambio.periodo >= f"{anio}-01", SireCambio.periodo <= f"{anio}-12",
+    )
+    total = base.count()
+    cambios = base.order_by(SireCambio.detectado_en.desc(), SireCambio.libro, SireCambio.serie, SireCambio.numero).limit(MAX_CAMBIOS).all()
+    return {
+        "anio": anio,
+        "dias_refresco": DIAS_REFRESCO_PROPUESTA,
+        "meses": meses,
+        "cambios_total": total,
+        "cambios": [{
+            "id": c.id, "detectado_en": c.detectado_en, "libro": c.libro, "periodo": c.periodo, "fuente": c.fuente,
+            "cambio": c.cambio, "tipo": c.tipo_comprobante, "serie": c.serie, "numero": c.numero,
+            "doc": c.doc_contraparte, "nombre": c.nombre_contraparte, "antes": c.antes, "despues": c.despues,
+        } for c in cambios],
+    }
+
+
+# ---------------------------------------------------------------- Empresas que no llevan SIRE
+
+class SinSire(BaseModel):
+    sin_sire: bool
+    motivo: str = Field(default="", max_length=200)
+
+
+@router.put("/empresas/{empresa_id}/sin-sire")
+def marcar_sin_sire(empresa_id: str, datos: SinSire, usuario: Usuario = Depends(get_usuario_actual),
+                    db: Session = Depends(get_db)):
+    """
+    Marca que la empresa no lleva SIRE (persona natural en el Nuevo RUS, sin obligacion...), con
+    motivo, o la vuelve a incluir. Sale del panel del SIRE y los robots no le leen el SIRE.
+    """
+    empresa = obtener_empresa_visible(empresa_id, usuario, db)
+    if not puede_trabajar(db, empresa, usuario):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN,
+                            detail="Solo quien lleva esta empresa o un administrador puede cambiar esto.")
+    motivo = datos.motivo.strip()
+    if datos.sin_sire:
+        if len(motivo) < 5:
+            raise HTTPException(status_code=422, detail="Escribe por qué no lleva SIRE (por ejemplo: Nuevo RUS).")
+        empresa.sin_sire_en, empresa.sin_sire_motivo, empresa.sin_sire_por_usuario_id = datetime.now(timezone.utc), motivo, usuario.id
+    else:
+        empresa.sin_sire_en = empresa.sin_sire_motivo = empresa.sin_sire_por_usuario_id = None
+    db.commit()
+    return {"sin_sire": _sin_sire(empresa, {usuario.id: _nombre(usuario)})}

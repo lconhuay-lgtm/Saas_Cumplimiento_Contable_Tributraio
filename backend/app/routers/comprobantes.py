@@ -18,6 +18,7 @@ from sqlalchemy.orm import Session
 from starlette.background import BackgroundTask
 
 from app.acceso import filtrar_empresas_visibles, obtener_empresa_visible
+from app.moneda import importe_en_moneda
 from app.almacenamiento import AlmacenamientoError, leer_documento
 from app.cpe import (
     SIN_ARCHIVO_ANULADO, emisor_sin_archivos, estado_a_mostrar,
@@ -71,6 +72,7 @@ def _item(c: CpeComprobante, con_detalle: bool = False) -> CpeComprobanteItem:
         id=c.id, rol=c.rol, libro=c.libro, tipo=c.tipo, serie=c.serie, numero=c.numero, periodo=c.periodo,
         fecha_emision=c.fecha_emision, ruc_emisor=c.ruc_emisor, doc_contraparte=c.doc_contraparte,
         nombre_contraparte=c.nombre_contraparte, moneda=c.moneda, total=c.total, origen=c.origen,
+        tipo_cambio=c.tipo_cambio, total_moneda=importe_en_moneda(c.moneda, c.total, c.tipo_cambio),
         estado_sunat=c.estado_sunat, estado_consulta=c.estado_consulta, error=c.error,
         archivos=[CpeArchivoItem(tipo=a.tipo, estado=estado_a_mostrar(c, a), nombre=a.nombre, tamano=a.tamano, adjunto=es_adjunto(a), reporte=es_reporte(a))
                   for a in c.archivos],

@@ -20,6 +20,13 @@ export function clearToken() {
   window.localStorage.removeItem("buzon_token");
 }
 
+// La sesion se renueva sola mientras se usa: el backend manda el token nuevo en X-Token-Nuevo
+// (cada media hora de uso; sin usarla vence a las 12 horas, y como mucho a los 7 dias del login).
+function guardarTokenNuevo(res) {
+  const nuevo = res.headers.get("X-Token-Nuevo");
+  if (nuevo && typeof window !== "undefined") setToken(nuevo);
+}
+
 async function apiFetch(path, options = {}) {
   const token = getToken();
   const esFormData = typeof FormData !== "undefined" && options.body instanceof FormData;
@@ -35,6 +42,7 @@ async function apiFetch(path, options = {}) {
   }
 
   const res = await fetch(`${API_URL}${path}`, { ...options, headers });
+  guardarTokenNuevo(res);
 
   if (res.status === 401) {
     clearToken();
@@ -63,6 +71,7 @@ async function apiFetch(path, options = {}) {
 async function blobUrl(path, mensaje) {
   const token = getToken();
   const res = await fetch(`${API_URL}${path}`, { headers: token ? { Authorization: `Bearer ${token}` } : {} });
+  guardarTokenNuevo(res);
   if (res.status === 401) {
     clearToken();
     if (typeof window !== "undefined") window.location.href = "/login";
@@ -95,6 +104,7 @@ function paramsPeriodo({ periodo, anio, desde, hasta }) {
 async function blobConAvance(path, mensaje, onProgreso) {
   const token = getToken();
   const res = await fetch(`${API_URL}${path}`, { headers: token ? { Authorization: `Bearer ${token}` } : {} });
+  guardarTokenNuevo(res);
   if (res.status === 401) {
     clearToken();
     if (typeof window !== "undefined") window.location.href = "/login";
@@ -506,6 +516,13 @@ export const api = {
   /** Fase C: hallazgos del registro del año (se recalculan al pedirlos) y su revisión. */
   hallazgosSire: (empresaId, anio) =>
     apiFetch(`/sire/empresas/${empresaId}/hallazgos${anio ? `?anio=${anio}` : ""}`),
+  marcarSinSire: (empresaId, sinSire, motivo = "") =>
+    apiFetch(`/sire/empresas/${empresaId}/sin-sire`, {
+      method: "PUT",
+      body: JSON.stringify({ sin_sire: sinSire, motivo }),
+    }),
+  versionesSire: (empresaId, anio) =>
+    apiFetch(`/sire/empresas/${empresaId}/versiones${anio ? `?anio=${anio}` : ""}`),
   revisarHallazgoSire: (empresaId, hallazgoId, estado, motivo = "") =>
     apiFetch(`/sire/empresas/${empresaId}/hallazgos/${hallazgoId}`, {
       method: "PUT",

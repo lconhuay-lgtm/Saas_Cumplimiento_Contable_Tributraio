@@ -7,6 +7,7 @@ import {
   Loader2, Lock, Upload, X,
 } from "lucide-react";
 import Sidebar from "../../../../components/Sidebar";
+import EnDolares from "../../../../components/EnDolares";
 import { api, getToken } from "../../../../lib/api";
 import { AvisoDescarga, VentanaDescarga } from "../../../../components/VentanaDescarga";
 import { BOTON, CANTIDAD, PRIMARIO, SELECT, mayuscula, ultimosMeses } from "../../../../lib/comprobantes";
@@ -500,8 +501,10 @@ function Comprobantes() {
                           <div className="text-xs text-slate-500">{c.doc_contraparte}</div>
                         </td>
                         <td className="whitespace-nowrap px-4 py-2.5 text-right font-semibold tabular-nums text-ink">
-                          {c.moneda && c.moneda !== "PEN" && <span className="mr-1 text-xs font-normal text-slate-500">{c.moneda}</span>}
+                          {/* Del SIRE el total esta en soles; las liquidaciones de compra (Menu SOL) vienen en su moneda. */}
+                          {c.origen === "lc" && c.moneda && c.moneda !== "PEN" && <span className="mr-1 text-xs font-normal text-slate-500">{c.moneda}</span>}
                           {monto(c.total)}
+                          {c.origen !== "lc" && <EnDolares moneda={c.moneda} totalMoneda={c.total_moneda} tipoCambio={c.tipo_cambio} />}
                         </td>
                         <td className="px-4 py-2.5">
                           <ChipsArchivos empresaId={id} c={c} onError={setAviso} onVerPdf={setVisor} />

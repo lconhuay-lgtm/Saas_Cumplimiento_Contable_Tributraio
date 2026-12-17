@@ -59,6 +59,7 @@ from app.cpe_sunat import (
 from app.database import SessionLocal
 from app.hora_peru import hoy_peru
 from app.models import CpeArchivo, CpeComprobante, CredencialSol, Empresa, LiquidacionComprobante, LiquidacionEmpresa, Tenant
+from app.moneda import extranjera, importe_en_moneda, tipo_cambio_sire
 from app.security import descifrar_clave_sol
 
 logger = logging.getLogger("app.cpe")
@@ -211,11 +212,23 @@ def sincronizar_lista(db: Session, ruc: str, desde_periodo: str | None = None) -
             CpeComprobante.ruc_emisor, CpeComprobante.tipo, CpeComprobante.serie, CpeComprobante.numero
         ).filter(CpeComprobante.ruc == ruc)
     }
+    # Los de antes, en moneda extranjera y sin tipo de cambio: se completa con el del SIRE (app/moneda.py).
+    sin_tc = {
+        (c.ruc_emisor, c.tipo, c.serie, c.numero): c
+        for c in db.query(CpeComprobante).filter(
+            CpeComprobante.ruc == ruc, CpeComprobante.moneda != "PEN", CpeComprobante.tipo_cambio.is_(None),
+            CpeComprobante.origen != "lc",
+        )
+    }
     nuevos = 0
     for f in q.all():
         clave, electronico = clave_cpe(ruc, f)
         emisor, tipo, serie, numero = clave
         doc = (f.doc_contraparte or "").strip()
+        if clave in sin_tc and f.fuente != FUENTE_LC:
+            tc = tipo_cambio_sire(f.datos)
+            if tc:
+                sin_tc.pop(clave).tipo_cambio = tc
         if not numero or clave in vistos:
             continue
         vistos.add(clave)
@@ -230,6 +243,7 @@ def sincronizar_lista(db: Session, ruc: str, desde_periodo: str | None = None) -
             tipo=tipo, serie=serie, numero=numero, periodo=f.periodo, fecha_emision=f.fecha_emision,
             doc_contraparte=doc, nombre_contraparte=(f.nombre_contraparte or "")[:200],
             moneda=f.moneda or "PEN", total=f.total or 0, origen="lc" if f.fuente == FUENTE_LC else "sire",
+            tipo_cambio=tipo_cambio_sire(f.datos) if extranjera(f.moneda) and f.fuente != FUENTE_LC else None,
             datos={}, estado_consulta=estado,
         )
         tipos_archivo = ("pdf",) if estado == "manual" else ARCHIVOS
@@ -1444,7 +1458,8 @@ CARPETAS = {"RVIE": "Ventas", "RCE": "Compras"}
 
 # Lo que pedia la primera version de la ventana "Descargar" (por si queda un trabajo encolado).
 _CONTENIDOS_VIEJOS = {"pdf_xml": "pdf,xml", "todo": "pdf,xml,cdr"}
-CABECERA_RESUMEN = ("Periodo;Libro;Fecha;Tipo;Serie;Numero;RUC emisor;Contraparte;Nombre;Moneda;Total;Estado SUNAT;"
+CABECERA_RESUMEN = ("Periodo;Libro;Fecha;Tipo;Serie;Numero;RUC emisor;Contraparte;Nombre;Moneda;Total;"
+                    "Total en moneda;Tipo de cambio;Estado SUNAT;"
                     "PDF;XML;CDR")
 
 
@@ -1484,9 +1499,16 @@ def _fila_resumen(c: CpeComprobante, estados: dict[str, str]) -> str:
     nombre = (c.nombre_contraparte or "").replace(";", ",")
     return ";".join([
         c.periodo, CARPETAS.get(c.libro, c.libro), fecha, c.tipo, c.serie, c.numero, c.ruc_emisor, c.doc_contraparte,
-        nombre, c.moneda, f"{float(c.total or 0):.2f}".replace(".", ","), ESTADOS_SUNAT.get(c.estado_sunat or "", ""),
+        nombre, c.moneda, f"{float(c.total or 0):.2f}".replace(".", ","),
+        # Del SIRE el total esta en soles: el importe en la moneda del comprobante va aparte (app/moneda.py).
+        _decimal(importe_en_moneda(c.moneda, c.total, c.tipo_cambio)), _decimal(c.tipo_cambio, 3),
+        ESTADOS_SUNAT.get(c.estado_sunat or "", ""),
         *(estados.get(t, "") for t in ARCHIVOS),
     ])
+
+
+def _decimal(valor: float | None, decimales: int = 2) -> str:
+    return "" if valor is None else f"{valor:.{decimales}f}".replace(".", ",")
 
 
 def _csv(lineas: list[str]) -> bytes:

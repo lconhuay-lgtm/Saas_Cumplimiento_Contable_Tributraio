@@ -4,6 +4,7 @@ import Link from "next/link";
 import { useParams, useRouter, useSearchParams } from "next/navigation";
 import { ArrowLeft, ChevronRight, Loader2, X } from "lucide-react";
 import Sidebar from "../../../../../components/Sidebar";
+import EnDolares from "../../../../../components/EnDolares";
 import { api, getToken } from "../../../../../lib/api";
 import { hoyPeruIso } from "../../../../../lib/fechas";
 import { periodosElegibles, textoPeriodo, textoSoles } from "../../../../../lib/liquidacion";
@@ -420,6 +421,7 @@ function Revisar({ fila: f, periodo, motivos, puedeDecidir, onCerrar, onGuardar 
           <div className="rounded-lg bg-slate-50 p-3 text-sm">
             <div className="text-xs text-slate-500">Total</div>
             <div className="font-semibold tabular-nums text-ink">{textoSoles(f.total)}</div>
+            <EnDolares moneda={f.fuente === "lc" ? "PEN" : f.moneda} totalMoneda={f.total_moneda} tipoCambio={f.tipo_cambio} className="text-xs text-slate-500" />
           </div>
           <div className="rounded-lg bg-slate-50 p-3 text-sm">
             <div className="text-xs text-slate-500">IGV (crédito)</div>

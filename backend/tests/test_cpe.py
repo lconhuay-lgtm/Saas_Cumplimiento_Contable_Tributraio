@@ -1221,7 +1221,7 @@ def test_anulados_en_sunat_no_bajan_sus_archivos(client, db_session, disco, monk
     r = client.get(f"{base}/resumen?periodo=2026-11", headers=ha)
     assert r.status_code == 200, r.text
     lineas = r.content.decode("utf-8-sig").splitlines()
-    assert ";Total;Estado SUNAT;PDF;XML;CDR" in lineas[0]
+    assert ";Total;Total en moneda;Tipo de cambio;Estado SUNAT;PDF;XML;CDR" in lineas[0]
     assert any(";F001;" in f and f.endswith(";Anulado o revertido;anulado;anulado;anulado") for f in lineas)
     assert any(";E001;488;" in f and f.endswith(";Baja;anulado;anulado;anulado") for f in lineas)
 

@@ -2,9 +2,10 @@
 import logging
 import os
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 
+from app.security import token_renovado
 from app.routers import auth, empresas, consultas, admin, dashboard, ficha_ruc, reporte_tributario, cronograma, tareas, usuarios, invitaciones, notificaciones, sire, deudas, declaraciones, detracciones, liquidacion, clave_sol, cci, bono_mype, equipo, comprobantes, guias, registro_sire
 
 app = FastAPI(
@@ -30,8 +31,25 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
     # La pantalla de comprobantes muestra cuantos archivos trae el ZIP que se descargo.
-    expose_headers=["X-Archivos"],
+    # X-Token-Nuevo: la sesion renovada (renovar_sesion, abajo).
+    expose_headers=["X-Archivos", "X-Token-Nuevo"],
 )
+
+
+@app.middleware("http")
+async def renovar_sesion(request: Request, call_next):
+    """
+    Sesion que se renueva mientras se usa (app/security.py::token_renovado): a una respuesta
+    correcta con token de sesion le agrega X-Token-Nuevo cada media hora; el frontend lo guarda.
+    Sin uso, el token vence solo (12 horas); con uso, como mucho 7 dias desde el login.
+    """
+    respuesta = await call_next(request)
+    autorizacion = request.headers.get("authorization") or ""
+    if respuesta.status_code < 400 and autorizacion.lower().startswith("bearer "):
+        nuevo = token_renovado(autorizacion[7:].strip())
+        if nuevo:
+            respuesta.headers["X-Token-Nuevo"] = nuevo
+    return respuesta
 
 app.include_router(auth.router)
 app.include_router(empresas.router)

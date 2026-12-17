@@ -1,7 +1,7 @@
 "use client";
 import { useState } from "react";
 import Link from "next/link";
-import { AlertTriangle, BookOpen, CheckCircle2, KeyRound, Loader2, PlugZap, RefreshCw } from "lucide-react";
+import { AlertTriangle, Ban, BookOpen, CheckCircle2, KeyRound, Loader2, PlugZap, RefreshCw, Undo2 } from "lucide-react";
 import { api } from "../../../lib/api";
 import { BOTON, PRIMARIO } from "../../../lib/comprobantes";
 import { textoPeriodo } from "../../../lib/liquidacion";
@@ -20,6 +20,94 @@ const PASOS = [
 
 function mesCorto(periodo) {
   return MESES_CORTOS[Number(periodo.slice(5, 7)) - 1];
+}
+
+/**
+ * Empresas que no llevan SIRE (persona natural en el Nuevo RUS, sin obligacion): el responsable la
+ * marca con su motivo y sale del panel; los robots no le leen el SIRE. Se puede volver a incluir.
+ */
+export function SinSire({ resumen, onCambio }) {
+  const [abierto, setAbierto] = useState(false);
+  const [motivo, setMotivo] = useState(resumen.sugerir_sin_sire ? "SUNAT no le lista periodos del SIRE" : "");
+  const [trabajando, setTrabajando] = useState(false);
+  const [error, setError] = useState("");
+  const marcada = resumen.sin_sire;
+
+  async function cambiar(sinSire) {
+    setTrabajando(true);
+    setError("");
+    try {
+      await api.marcarSinSire(resumen.empresa_id, sinSire, motivo.trim());
+      setAbierto(false);
+      onCambio();
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setTrabajando(false);
+    }
+  }
+
+  if (marcada) {
+    return (
+      <div className="mt-5 flex flex-wrap items-start gap-3 rounded-xl border border-slate-200 bg-white px-5 py-4">
+        <Ban size={20} className="mt-0.5 shrink-0 text-slate-500" />
+        <div className="min-w-0 flex-1 text-sm">
+          <div className="font-semibold text-ink">Esta empresa no lleva SIRE</div>
+          <p className="mt-0.5 text-slate-600">
+            “{marcada.motivo}”{marcada.por ? ` · marcó ${marcada.por}` : ""}{marcada.en ? `, ${fechaHora(marcada.en)}` : ""}. No aparece
+            en el panel del SIRE (solo con el filtro “No llevan SIRE”) y los robots no le leen el SIRE.
+          </p>
+          {error && <p className="mt-1 text-xs text-red-600">{error}</p>}
+        </div>
+        {resumen.puede_trabajar && (
+          <button onClick={() => cambiar(false)} disabled={trabajando} className={BOTON}>
+            {trabajando ? <Loader2 size={15} className="animate-spin" /> : <Undo2 size={15} />} Volver a incluir
+          </button>
+        )}
+      </div>
+    );
+  }
+
+  if (!resumen.puede_trabajar) return null;
+  return (
+    <div className={`mt-3 rounded-xl px-4 py-3 text-sm ${resumen.sugerir_sin_sire ? "bg-sky-50 ring-1 ring-sky-200" : "bg-slate-50 ring-1 ring-slate-200"}`}>
+      <div className="flex flex-wrap items-center gap-2">
+        <span className={resumen.sugerir_sin_sire ? "text-sky-900" : "text-slate-600"}>
+          {resumen.sugerir_sin_sire
+            ? "SUNAT no le lista ningún periodo del SIRE (lo consultó el robot de Cumplimiento con la clave SOL): probablemente no está obligada."
+            : "¿Esta empresa no lleva SIRE? (persona natural en el Nuevo RUS, por ejemplo)"}
+        </span>
+        {!abierto && (
+          <button onClick={() => setAbierto(true)} className="ml-auto inline-flex items-center gap-1 text-xs font-semibold text-accent hover:underline">
+            <Ban size={13} /> Marcar que no lleva SIRE
+          </button>
+        )}
+      </div>
+      {abierto && (
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            cambiar(true);
+          }}
+          className="mt-2 flex flex-wrap items-center gap-2"
+        >
+          <input
+            value={motivo}
+            onChange={(e) => setMotivo(e.target.value)}
+            maxLength={200}
+            placeholder="Motivo (por ejemplo: Nuevo RUS)"
+            className="min-w-[260px] flex-1 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-sm"
+            autoFocus
+          />
+          <button type="submit" disabled={trabajando || motivo.trim().length < 5} className={PRIMARIO}>
+            {trabajando ? <Loader2 size={15} className="animate-spin" /> : null} Guardar
+          </button>
+          <button type="button" onClick={() => setAbierto(false)} className={BOTON}>Cancelar</button>
+        </form>
+      )}
+      {error && <p className="mt-1 text-xs text-red-600">{error}</p>}
+    </div>
+  );
 }
 
 /** Para las empresas cuyo SIRE no se lee: pasos, credenciales y prueba de conexión. */

@@ -176,6 +176,11 @@ class Empresa(Base):
     # bien a SUNAT. Se borra si SUNAT la rechaza o si se cambia la clave. Solo con esto se
     # comparte lo leido con la misma empresa (mismo RUC) en otros estudios.
     clave_sol_validada_en: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # Modulo SIRE: el estudio la marco como que no lleva SIRE (persona natural en el Nuevo RUS,
+    # por ejemplo). Sale del panel del SIRE y no se le lee el SIRE. Es decision de cada estudio.
+    sin_sire_en: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    sin_sire_motivo: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    sin_sire_por_usuario_id: Mapped[str | None] = mapped_column(UUID(as_uuid=False), ForeignKey("usuarios.id"), nullable=True)
     # Ultima vez que SUNAT rechazo el usuario o la Clave SOL (None si entro bien despues o si
     # se cambio la clave). Mientras sea reciente, los robots programados no la prueban de nuevo
     # (datos_por_ruc.clave_en_pausa): reintentar una clave mala puede bloquear la cuenta SOL.
@@ -502,6 +507,59 @@ class SireHallazgo(Base):
     motivo: Mapped[str] = mapped_column(String(500), nullable=False, default="")
     revisado_por_usuario_id: Mapped[str | None] = mapped_column(UUID(as_uuid=False), ForeignKey("usuarios.id"), nullable=True)
     revisado_en: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class SireVersion(Base):
+    """
+    Ultima lectura de una version del registro de un libro y periodo
+    (PLAN_MODULO_SIRE.md, fase D; app/versiones_sire.py): fuente "propuesta"
+    (lo que arma SUNAT) o "preliminar" (lo que registro la empresa). Sirve para
+    saber si ya se leyo la propuesta de un mes presentado aunque haya venido
+    vacia o SUNAT no la haya dado (error), y para mostrar de cuando es cada una.
+    Es de lo leido de SUNAT: pasa a la misma empresa en otros estudios.
+    """
+    __tablename__ = "sire_versiones"
+    __table_args__ = (
+        UniqueConstraint("empresa_id", "libro", "periodo", "fuente", name="uq_sire_version_empresa_libro_periodo_fuente"),
+    )
+
+    id: Mapped[str] = mapped_column(UUID(as_uuid=False), primary_key=True, default=_uuid)
+    empresa_id: Mapped[str] = mapped_column(UUID(as_uuid=False), ForeignKey("empresas.id"), nullable=False, index=True)
+    libro: Mapped[str] = mapped_column(String(4), nullable=False)
+    periodo: Mapped[str] = mapped_column(String(7), nullable=False)
+    fuente: Mapped[str] = mapped_column(String(12), nullable=False)
+    leido_en: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now, nullable=False)
+    comprobantes: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    error: Mapped[str | None] = mapped_column(String(300), nullable=True)
+
+
+class SireCambio(Base):
+    """
+    Un cambio del registro del SIRE entre dos lecturas (PLAN_MODULO_SIRE.md,
+    fase D, historial de cambios): comprobante agregado, quitado o con montos
+    distintos. Solo se anota lo que cambia despues de presentado (el
+    preliminar, y la propuesta de un mes ya presentado): mientras el mes esta
+    abierto la propuesta cambia todos los dias. antes / despues: base, igv,
+    total y periodo del comprobante. cambio "masivo": demasiados cambios de una
+    vez (SUNAT cambio el formato, por ejemplo), solo con los conteos.
+    """
+    __tablename__ = "sire_cambios"
+
+    id: Mapped[str] = mapped_column(UUID(as_uuid=False), primary_key=True, default=_uuid)
+    empresa_id: Mapped[str] = mapped_column(UUID(as_uuid=False), ForeignKey("empresas.id"), nullable=False, index=True)
+    libro: Mapped[str] = mapped_column(String(4), nullable=False)
+    periodo: Mapped[str] = mapped_column(String(7), nullable=False, index=True)
+    fuente: Mapped[str] = mapped_column(String(12), nullable=False)
+    cambio: Mapped[str] = mapped_column(String(12), nullable=False)  # agregado | quitado | modificado | masivo
+    detectado_en: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now, nullable=False)
+    car_sunat: Mapped[str] = mapped_column(String(40), nullable=False, default="")
+    tipo_comprobante: Mapped[str] = mapped_column(String(4), nullable=False, default="")
+    serie: Mapped[str] = mapped_column(String(20), nullable=False, default="")
+    numero: Mapped[str] = mapped_column(String(20), nullable=False, default="")
+    doc_contraparte: Mapped[str] = mapped_column(String(15), nullable=False, default="")
+    nombre_contraparte: Mapped[str] = mapped_column(String(200), nullable=False, default="")
+    antes: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    despues: Mapped[dict | None] = mapped_column(JSON, nullable=True)
 
 
 class ConsultaDeudasJob(Base):
@@ -1518,7 +1576,10 @@ class CpeComprobante(Base):
     doc_contraparte: Mapped[str] = mapped_column(String(15), nullable=False, default="")
     nombre_contraparte: Mapped[str] = mapped_column(String(200), nullable=False, default="")
     moneda: Mapped[str] = mapped_column(String(3), nullable=False, default="PEN")
+    # total: en soles si viene del SIRE (aunque sea en dolares); tipo_cambio: el del SIRE, para
+    # mostrar el importe en dolares (app/moneda.py). None en soles o si el SIRE no lo trae.
     total: Mapped[float] = mapped_column(Float, nullable=False, default=0)
+    tipo_cambio: Mapped[float | None] = mapped_column(Float, nullable=True)
     origen: Mapped[str] = mapped_column(String(12), nullable=False, default="sire")  # sire | lc
     estado_sunat: Mapped[str] = mapped_column(String(4), nullable=False, default="")  # 0 activo, 1 baja, 2 anulado
     procedencia: Mapped[str] = mapped_column(String(4), nullable=False, default="")  # 1 portal, 3 OSE...

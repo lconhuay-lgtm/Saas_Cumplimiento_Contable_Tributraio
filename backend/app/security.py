@@ -51,7 +51,14 @@ if not JWT_SECRET_KEY:
     )
     JWT_SECRET_KEY = "dev-secret-cambiar-en-produccion"
 JWT_ALGORITHM = os.environ.get("JWT_ALGORITHM", "HS256")
-JWT_EXPIRE_MINUTES = int(os.environ.get("JWT_EXPIRE_MINUTES", 1440))
+JWT_EXPIRE_MINUTES = int(os.environ.get("JWT_EXPIRE_MINUTES", 1440))  # ya no se usa: ver la sesion abajo
+
+# Sesion (pedido del 17-dic: "la sesion se corta"): antes duraba 24 horas desde el login, se usara o
+# no. Ahora se renueva sola mientras se usa (token_renovado, middleware en app/main.py): vence tras
+# JWT_INACTIVIDAD_MINUTOS sin usarla y, aunque se use, a los JWT_SESION_MAXIMA_DIAS del login.
+JWT_INACTIVIDAD_MINUTOS = int(os.environ.get("JWT_INACTIVIDAD_MINUTOS", 12 * 60))
+JWT_SESION_MAXIMA_DIAS = int(os.environ.get("JWT_SESION_MAXIMA_DIAS", 7))
+RENOVAR_TOKEN_CADA_MINUTOS = 30
 
 
 def hash_password(password: str) -> str:
@@ -62,10 +69,38 @@ def verify_password(password: str, password_hash: str) -> bool:
     return pwd_context.verify(password, password_hash)
 
 
-def crear_token(usuario_id: str, tenant_id: str) -> str:
-    expira = datetime.now(timezone.utc) + timedelta(minutes=JWT_EXPIRE_MINUTES)
-    payload = {"sub": usuario_id, "tenant_id": tenant_id, "exp": expira}
+def crear_token(usuario_id: str, tenant_id: str, inicio: datetime | None = None) -> str:
+    """
+    Token de sesion. inicio: cuando se inicio la sesion (login); al renovarlo se conserva, para
+    que la sesion no pase de JWT_SESION_MAXIMA_DIAS aunque se use todos los dias.
+    """
+    ahora = datetime.now(timezone.utc)
+    inicio = inicio or ahora
+    expira = min(ahora + timedelta(minutes=JWT_INACTIVIDAD_MINUTOS), inicio + timedelta(days=JWT_SESION_MAXIMA_DIAS))
+    payload = {"sub": usuario_id, "tenant_id": tenant_id, "exp": expira, "iat": ahora, "ini": int(inicio.timestamp())}
     return jwt.encode(payload, JWT_SECRET_KEY, algorithm=JWT_ALGORITHM)
+
+
+def token_renovado(token: str, ahora: datetime | None = None) -> str | None:
+    """
+    Un token de sesion nuevo si el actual ya tiene mas de RENOVAR_TOKEN_CADA_MINUTOS y la sesion no
+    llego a su maximo; si no, None. Los tokens de un solo proposito (scope) no se renuevan nunca.
+    Los de antes de este cambio (sin "ini") cuentan la sesion desde que se emitieron (exp - 24 h).
+    """
+    payload = decodificar_token(token)
+    if not payload or payload.get("scope") or not payload.get("sub"):
+        return None
+    ahora = ahora or datetime.now(timezone.utc)
+    emitido = payload.get("iat")
+    if emitido and ahora.timestamp() - float(emitido) < RENOVAR_TOKEN_CADA_MINUTOS * 60:
+        return None
+    ini = payload.get("ini")
+    if ini is None:
+        ini = float(payload.get("exp", ahora.timestamp())) - JWT_EXPIRE_MINUTES * 60
+    inicio = datetime.fromtimestamp(float(ini), timezone.utc)
+    if ahora - inicio >= timedelta(days=JWT_SESION_MAXIMA_DIAS):
+        return None
+    return crear_token(payload["sub"], payload.get("tenant_id"), inicio=inicio)
 
 
 def decodificar_token(token: str) -> dict | None:
