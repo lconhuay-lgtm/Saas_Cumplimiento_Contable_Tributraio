@@ -6,7 +6,7 @@ from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.security import token_renovado
-from app.routers import auth, empresas, consultas, admin, dashboard, ficha_ruc, reporte_tributario, cronograma, tareas, usuarios, invitaciones, notificaciones, sire, deudas, declaraciones, detracciones, liquidacion, clave_sol, cci, bono_mype, equipo, comprobantes, guias, registro_sire
+from app.routers import auth, empresas, consultas, admin, dashboard, ficha_ruc, reporte_tributario, cronograma, tareas, usuarios, invitaciones, notificaciones, sire, deudas, declaraciones, detracciones, liquidacion, clave_sol, cci, bono_mype, equipo, comprobantes, guias, registro_sire, robot_emisor
 
 app = FastAPI(
     title="Anzen Sol multi-RUC -- API",
@@ -69,6 +69,7 @@ app.include_router(declaraciones.router)
 app.include_router(detracciones.router)
 app.include_router(liquidacion.router)
 app.include_router(clave_sol.router)
+app.include_router(robot_emisor.router)
 app.include_router(cci.router)
 app.include_router(equipo.router)
 app.include_router(comprobantes.router)

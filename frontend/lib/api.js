@@ -208,6 +208,8 @@ export const api = {
   verClaveSol: (empresaId, pin, motivo = "plame", detalle = null) =>
     apiFetch(`/empresas/${empresaId}/clave-sol/ver`, { method: "POST", body: JSON.stringify({ pin, motivo, detalle }) }),
   registroClaveSol: () => apiFetch("/equipo/clave-sol/vistas"),
+  robotsConectados: () => apiFetch("/robot/accesos"),
+  quitarRobot: (accesoId) => apiFetch(`/robot/accesos/${accesoId}`, { method: "DELETE" }),
   permisoClaveSol: (usuarioId, puede) =>
     apiFetch(`/equipo/miembros/${usuarioId}/clave-sol`, { method: "PUT", body: JSON.stringify({ puede }) }),
   // Recibos por honorarios recibidos (obligacion PLAME, ver backend/app/plame.py).

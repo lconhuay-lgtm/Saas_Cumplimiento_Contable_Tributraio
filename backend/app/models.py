@@ -268,6 +268,26 @@ class VistaClaveSol(Base):
     creado_en: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now, nullable=False)
 
 
+class AccesoRobot(Base):
+    """
+    Acceso del robot emisor de comprobantes a la Clave SOL de las empresas de
+    un estudio, a nombre de quien lo conecto (app/routers/robot_emisor.py).
+    Se guarda solo la huella del codigo. sello_password: huella del hash de la
+    contrasena al conectarlo; si la contrasena cambia, el acceso deja de servir.
+    """
+    __tablename__ = "accesos_robot"
+
+    id: Mapped[str] = mapped_column(UUID(as_uuid=False), primary_key=True, default=_uuid)
+    tenant_id: Mapped[str] = mapped_column(UUID(as_uuid=False), ForeignKey("tenants.id"), nullable=False, index=True)
+    usuario_id: Mapped[str] = mapped_column(UUID(as_uuid=False), ForeignKey("usuarios.id"), nullable=False, index=True)
+    nombre: Mapped[str] = mapped_column(String(60), nullable=False)  # la PC donde corre
+    codigo_hash: Mapped[str] = mapped_column(String(64), nullable=False, unique=True, index=True)
+    sello_password: Mapped[str] = mapped_column(String(64), nullable=False)
+    creado_en: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now, nullable=False)
+    ultimo_uso_en: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    revocado_en: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
 class MensajeBuzon(Base):
     """
     Historial de mensajes leidos del buzon SOL. La restriccion unica sobre

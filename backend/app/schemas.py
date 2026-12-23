@@ -1562,6 +1562,35 @@ class ClaveSolResponse(BaseModel):
     visible_seg: int
 
 
+class CrearAccesoRobotRequest(BaseModel):
+    password: str = Field(min_length=1)
+    pin: str = Field(pattern=r"^\d{4}$")
+    nombre: str = Field(min_length=1, max_length=60)  # la PC donde corre el robot
+
+
+class AccesoRobotCreado(BaseModel):
+    id: str
+    codigo: str  # se entrega solo aqui; en la base queda su huella
+
+
+class AccesoRobotItem(BaseModel):
+    id: str
+    nombre: str
+    usuario: str
+    creado_en: datetime
+    ultimo_uso_en: datetime | None = None
+    vigente: bool
+
+
+class EstadoRobotResponse(BaseModel):
+    nombre: str
+    estudio: str
+
+
+class ClaveRobotRequest(BaseModel):
+    ruc: str = Field(pattern=r"^\d{11}$")
+
+
 class CpeArchivoItem(BaseModel):
     """Un archivo de un comprobante (app/cpe.py): pdf | xml | cdr y su estado."""
     tipo: str

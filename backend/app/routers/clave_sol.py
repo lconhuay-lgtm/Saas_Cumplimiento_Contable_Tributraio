@@ -73,6 +73,40 @@ def guardar_pin(
     return EstadoPinResponse(tiene_pin=True, puede_ver_clave_sol=puede_ver_clave_sol(db, usuario))
 
 
+def comprobar_pin(db: Session, usuario: Usuario, pin: str) -> None:
+    """El PIN es correcto, o la respuesta de error que toca. Cuenta los intentos y bloquea al quinto."""
+    if not usuario.pin_hash:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Primero crea tu PIN de 4 digitos.")
+    ahora = datetime.now(timezone.utc)
+    bloqueo = _bloqueado_hasta(usuario, ahora)
+    if bloqueo:
+        minutos = max(1, round((bloqueo - ahora).total_seconds() / 60))
+        raise HTTPException(
+            status_code=status.HTTP_423_LOCKED,
+            detail=f"Tu PIN esta bloqueado por varios intentos errados. Intenta de nuevo en {minutos} minuto(s).",
+        )
+
+    if not verify_password(pin, usuario.pin_hash):
+        usuario.pin_intentos_fallidos += 1
+        restantes = PIN_INTENTOS_MAX - usuario.pin_intentos_fallidos
+        if restantes <= 0:
+            usuario.pin_intentos_fallidos = 0
+            usuario.pin_bloqueado_hasta = ahora + timedelta(minutes=PIN_MINUTOS_BLOQUEO)
+            db.commit()
+            logger.warning(f"PIN de clave SOL bloqueado para {usuario.email}")
+            raise HTTPException(
+                status_code=status.HTTP_423_LOCKED,
+                detail=f"PIN incorrecto. Tu PIN queda bloqueado {PIN_MINUTOS_BLOQUEO} minutos.",
+            )
+        db.commit()
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"PIN incorrecto. Te queda(n) {restantes} intento(s).",
+        )
+
+    usuario.pin_intentos_fallidos = 0
+
+
 @router.post("/empresas/{empresa_id}/clave-sol/ver", response_model=ClaveSolResponse)
 def ver_clave_sol(
     empresa_id: str,
@@ -93,36 +127,7 @@ def ver_clave_sol(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Escribe con quien la compartes" if data.motivo == "compartir" else "Escribe para que la necesitas",
         )
-    if not usuario.pin_hash:
-        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Primero crea tu PIN de 4 digitos.")
-    ahora = datetime.now(timezone.utc)
-    bloqueo = _bloqueado_hasta(usuario, ahora)
-    if bloqueo:
-        minutos = max(1, round((bloqueo - ahora).total_seconds() / 60))
-        raise HTTPException(
-            status_code=status.HTTP_423_LOCKED,
-            detail=f"Tu PIN esta bloqueado por varios intentos errados. Intenta de nuevo en {minutos} minuto(s).",
-        )
-
-    if not verify_password(data.pin, usuario.pin_hash):
-        usuario.pin_intentos_fallidos += 1
-        restantes = PIN_INTENTOS_MAX - usuario.pin_intentos_fallidos
-        if restantes <= 0:
-            usuario.pin_intentos_fallidos = 0
-            usuario.pin_bloqueado_hasta = ahora + timedelta(minutes=PIN_MINUTOS_BLOQUEO)
-            db.commit()
-            logger.warning(f"PIN de clave SOL bloqueado para {usuario.email}")
-            raise HTTPException(
-                status_code=status.HTTP_423_LOCKED,
-                detail=f"PIN incorrecto. Tu PIN queda bloqueado {PIN_MINUTOS_BLOQUEO} minutos.",
-            )
-        db.commit()
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"PIN incorrecto. Te queda(n) {restantes} intento(s).",
-        )
-
-    usuario.pin_intentos_fallidos = 0
+    comprobar_pin(db, usuario, data.pin)
     credencial = db.query(CredencialSol).filter(CredencialSol.empresa_id == empresa.id).first()
     if not credencial:
         db.commit()

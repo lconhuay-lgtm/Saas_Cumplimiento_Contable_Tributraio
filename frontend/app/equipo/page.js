@@ -25,6 +25,7 @@ import ConfirmDialog from "../../components/ConfirmDialog";
 import { api, getToken } from "../../lib/api";
 import { fechaHoraPeru, fechaPeru } from "../../lib/fechas";
 import { MOTIVOS_CLAVE_SOL } from "../../components/ClaveSolPlame";
+import RobotsConectados from "./RobotsConectados";
 import SelectorEmpresas from "./SelectorEmpresas";
 
 const TEXTO_MOTIVO = Object.fromEntries(MOTIVOS_CLAVE_SOL.map((m) => [m.valor, m.texto]));
@@ -559,6 +560,8 @@ export default function EquipoPage() {
               </>
             )}
 
+            <RobotsConectados onAviso={setAviso} />
+
             {/* Registro del administrador: quien vio la Clave SOL de que empresa, cuando y para que. */}
             <div className="mt-10 flex flex-wrap items-center justify-between gap-2">
               <h2 className="flex items-center gap-1.5 text-xs font-bold uppercase tracking-wide text-slate-500">
@@ -571,7 +574,7 @@ export default function EquipoPage() {
                   onClick={() => setVerRegistroCompleto((v) => !v)}
                   className="text-xs font-semibold text-slate-500 hover:text-accent"
                 >
-                  {verRegistroCompleto ? "Ver solo lo último" : `Ver todo ()`}
+                  {verRegistroCompleto ? "Ver solo lo último" : `Ver todo (${registroClave.length})`}
                 </button>
               )}
             </div>
@@ -586,11 +589,11 @@ export default function EquipoPage() {
                         <p className="truncate">
                           <span className="font-semibold text-ink">{v.usuario}</span>
                           <span className="text-slate-500"> vio la clave de </span>
-                          <span className="font-semibold text-ink" title={`RUC `}>{v.empresa || v.ruc}</span>
+                          <span className="font-semibold text-ink" title={`RUC ${v.ruc}`}>{v.empresa || v.ruc}</span>
                         </p>
                         <p className="text-xs text-slate-500">
                           {TEXTO_MOTIVO[v.motivo] || v.motivo}
-                          {v.detalle ? `: ` : ""}
+                          {v.detalle ? `: ${v.detalle}` : ""}
                         </p>
                       </div>
                       <span className="shrink-0 text-xs text-slate-400">
