@@ -3,7 +3,8 @@ Acceso del robot emisor de comprobantes (programa de escritorio del estudio).
 
 El robot necesita la Clave SOL de la empresa que emite. Con el PIN habia que
 escribir contrasena y PIN cada dia, asi que no podia abrirse solo. En su lugar
-tiene un acceso propio, que NO sirve para entrar al tablero ni para nada mas:
+tiene un acceso propio, que NO sirve para entrar al tablero. Solo puede pedir
+esa clave y la lista (RUC y nombre) de las empresas que su usuario ve:
 
 - Se crea una vez con la contrasena y el PIN del usuario; el codigo se
   entrega en ese momento y aqui queda solo su huella (sha256).
@@ -29,7 +30,7 @@ from app.deps import get_usuario_actual
 from app.membresias import membresia, poner_contexto, puede_ver_clave_sol
 from app.models import AccesoRobot, CredencialSol, Empresa, Tenant, Usuario, VistaClaveSol
 from app.routers.clave_sol import comprobar_pin
-from app.schemas import AccesoRobotCreado, AccesoRobotItem, ClaveRobotRequest, ClaveSolResponse, CrearAccesoRobotRequest, EstadoRobotResponse
+from app.schemas import AccesoRobotCreado, AccesoRobotItem, ClaveRobotRequest, ClaveSolResponse, CrearAccesoRobotRequest, EmpresaRobotItem, EstadoRobotResponse
 from app.security import descifrar_clave_sol, verify_password
 
 logger = logging.getLogger("app.routers.robot_emisor")
@@ -163,6 +164,15 @@ def estado_del_robot(robot: tuple[AccesoRobot, Usuario] = Depends(get_acceso_rob
     """El robot lo llama al abrirse, para saber si su acceso sigue sirviendo."""
     acceso, _ = robot
     return EstadoRobotResponse(nombre=acceso.nombre, estudio=db.get(Tenant, acceso.tenant_id).nombre)
+
+
+@router.get("/empresas", response_model=list[EmpresaRobotItem])
+def empresas_del_robot(robot: tuple[AccesoRobot, Usuario] = Depends(get_acceso_robot), db: Session = Depends(get_db)):
+    """RUC y nombre de las empresas activas que ve quien conecto el robot. Asi las nuevas aparecen solas en su chat."""
+    _, usuario = robot
+    empresas = filtrar_empresas_visibles(db.query(Empresa), usuario).filter(Empresa.activo.is_(True)).order_by(Empresa.razon_social).all()
+    con_clave = {id_ for (id_,) in db.query(CredencialSol.empresa_id).filter(CredencialSol.empresa_id.in_([e.id for e in empresas]))}
+    return [EmpresaRobotItem(ruc=e.ruc, razon_social=e.razon_social, tiene_clave=e.id in con_clave) for e in empresas]
 
 
 @router.post("/clave-sol", response_model=ClaveSolResponse)

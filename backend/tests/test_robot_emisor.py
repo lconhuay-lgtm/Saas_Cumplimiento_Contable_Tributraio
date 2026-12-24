@@ -7,7 +7,7 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
-from app.models import AccesoRobot, Membresia, Usuario, VistaClaveSol
+from app.models import AccesoRobot, CredencialSol, Empresa, Membresia, Usuario, VistaClaveSol
 from app.routers import robot_emisor
 from tests.test_clave_sol import CLAVE_CUENTA, _crear_pin, _permiso
 from tests.test_rbac_miembro import _armar_tenant_con_miembro
@@ -60,6 +60,21 @@ def test_entrega_solo_empresas_visibles_y_lo_registra(client, db_session, conect
     assert _clave(client, conectado["robot"], ajena).status_code == 404
     vista = db_session.query(VistaClaveSol).one()
     assert (vista.motivo, vista.detalle) == ("programa", "Robot emisor: PC de prueba")
+
+
+def test_lista_solo_empresas_visibles_y_activas_sin_claves(client, db_session, conectado):
+    r = client.get("/robot/empresas", headers=conectado["robot"])
+    assert r.status_code == 200, r.text
+    assert [(e["ruc"], e["tiene_clave"]) for e in r.json()] == [(ASIGNADA, True)]
+    assert set(r.json()[0]) == {"ruc", "razon_social", "tiene_clave"}
+    db_session.query(CredencialSol).delete()
+    db_session.commit()
+    assert client.get("/robot/empresas", headers=conectado["robot"]).json()[0]["tiene_clave"] is False
+    db_session.query(Empresa).filter(Empresa.ruc == ASIGNADA).one().activo = False
+    db_session.commit()
+    assert client.get("/robot/empresas", headers=conectado["robot"]).json() == []
+    assert client.get("/robot/empresas", headers=conectado["headers_miembro"]).status_code == 401  # una sesion no vale como robot
+    assert db_session.query(VistaClaveSol).count() == 0
 
 
 def test_el_codigo_no_se_guarda_ni_sirve_para_otra_cosa(client, db_session, conectado):

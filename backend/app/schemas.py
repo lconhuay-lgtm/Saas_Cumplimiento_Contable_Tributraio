@@ -1587,6 +1587,12 @@ class EstadoRobotResponse(BaseModel):
     estudio: str
 
 
+class EmpresaRobotItem(BaseModel):
+    ruc: str
+    razon_social: str
+    tiene_clave: bool  # si ya tiene credenciales SOL; la clave nunca va aqui
+
+
 class ClaveRobotRequest(BaseModel):
     ruc: str = Field(pattern=r"^\d{11}$")
 
